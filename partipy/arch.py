@@ -254,14 +254,14 @@ class AA:
             if self.weight:
                 row_norms = np.linalg.norm(X64_work, axis=1)
                 robust_scale = float(np.median(row_norms)) / np.sqrt(float(self.n_features))
-                if robust_scale > 1e-12:
+                if robust_scale > 1e-30:
                     global_scale64 = robust_scale
                 else:
                     raw_norm = float(np.linalg.norm(X64_work)) / np.sqrt(float(X64_work.size))
-                    global_scale64 = raw_norm if raw_norm > 1e-12 else 1.0
+                    global_scale64 = raw_norm if raw_norm > 1e-30 else 1.0
             else:
                 raw_norm = float(np.linalg.norm(X64_work)) / np.sqrt(float(X64_work.size))
-                global_scale64 = raw_norm if raw_norm > 1e-12 else 1.0
+                global_scale64 = raw_norm if raw_norm > 1e-30 else 1.0
             X64_work /= global_scale64
         else:
             global_scale64 = 1.0
