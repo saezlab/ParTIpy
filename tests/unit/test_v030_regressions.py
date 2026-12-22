@@ -604,3 +604,24 @@ def test_obs_enrichment_fdr_and_t_ratio_pruning_and_guardrail() -> None:
     # Can override with max_hull_dim=10 or None on a smaller 4D case
     tr_ok = pt.compute_t_ratio(adata, max_hull_dim=4, return_result=True)
     assert tr_ok is not None and tr_ok > 0.0
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize("weight_mode", ["bisquare", "huber"])
+def test_robust_aa_2d_vignette_preserves_triangle_corners(weight_mode: str) -> None:
+    """Ensure full-dimensional 2D triangle (K=3, D=2) with zero-residual interior does not shrink inward."""
+    X, _, Z_true = simulate_archetypes(n_samples=1_000, n_archetypes=3, n_dimensions=2, noise_std=0.10, seed=123)
+    rng = np.random.default_rng(seed=42)
+    outliers = rng.normal(loc=np.array([-1.0, 1.5]), scale=(0.1, 0.1), size=(5, 2))
+    X_wo = np.vstack([X, outliers])
+
+    model = AA(n_archetypes=3, weight=weight_mode, early_stopping=False).fit(X_wo)
+    Z_hat = align_archetypes(Z_true, model.Z)
+    rel_err = compute_relative_rowwise_l2_distance(Z_true, Z_hat)
+    assert float(np.mean(rel_err)) < 0.12
+    assert float(np.max(rel_err)) < 0.16
+    assert float(np.median(model.W[:1000])) > 0.90
+    if weight_mode == "bisquare":
+        np.testing.assert_allclose(model.W[1000:], 0.0, atol=1e-7)
+    else:
+        assert float(np.max(model.W[1000:])) < 0.15
