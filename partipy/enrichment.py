@@ -842,7 +842,11 @@ def compute_quantile_based_continuous_enrichment(
     result_filters : Mapping[str, Any] | None, default None
         Filters forwarded to ``_resolve_aa_result`` to select the AA configuration.
     alpha : float, default 0.10
-        Raw p-value threshold for significance.
+        Significance threshold applied to ``pval_adj`` (BH-FDR adjusted p-values by default,
+        or raw ``pval`` when ``p_adjust_scope="none"``).
+    p_adjust_scope : {"global", "per_archetype", "none"}, default "per_archetype"
+        Multiple-testing correction scope for Benjamini–Hochberg FDR adjustment
+        (per archetype, across all tested archetype-column pairs, or unadjusted).
     alternative : {"two-sided", "greater", "less"}, default "two-sided"
         Alternative hypothesis for the selected test.
     require_max_in_bin0 : bool, default True
@@ -860,7 +864,7 @@ def compute_quantile_based_continuous_enrichment(
     -------
     pd.DataFrame
         One row per archetype and column with:
-        ``arch_idx``, ``colname``, ``stat``, ``pval``, ``mean_diff``, ``median_diff``,
+        ``arch_idx``, ``colname``, ``stat``, ``pval``, ``pval_adj``, ``mean_diff``, ``median_diff``,
         ``mean_bin0``, ``mean_rest``, ``median_bin0``, ``median_rest``,
         ``max_in_bin0``, ``pos_effect``, ``signif``, ``enriched``.
     """
@@ -1099,7 +1103,11 @@ def compute_quantile_based_categorical_enrichment(
     result_filters : Mapping[str, Any] | None, default None
         Filters forwarded to ``_resolve_aa_result`` to select the AA configuration.
     alpha : float, default 0.10
-        Raw p-value threshold for significance.
+        Significance threshold applied to ``pval_adj`` (BH-FDR adjusted p-values by default,
+        or raw ``pval`` when ``p_adjust_scope="none"``).
+    p_adjust_scope : {"global", "per_archetype", "none"}, default "per_archetype"
+        Multiple-testing correction scope for Benjamini–Hochberg FDR adjustment
+        (per archetype, across all tested archetype-category pairs, or unadjusted).
     contrast : {"rest", "furthest"}, default "rest"
         Background definition: all remaining cells or only the furthest bin.
     require_max_in_bin0 : bool, default True
@@ -1115,7 +1123,7 @@ def compute_quantile_based_categorical_enrichment(
     -------
     pd.DataFrame
         One row per archetype, column, and category with:
-        ``arch_idx``, ``colname``, ``category``, ``stat``, ``pval``, ``signif``,
+        ``arch_idx``, ``colname``, ``category``, ``stat``, ``pval``, ``pval_adj``, ``signif``,
         ``enriched``, ``max_in_bin0``, ``n_bin0``, ``n_rest``, ``k_bin0``, ``k_rest``.
     """
     # input validation

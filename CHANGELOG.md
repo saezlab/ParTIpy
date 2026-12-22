@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning][].
 ## Unreleased
 
 ### Added
-- Optional `n_jobs` parallel execution parameter for `compute_shuffled_pca` and `compute_selection_metrics`, with oversubscription-free BLAS/OpenMP thread capping via `threadpoolctl`.
+- Exact simplex active-set QP solver (`optim="active_set"`, alias `"AS"`, after Chen, Mairal & Harchaoui, CVPR 2014) for `A` and `B` subproblems across `AA`, `compute_archetypes`, `compute_selection_metrics`, `compute_bootstrap_variance`, `t_ratio_significance`, and `ArchetypeConfig` (18×–123× faster than `regularized_nnls` while strictly enforcing simplex constraints).
+- Optional `n_jobs` parallel execution parameter for `compute_shuffled_pca` and `compute_selection_metrics`, with oversubscription-free BLAS/OpenMP/Numba thread capping via `threadpoolctl` and `numba.set_num_threads`.
 - Benjamini–Hochberg FDR adjustment (`pval_adj` column and `p_adjust_scope: Literal["global", "per_archetype", "none"] = "per_archetype"`) in `compute_quantile_based_continuous_enrichment` and `compute_quantile_based_categorical_enrichment`, plus `"none"` scope support in `compute_quantile_based_gene_enrichment`.
 - High-dimensional convex-hull guardrail (`max_hull_dim: int | None = 8`) and exact inscribed-simplex interior-point pruning in `compute_t_ratio` and `t_ratio_significance`.
 

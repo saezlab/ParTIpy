@@ -306,6 +306,35 @@ def _compute_A_projected_gradients(
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+def _sum_sq_f64(M: np.ndarray) -> np.float64:
+    acc = np.float64(0.0)
+    for i in range(M.shape[0]):
+        for j in range(M.shape[1]):
+            v = np.float64(M[i, j])
+            acc += v * v
+    return acc
+
+
+@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+def _centered_mean_sq_f64(M: np.ndarray) -> np.float64:
+    n_rows = M.shape[0]
+    n_cols = M.shape[1]
+    if n_rows == 0 or n_cols == 0:
+        return np.float64(0.0)
+    inv_n = np.float64(1.0) / np.float64(n_rows)
+    acc = np.float64(0.0)
+    for j in range(n_cols):
+        s = np.float64(0.0)
+        for i in range(n_rows):
+            s += np.float64(M[i, j])
+        mean_j = s * inv_n
+        for i in range(n_rows):
+            d = np.float64(M[i, j]) - mean_j
+            acc += d * d
+    return acc / np.float64(n_rows * n_cols)
+
+
+@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_A_projected_gradients_jit(
     XZT64: np.ndarray,
     ZZT64: np.ndarray,
@@ -316,8 +345,16 @@ def _compute_A_projected_gradients_jit(
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
+    k_arch = ZZT64.shape[0]
+    c_trace = np.float64(0.0)
+    for i in range(k_arch):
+        c_trace += ZZT64[i, i]
+    mean_z_sq = c_trace / np.float64(max(k_arch, 1))
     mu = np.float32(1.0)
-    min_mu = np.float32(1e-6)
+    if mean_z_sq > 1e3 or (mean_z_sq > 1e-35 and mean_z_sq < 0.1):
+        mu = np.float32(min(max(1.0 / mean_z_sq, 1e-30), 1e30))
+    min_mu = np.float32(1e-35)
+    rss_floor = max(np.float64(1e-9) * norm_X_sq, np.float64(1e-300))
 
     XZT = XZT64.astype(np.float32)
     ZZT = ZZT64.astype(np.float32)
@@ -352,9 +389,11 @@ def _compute_A_projected_gradients_jit(
                     break
 
         if not accepted:
-            break
+            if mu < min_mu:
+                break
+            continue
 
-        denom = prev_RSS + np.float64(1e-9)
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
         delta_RSS = abs(prev_q - cand_q)
         if (delta_RSS / denom) < rel_tol_conv64:
             half_mu = np.float32(0.5) * accepted_mu
@@ -411,7 +450,7 @@ def _compute_B_projected_gradients(
             B=B_arr,
             derivative_max_iter=derivative_max_iter_i32,
             line_search_max_iter=ls_iters,
-            min_mu=np.float32(1e-6),
+            min_mu=np.float32(1e-35),
             rel_tol_ls=rel_tol_ls_f32,
             rel_tol_conv=rel_tol_conv_f32,
         )
@@ -428,7 +467,7 @@ def _compute_B_projected_gradients(
             B=B_arr,
             derivative_max_iter=derivative_max_iter_i32,
             line_search_max_iter=ls_iters,
-            min_mu=np.float32(1e-9),
+            min_mu=np.float32(1e-35),
             rel_tol_ls=rel_tol_ls_f32,
             rel_tol_conv=rel_tol_conv_f32,
         )
@@ -448,7 +487,12 @@ def _compute_B_projected_gradients_core_jit(
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
+    x_var = _centered_mean_sq_f64(X)
     mu = np.float32(1.0)
+    if x_var > 1e2 or (x_var > 1e-35 and x_var < 0.1):
+        mu = np.float32(min(max(1.0 / x_var, 1e-30), 1e30))
+    eff_min_mu = min(min_mu, np.float32(1e-35))
+    rss_floor = max(np.float64(1e-9) * norm_WX_sq, np.float64(1e-300))
     AT_A = AT_A64.astype(np.float32)
     AT_WX = AT_WX64.astype(np.float32)
     scale_grad = np.float32(2.0) / obs_nd
@@ -480,18 +524,20 @@ def _compute_B_projected_gradients_core_jit(
                 break
             else:
                 mu *= np.float32(0.5)
-                if mu < min_mu:
+                if mu < eff_min_mu:
                     break
 
         if not accepted:
-            break
+            if mu < eff_min_mu:
+                break
+            continue
 
         B_curr, B_cand = B_cand, B_curr
         Z_curr = Z_cand
         cand_RSS = max(norm_WX_sq + cand_q, np.float64(0.0))
         delta_RSS = abs(prev_q - cand_q)
         prev_q = cand_q
-        denom = prev_RSS + np.float64(1e-9)
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
         prev_RSS = cand_RSS
         if (delta_RSS / denom) < rel_tol_conv64:
             break
@@ -962,8 +1008,12 @@ def _compute_alpha_jit(
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
     """Update alpha entirely in O(K^2 D) sufficient-statistics space without touching N-sized arrays in the loop."""
+    bx_var = _sum_sq_f64(B_X) / np.float64(max(B_X.size, 1))
     mu = np.float32(1.0)
-    min_mu = np.float32(1e-6)
+    if bx_var > 1e2 or (bx_var > 1e-35 and bx_var < 0.1):
+        mu = np.float32(min(max(1.0 / bx_var, 1e-30), 1e30))
+    min_mu = np.float32(1e-35)
+    rss_floor = max(np.float64(1e-9) * norm_WX_sq, np.float64(1e-300))
 
     AT_A = AT_A64.astype(np.float32)
     AT_WX = AT_WX64.astype(np.float32)
@@ -1004,13 +1054,15 @@ def _compute_alpha_jit(
                     break
 
         if not accepted:
-            break
+            if mu < min_mu:
+                break
+            continue
 
         alpha_curr = alpha_cand
         cand_RSS = max(norm_WX_sq + cand_q, np.float64(0.0))
         delta_RSS = abs(prev_q - cand_q)
         prev_q = cand_q
-        denom = prev_RSS + np.float64(1e-9)
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
         prev_RSS = cand_RSS
         if (delta_RSS / denom) < rel_tol_conv64:
             break
