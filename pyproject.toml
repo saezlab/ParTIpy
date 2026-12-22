@@ -26,6 +26,7 @@ dependencies = [
   "nbformat",
   "tqdm",
   "joblib",
+  "threadpoolctl",
   "numpy",
   "numba",
   "pandas",

@@ -391,3 +391,60 @@ def test_schema_default_coreset_none_and_plotting_draw_regressions() -> None:
     plt.close(fig_a)
     fig_b = plot_bootstrap_2D(adata8, result_filters={"n_archetypes": 8}).draw()
     plt.close(fig_b)
+
+
+@pytest.mark.github_actions
+def test_incremental_furthest_sum_matches_reference_cdist_indices() -> None:
+    from partipy.initialize import _init_furthest_sum, _project_onto_segment_2
+    from scipy.spatial.distance import cdist
+
+    X, _, _ = simulate_archetypes(n_samples=250, n_archetypes=6, n_dimensions=7, noise_std=0.05, seed=31)
+    X32 = np.ascontiguousarray(X, dtype=np.float32)
+
+    for seed in (0, 42, 123):
+        for k in (2, 5, 8):
+            rng = np.random.default_rng(seed=seed)
+            first_idx = int(rng.choice(X32.shape[0], size=1)[0])
+            all_indices = np.arange(X32.shape[0], dtype=int)
+            ref_selected = [first_idx]
+            for step in range(1, k + 11):
+                if step > (k - 1):
+                    ref_selected = ref_selected[1:]
+                dists = cdist(X32[ref_selected, :], X32, metric="euclidean")
+                mean_d = dists.mean(axis=0)
+                zero_d = dists.min(axis=0)
+                allowed = all_indices[zero_d > 0]
+                ref_selected.append(int(allowed[np.argmax(mean_d[zero_d > 0])]))
+
+            B_fast, fast_selected = _init_furthest_sum(X32, n_archetypes=k, seed=seed, return_indices=True)
+            assert fast_selected == ref_selected
+            assert B_fast.shape == (k, X32.shape[0])
+
+    # Verify closed-form k=2 segment projection is exact (achieves <= RSS of 300-step PCHA)
+    A_seg, sq_res = _project_onto_segment_2(X32, X32[0], X32[1])
+    Z2 = np.ascontiguousarray(X32[:2], dtype=np.float32)
+    A_pcha = _compute_A_projected_gradients(
+        X=X32, Z=Z2, A=_init_A(X32.shape[0], 2, seed=0), derivative_max_iter=300, rel_tol_conv=1e-7
+    )
+    assert float(_compute_RSS_AZ(X32, A_seg, Z2)) <= float(_compute_RSS_AZ(X32, A_pcha, Z2)) + 1e-5
+    np.testing.assert_allclose(A_seg, A_pcha, atol=6e-3)
+    np.testing.assert_allclose(sq_res, np.sum((X32 - A_seg @ Z2) ** 2, axis=1), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.github_actions
+def test_shuffled_pca_parallel_parity_and_capped_threadpool_limits() -> None:
+    from partipy._threading import _capped_threadpool_limits
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    X, _, _ = simulate_archetypes(n_samples=240, n_archetypes=3, n_dimensions=12, noise_std=0.02, seed=19)
+    adata = anndata.AnnData(X=X.copy())
+    df_serial = pt.compute_shuffled_pca(adata, n_components=8, n_shuffle=6, seed=77, n_jobs=1, save_to_anndata=False)
+    df_parallel = pt.compute_shuffled_pca(adata, n_components=8, n_shuffle=6, seed=77, n_jobs=2, save_to_anndata=False)
+    assert df_serial is not None and df_parallel is not None
+    pd.testing.assert_frame_equal(df_serial, df_parallel, rtol=1e-5, atol=1e-5)
+
+    # Stricter outer threadpool limit (1) must never be raised by an inner cap (4)
+    with threadpool_limits(limits=1):
+        with _capped_threadpool_limits(4):
+            for info in threadpool_info():
+                assert int(info["num_threads"]) <= 1

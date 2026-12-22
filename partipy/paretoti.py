@@ -14,6 +14,7 @@ from scipy.spatial.distance import cdist
 from tqdm import tqdm
 
 from ._docs import docs
+from ._threading import _capped_threadpool_limits
 from .arch import AA
 from .io import ensure_archetype_config_keys
 from .schema import (
@@ -269,6 +270,7 @@ def compute_selection_metrics(
     coreset_size: None | int = None,
     delta: float = 0.0,
     seed: int = 42,
+    n_jobs: int = -1,
     save_to_anndata: bool = True,
     return_result: bool = False,
     verbose: bool = False,
@@ -365,6 +367,7 @@ def compute_selection_metrics(
         "coreset_fraction": coreset_fraction,
         "coreset_size": coreset_size,
         "delta": delta,
+        "n_jobs": n_jobs,
         "verbose": verbose,
     }
 
@@ -698,6 +701,7 @@ def compute_bootstrap_variance(
             coreset_size=coreset_size,
             delta=delta,
             seed=seed,
+            n_jobs=n_jobs,
             save_to_anndata=save_to_anndata,
             return_result=True,
             archetypes_only=False,
@@ -708,27 +712,36 @@ def compute_bootstrap_variance(
         idx_bootstrap = rng.choice(n_samples, size=(n_bootstrap, n_samples), replace=True)
 
         def compute_bootstrap_z(idx, n_archetypes=n_archetypes):
-            return (
-                AA(
-                    n_archetypes=n_archetypes,
-                    optim=optim,
-                    init=init,
-                    weight=weight,
-                    max_iter=max_iter,
-                    early_stopping=early_stopping,
-                    rel_tol=rel_tol,
-                    coreset_algorithm=coreset_algorithm,
-                    coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
-                    coreset_size=coreset_size,
-                    delta=delta,
-                    seed=seed,
-                    **optim_kwargs,
+            thread_cap = 1 if n_jobs != 1 else (2 if (n_samples * n_features) < 200_000 else 4)
+            with _capped_threadpool_limits(thread_cap):
+                return (
+                    AA(
+                        n_archetypes=n_archetypes,
+                        optim=optim,
+                        init=init,
+                        weight=weight,
+                        max_iter=max_iter,
+                        early_stopping=early_stopping,
+                        rel_tol=rel_tol,
+                        coreset_algorithm=coreset_algorithm,
+                        coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
+                        coreset_size=coreset_size,
+                        delta=delta,
+                        seed=seed,
+                        **optim_kwargs,
+                    )
+                    .fit(X[idx, :])
+                    .Z
                 )
-                .fit(X[idx, :])
-                .Z
-            )
 
-        if verbose:
+        if n_jobs == 1:
+            iter_indices = (
+                tqdm(idx_bootstrap, total=n_bootstrap, desc=f"Testing {n_archetypes} Archetypes")
+                if verbose
+                else idx_bootstrap
+            )
+            Z_list = [compute_bootstrap_z(idx) for idx in iter_indices]
+        elif verbose:
             Z_list = Parallel(n_jobs=n_jobs)(
                 delayed(compute_bootstrap_z)(idx)
                 for idx in tqdm(idx_bootstrap, total=n_bootstrap, desc=f"Testing {n_archetypes} Archetypes")
@@ -1003,18 +1016,25 @@ def t_ratio_significance(
     rng_list = [np.random.default_rng(rng_master.integers(int(1e9))) for _ in range(n_iter)]
 
     def compute_randomized_metrics(rng_inner):
-        X_perm = np.column_stack([rng_inner.permutation(X[:, col_idx]) for col_idx in range(n_features)])
-        AA_perm = AA(**aa_kwargs)
-        AA_perm.fit(X_perm)
-        Z_perm = AA_perm.Z
-        rss_perm = AA_perm.RSS
-        t_ratio_perm = _compute_t_ratio(X_perm, Z_perm)
-        return t_ratio_perm, rss_perm
+        thread_cap = 1 if n_jobs != 1 else 4
+        with _capped_threadpool_limits(thread_cap):
+            X_perm = np.empty_like(X, order="F")
+            for col_idx in range(n_features):
+                X_perm[:, col_idx] = X[:, col_idx]
+                rng_inner.shuffle(X_perm[:, col_idx])
+            AA_perm = AA(**aa_kwargs)
+            AA_perm.fit(X_perm)
+            Z_perm = AA_perm.Z
+            rss_perm = AA_perm.RSS
+            t_ratio_perm = _compute_t_ratio(X_perm, Z_perm)
+            return t_ratio_perm, rss_perm
 
-    # Parallel computation
-    results = Parallel(n_jobs=n_jobs)(
-        delayed(compute_randomized_metrics)(rng) for rng in tqdm(rng_list, desc="Randomizing")
-    )
+    if n_jobs == 1:
+        results = [compute_randomized_metrics(rng) for rng in tqdm(rng_list, desc="Randomizing")]
+    else:
+        results = Parallel(n_jobs=n_jobs)(
+            delayed(compute_randomized_metrics)(rng) for rng in tqdm(rng_list, desc="Randomizing")
+        )
 
     t_ratios_perm, rss_perm = map(np.array, zip(*results, strict=False))
 
@@ -1225,32 +1245,34 @@ def compute_archetypes(
 
     # ------------------ compute (cache miss or forced) ------------------
     def _compute_archetypes_single(seed_val: int):
-        model = AA(
-            n_archetypes=n_archetypes,
-            init=init,
-            optim=optim,
-            weight=weight,
-            max_iter=max_iter,
-            rel_tol=rel_tol,
-            early_stopping=early_stopping,
-            coreset_algorithm=coreset_algorithm,
-            coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
-            coreset_size=coreset_size,
-            delta=delta,
-            verbose=verbose,
-            seed=seed_val,
-            **optim_kwargs,
-        )
-        model.fit(X)
-        return {
-            "A": model.A,
-            "B": model.B,
-            "Z": model.Z,
-            "RSS": model.RSS_trace,
-            "RSS_full": model.RSS,
-            "varexpl": model.varexpl,
-            "seed": seed_val,
-        }
+        thread_cap = 1 if n_jobs != 1 else (2 if X.size < 200_000 else 4)
+        with _capped_threadpool_limits(thread_cap):
+            model = AA(
+                n_archetypes=n_archetypes,
+                init=init,
+                optim=optim,
+                weight=weight,
+                max_iter=max_iter,
+                rel_tol=rel_tol,
+                early_stopping=early_stopping,
+                coreset_algorithm=coreset_algorithm,
+                coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
+                coreset_size=coreset_size,
+                delta=delta,
+                verbose=verbose,
+                seed=seed_val,
+                **optim_kwargs,
+            )
+            model.fit(X)
+            return {
+                "A": model.A,
+                "B": model.B,
+                "Z": model.Z,
+                "RSS": model.RSS_trace,
+                "RSS_full": model.RSS,
+                "varexpl": model.varexpl,
+                "seed": seed_val,
+            }
 
     if n_jobs == 1:
         results_list = [_compute_archetypes_single(seed_val=s) for s in seeds]
