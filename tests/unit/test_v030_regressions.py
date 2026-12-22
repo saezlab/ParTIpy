@@ -448,3 +448,24 @@ def test_shuffled_pca_parallel_parity_and_capped_threadpool_limits() -> None:
         with _capped_threadpool_limits(4):
             for info in threadpool_info():
                 assert int(info["num_threads"]) <= 1
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize("weight_mode", ["bisquare", "huber"])
+def test_robust_aa_2d_vignette_preserves_triangle_corners(weight_mode: str) -> None:
+    """Ensure full-dimensional 2D triangle (K=3, D=2) with zero-residual interior does not shrink inward."""
+    X, _, Z_true = simulate_archetypes(n_samples=1_000, n_archetypes=3, n_dimensions=2, noise_std=0.10, seed=123)
+    rng = np.random.default_rng(seed=42)
+    outliers = rng.normal(loc=np.array([-1.0, 1.5]), scale=(0.1, 0.1), size=(5, 2))
+    X_wo = np.vstack([X, outliers])
+
+    model = AA(n_archetypes=3, weight=weight_mode, early_stopping=False).fit(X_wo)
+    Z_hat = align_archetypes(Z_true, model.Z)
+    rel_err = compute_relative_rowwise_l2_distance(Z_true, Z_hat)
+    assert float(np.mean(rel_err)) < 0.12
+    assert float(np.max(rel_err)) < 0.16
+    assert float(np.median(model.W[:1000])) > 0.90
+    if weight_mode == "bisquare":
+        np.testing.assert_allclose(model.W[1000:], 0.0, atol=1e-7)
+    else:
+        assert float(np.max(model.W[1000:])) < 0.15
