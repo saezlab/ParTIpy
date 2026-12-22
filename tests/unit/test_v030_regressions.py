@@ -633,8 +633,7 @@ def test_compute_archetypes_ranks_robust_restarts_by_robust_loss() -> None:
     pt.compute_archetypes(adata, n_archetypes=4, weight="bisquare", init="uniform", n_restarts=5, seed=12, n_jobs=1)
     chosen = pt.get_aa_result(adata, n_archetypes=4)
 
-    ss = np.random.SeedSequence(12)
-    seeds = [int(s.generate_state(1)[0]) for s in ss.spawn(5)]
+    seeds = [int(s) for s in np.random.default_rng(12).choice(a=int(1e9), size=5, replace=False)]
     losses = [
         float(pt.AA(n_archetypes=4, weight="bisquare", init="uniform", seed=s).fit(X).RSS_trace[-1]) for s in seeds
     ]
