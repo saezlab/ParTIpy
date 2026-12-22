@@ -302,7 +302,7 @@ While the objective in Equation~\ref{eq:objective} is non-convex, it is biconvex
     \end{algorithmic}
 \end{algorithm}
 
-Building on the alternating scheme in Algorithm~\ref{alg:proto}, we implement three solver variants—(i) regularised non-negative least squares (RNNLS) \autocite{cutlerArchetypalAnalysis1994}, (ii) principal convex-hull analysis (PCHA) \autocite{morupArchetypalAnalysisMachine2012}, and (iii) a projection-free Frank-Wolfe (FW) update \autocite{bauckhageArchetypalAnalysisAutoencoder2015} - each differing in how the simplex constraints are enforced. The next three subsections detail these variants.  For a broader survey of alternative optimisers, the reader is referred to \textcite{alcacerSurveyArchetypalAnalysis2025}.
+Building on the alternating scheme in Algorithm~\ref{alg:proto}, we implement four solver variants—(i) regularised non-negative least squares (RNNLS) \autocite{cutlerArchetypalAnalysis1994}, (ii) principal convex-hull analysis (PCHA) \autocite{morupArchetypalAnalysisMachine2012}, (iii) a projection-free Frank-Wolfe (FW) update \autocite{bauckhageArchetypalAnalysisAutoencoder2015}, and (iv) an active-set simplex quadratic programming (\texttt{active\_set}) solver \autocite{chenFastRobustArchetypal2014}—each differing in how the simplex constraints are enforced. The next four subsections detail these variants. For a broader survey of alternative optimisers, the reader is referred to \textcite{alcacerSurveyArchetypalAnalysis2025}.
 
 \subsubsection{Regularized Nonnegative Least Squares (RNNLS)}
 
@@ -592,6 +592,97 @@ Following the derivation of the FW update of $\mathbf{A}$, the FW update for $\m
         \EndFor
     \EndFor
     \State \textbf{Return:} $\mathbf{B}^{(T+1)}$
+    \end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Active-Set Simplex Quadratic Programming}
+\label{subsubsec:active_set}
+
+Whereas PCHA and Frank-Wolfe take first-order steps across the entire simplex, \textcite{chenFastRobustArchetypal2014} observed that optimal barycentric coordinates $\mathbf{a}_n \in \Delta_{K-1}$ and archetype convex-hull weights $\mathbf{b}_k \in \Delta_{N-1}$ typically lie on low-dimensional faces of their respective simplices. Exploiting this sparsity, the active-set (\texttt{active\_set}) solver computes exact quadratic-programming updates on small working supports.
+
+\paragraph{Updating $\mathbf{A}$.}
+For fixed archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$, let $\mathbf{Q} = \mathbf{Z}\mathbf{Z}^T \in \mathbb{R}^{K \times K}$ and $\mathbf{c}_n = \mathbf{Z}\mathbf{x}_n \in \mathbb{R}^K$. Minimizing $\|\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n\|_2^2$ over $\mathbf{a}_n \in \Delta_{K-1}$ is equivalent to the convex quadratic program
+\begin{equation}
+    \label{eq:as_update_A_qp}
+    \min_{\mathbf{a}_n \in \Delta_{K-1}} f_n(\mathbf{a}_n) := \frac{1}{2} \mathbf{a}_n^T \mathbf{Q} \mathbf{a}_n - \mathbf{c}_n^T \mathbf{a}_n.
+\end{equation}
+For each sample $n$, we maintain a feasible iterate $\mathbf{a}_n \in \Delta_{K-1}$ together with an active index set $\mathcal{A} \subseteq \{1, \dots, K\}$ such that $a_{nk} = 0$ for all $k \notin \mathcal{A}$ (warm-started from the positive support of the previous outer iteration, or initialized at the single best vertex $k^\star = \arg\min_k (\frac{1}{2} Q_{kk} - c_{nk})$).
+
+At each inner step, we first solve the equality-constrained subproblem restricted to $\mathcal{A}$,
+\begin{equation}
+    \min_{\mathbf{u} \in \mathbb{R}^{|\mathcal{A}|}} \frac{1}{2} \mathbf{u}^T \mathbf{Q}_{\mathcal{A},\mathcal{A}} \mathbf{u} - \mathbf{c}_{n,\mathcal{A}}^T \mathbf{u} \quad \text{subject to} \quad \mathbf{1}_{|\mathcal{A}|}^T \mathbf{u} = 1.
+\end{equation}
+Using a small diagonal ridge $\varepsilon \mathbf{I}_{|\mathcal{A}|}$ ($\varepsilon = 10^{-11}$) to safeguard against affine rank deficiency when $|\mathcal{A}| > D$, the KKT stationarity system $(\mathbf{Q}_{\mathcal{A},\mathcal{A}} + \varepsilon \mathbf{I}_{|\mathcal{A}|})\mathbf{u}^\star + \nu \mathbf{1}_{|\mathcal{A}|} = \mathbf{c}_{n,\mathcal{A}}$ is solved via a $|\mathcal{A}| \times |\mathcal{A}|$ Cholesky factorization for $\mathbf{w} = (\mathbf{Q}_{\mathcal{A},\mathcal{A}} + \varepsilon \mathbf{I}_{|\mathcal{A}|})^{-1}\mathbf{c}_{n,\mathcal{A}}$ and $\mathbf{v} = (\mathbf{Q}_{\mathcal{A},\mathcal{A}} + \varepsilon \mathbf{I}_{|\mathcal{A}|})^{-1}\mathbf{1}_{|\mathcal{A}|}$, yielding
+\begin{equation}
+    \label{eq:as_subproblem_closed_form}
+    \nu = \frac{\mathbf{1}_{|\mathcal{A}|}^T \mathbf{w} - 1}{\mathbf{1}_{|\mathcal{A}|}^T \mathbf{v}}, \qquad \mathbf{u}^\star = \mathbf{w} - \nu \mathbf{v}.
+\end{equation}
+Let $\mathbf{q}_{\mathcal{A}} = \mathbf{u}^\star - \mathbf{a}_{n,\mathcal{A}}$ (which satisfies $\mathbf{1}_{|\mathcal{A}|}^T \mathbf{q}_{\mathcal{A}} = 0$). Two cases arise:
+\begin{enumerate}
+    \item If $\mathbf{q}_{\mathcal{A}} \neq \mathbf{0}$, we advance along $\mathbf{q}_{\mathcal{A}}$ by the largest step preserving non-negativity,
+    \begin{equation}
+        \gamma = \min\!\left(\{1\} \cup \left\{ -\frac{a_{nk}}{q_k} \;\middle|\; k \in \mathcal{A},\; q_k < 0 \right\}\right) \in [0, 1],
+    \end{equation}
+    setting $\mathbf{a}_{n,\mathcal{A}} \gets \mathbf{a}_{n,\mathcal{A}} + \gamma \mathbf{q}_{\mathcal{A}}$. Whenever $\gamma < 1$, a blocking coordinate reaches zero and is removed from $\mathcal{A}$.
+    \item If $\mathbf{q}_{\mathcal{A}} = \mathbf{0}$, $\mathbf{a}_n$ is optimal on the face $\mathcal{A}$. Computing the full gradient $\mathbf{g}_n = \mathbf{Q}\mathbf{a}_n - \mathbf{c}_n \in \mathbb{R}^K$ and the active Lagrange multiplier $\mu_n = \frac{1}{|\mathcal{A}|}\sum_{k \in \mathcal{A}} g_{nk}$, the KKT conditions for~\eqref{eq:as_update_A_qp} hold globally on $\Delta_{K-1}$ if and only if $g_{nj} \geq \mu_n$ for all $j \notin \mathcal{A}$. Otherwise, the coordinate $j^\star = \arg\min_{j \notin \mathcal{A}} g_{nj}$ with the most negative reduced cost is added to $\mathcal{A}$ (with $a_{n,j^\star} = 0$) and the loop repeats.
+\end{enumerate}
+The resulting parallel active-set procedure for $\mathbf{A}$ is summarized in Algorithm~\ref{alg:active_set_update_A}.
+
+\begin{algorithm}[H]
+    \caption{Update A via Active-Set Simplex QP}
+    \label{alg:active_set_update_A}
+    \begin{algorithmic}[1]
+    \State \textbf{Input:} $\mathbf{X} \in \mathbb{R}^{N \times D}$, $\mathbf{Z} \in \mathbb{R}^{K \times D}$, warm-start $\mathbf{A} \in F(N, K)$
+    \State \textbf{Output:} Updated $\mathbf{A} \in F(N, K)$
+    \State Precompute $\mathbf{Q} \gets \mathbf{Z}\mathbf{Z}^T$ and $\mathbf{C} \gets \mathbf{X}\mathbf{Z}^T$
+    \For{$n = 1$ to $N$ (in parallel)}
+        \State Initialize $\mathbf{a}_n$ and active set $\mathcal{A} \gets \{k : a_{nk} > 0\}$ (or $\{ \arg\min_k (\frac{1}{2}Q_{kk} - C_{nk}) \}$ if empty)
+        \Repeat
+            \State Compute $\mathbf{u}^\star$ on $\mathcal{A}$ via~\eqref{eq:as_subproblem_closed_form} and set $\mathbf{q}_{\mathcal{A}} \gets \mathbf{u}^\star - \mathbf{a}_{n,\mathcal{A}}$
+            \If{$\|\mathbf{q}_{\mathcal{A}}\|_\infty > 0$}
+                \State $\gamma \gets \min\!\left(\{1\} \cup \{-a_{nk}/q_k : k \in \mathcal{A},\; q_k < 0\}\right)$
+                \State $\mathbf{a}_{n,\mathcal{A}} \gets \mathbf{a}_{n,\mathcal{A}} + \gamma \mathbf{q}_{\mathcal{A}}$
+                \If{$\gamma < 1$}
+                    \State Remove blocking coordinate $k_{\mathrm{drop}}$ with $a_{n,k_{\mathrm{drop}}} = 0$ from $\mathcal{A}$
+                \EndIf
+            \Else
+                \State $\mathbf{g}_n \gets \mathbf{Q}\mathbf{a}_n - \mathbf{C}_{n,:}^T$, \quad $\mu_n \gets \frac{1}{|\mathcal{A}|}\sum_{k \in \mathcal{A}} g_{nk}$
+                \If{$\min_{j \notin \mathcal{A}} g_{nj} < \mu_n$}
+                    \State $\mathcal{A} \gets \mathcal{A} \cup \{\arg\min_{j \notin \mathcal{A}} g_{nj}\}$
+                \Else
+                    \State \textbf{break} \Comment{Global KKT conditions satisfied on $\Delta_{K-1}$}
+                \EndIf
+            \EndIf
+        \Until{terminated}
+    \EndFor
+    \State \textbf{Return:} $\mathbf{A}$
+    \end{algorithmic}
+\end{algorithm}
+
+\paragraph{Updating $\mathbf{B}$ via Cyclic Convex-Hull Projection.}
+Directly applying Algorithm~\ref{alg:active_set_update_A} to $\mathbf{B} \in F(K, N)$ would require forming $\mathbf{X}\mathbf{X}^T \in \mathbb{R}^{N \times N}$. Instead, following \textcite{chenFastRobustArchetypal2014}, we update the rows $\mathbf{b}_1^T, \dots, \mathbf{b}_K^T$ of $\mathbf{B}$ cyclically ($k = 1, \dots, K$). More generally, allowing diagonal sample weights $\mathbf{W}$ ($\tilde{\mathbf{X}} = \mathbf{W}\mathbf{X}$, $\tilde{\mathbf{A}} = \mathbf{W}\mathbf{A}$; $\mathbf{W} = \mathbf{I}_N$ in unweighted AA) and hull-relaxation factors $\boldsymbol{\alpha} \in \mathbb{R}_{>0}^K$ ($\mathbf{z}_k = \alpha_k \mathbf{X}^T \mathbf{b}_k$; $\boldsymbol{\alpha} = \mathbf{1}_K$ when $\delta = 0$), holding $\mathbf{z}_\ell$ fixed for all $\ell \neq k$ and completing the square in $\|\tilde{\mathbf{X}} - \tilde{\mathbf{A}}\mathbf{Z}\|_F^2$ with respect to $\mathbf{b}_k \in \Delta_{N-1}$ yields the Euclidean convex-hull projection subproblem
+\begin{equation}
+    \label{eq:as_update_B_proj}
+    \mathbf{b}_k \gets \underset{\mathbf{b}_k \in \Delta_{N-1}}{\argmin} \left\| \mathbf{X}^T \mathbf{b}_k - \mathbf{t}_k \right\|_2^2, \qquad
+    \mathbf{t}_k = \frac{1}{\alpha_k (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{kk}} \left( \tilde{\mathbf{X}}^T \tilde{\mathbf{a}}_{:,k} - \sum_{\ell \neq k} (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{k\ell} \mathbf{z}_\ell \right) \in \mathbb{R}^D,
+\end{equation}
+whenever $\alpha_k (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{kk} > 0$. We solve~\eqref{eq:as_update_B_proj} using the same active-set simplex QP on $\Delta_{N-1}$ without materializing $\mathbf{X}\mathbf{X}^T$: by Carath\'eodory's theorem, any point in $\operatorname{conv}(\mathbf{X}) \subset \mathbb{R}^D$ is a convex combination of at most $D + 1$ vertices, so the active Gram matrix $\mathbf{Q}_{\mathcal{A},\mathcal{A}} = \mathbf{X}_{\mathcal{A},:}\mathbf{X}_{\mathcal{A},:}^T \in \mathbb{R}^{|\mathcal{A}| \times |\mathcal{A}|}$ remains of size $\mathcal{O}(D)$ and is updated incrementally in $\mathcal{O}(|\mathcal{A}| D)$ time, while the full KKT gradient $\mathbf{g}_k = \mathbf{X}(\mathbf{X}^T \mathbf{b}_k - \mathbf{t}_k) \in \mathbb{R}^N$ requires only an $\mathcal{O}(ND)$ matrix-vector product. After updating $\mathbf{b}_k$, we immediately refresh $\mathbf{z}_k \gets \alpha_k \mathbf{X}^T \mathbf{b}_k$ before advancing to $k + 1$ (Algorithm~\ref{alg:active_set_update_B}).
+
+\begin{algorithm}[H]
+    \caption{Update B via Cyclic Active-Set Convex-Hull Projection}
+    \label{alg:active_set_update_B}
+    \begin{algorithmic}[1]
+    \State \textbf{Input:} $\mathbf{X} \in \mathbb{R}^{N \times D}$, weighted $\tilde{\mathbf{X}}, \tilde{\mathbf{A}}$, warm-start $\mathbf{B} \in F(K, N)$, scale $\boldsymbol{\alpha} \in \mathbb{R}_{>0}^K$
+    \State \textbf{Output:} Updated $\mathbf{B} \in F(K, N)$
+    \State Precompute $\mathbf{M} \gets \tilde{\mathbf{A}}^T \tilde{\mathbf{A}} \in \mathbb{R}^{K \times K}$, $\mathbf{P} \gets \tilde{\mathbf{A}}^T \tilde{\mathbf{X}} \in \mathbb{R}^{K \times D}$, and $\mathbf{Z} \gets \operatorname{diag}(\boldsymbol{\alpha})\mathbf{B}\mathbf{X}$
+    \For{$k = 1$ to $K$}
+        \If{$\alpha_k M_{kk} > 0$}
+            \State $\mathbf{t}_k \gets \frac{1}{\alpha_k M_{kk}} \left( \mathbf{P}_{k,:}^T - \sum_{\ell \neq k} M_{k\ell} \mathbf{Z}_{\ell,:}^T \right)$
+            \State Solve $\mathbf{b}_k \gets \arg\min_{\mathbf{b} \in \Delta_{N-1}} \frac{1}{2}\|\mathbf{X}^T \mathbf{b}\|_2^2 - \mathbf{t}_k^T (\mathbf{X}^T \mathbf{b})$ via active-set QP with incremental $\mathbf{X}_{\mathcal{A},:}\mathbf{X}_{\mathcal{A},:}^T$
+            \State $\mathbf{Z}_{k,:} \gets \alpha_k \mathbf{b}_k^T \mathbf{X}$
+        \EndIf
+    \EndFor
+    \State \textbf{Return:} $\mathbf{B}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -1069,9 +1160,21 @@ After a minimum number of warm-up iterations, we terminate the optimization if $
 
 By default, the \href{https://github.com/saezlab/ParTIpy/blob/f0e2c9df82ba9ef18322ac9d97c085c14019bdf7/partipy/paretoti.py#L556-L716}{\texttt{compute\_archetypes}} function runs the optimization five times with different random seeds, retaining only the result with the lowest RSS.
 
-% \subsection{Robust Archetypal Analysis}
+\subsection{Robust Archetypal Analysis}
+\label{subsec:robust_aa}
 
-% TODO
+To limit the sensitivity of squared-error archetypal analysis to extreme outliers, we optionally replace the squared Euclidean residual norm by an isotropic M-estimator loss \autocite{eugsterWeightedRobustArchetypal2011, chenFastRobustArchetypal2014, foxRobustRegrssion2013}:
+\begin{equation}
+    \label{eq:robust_aa_objective}
+    \min_{\mathbf{A} \in F(N, K),\; \mathbf{B} \in F(K, N)} \sum_{n=1}^N \rho\!\left(r_n\right), \qquad r_n = \left\| \mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n \right\|_2, \quad \mathbf{Z} = \mathbf{B}\mathbf{X},
+\end{equation}
+where $\rho : \mathbb{R}_{\geq 0} \to \mathbb{R}_{\geq 0}$ is either the Huber loss (with threshold $\delta_{\mathrm{H}} = 1.345\,\hat{\sigma}$ and weight function $w(r) = \min(1, \delta_{\mathrm{H}} / r)$) or Tukey's redescending bisquare loss (with cutoff $c = 6\,\hat{s}$ and weight function $w(r) = (1 - (r/c)^2)^2 \mathbb{I}(r < c)$). Here $\hat{s}$ ($\hat{\sigma} = \hat{s} / 0.6745$) is estimated high-breakdown and scale-equivariantly from the exterior inlier residuals $\{r_n : 0.1\, q_{0.85}(\mathbf{r}) < r_n \leq q_{0.85}(\mathbf{r})\}$, preventing zero-residual polytope interior points (when $D \leq K - 1$) from collapsing the scale estimate while excluding up to $15\%$ extreme outliers.
+
+Before optimization, when centering and scaling are enabled in robust mode, $\mathbf{X}$ is centered by its coordinate-wise median and scaled by $\operatorname{median}_n(\|\mathbf{x}_n\|_2)/\sqrt{D}$, and initial archetypes are seeded on high-density candidate inliers filtered by $k$-nearest-neighbor distances. At each outer iteration $t$, Majorization--Minimization (iteratively reweighted least squares, IRLS) \autocite{chenFastRobustArchetypal2014} updates $\mathbf{A}^{(t+1)} = \arg\min_{\mathbf{A} \in F(N,K)} \|\mathbf{X} - \mathbf{A}\mathbf{Z}^{(t)}\|_F^2$, refreshes sample weights $w_n^{(t)} = w(r_n^{(t+1)})$, and solves the weighted subproblem
+\begin{equation}
+    \mathbf{B}^{(t+1)} \gets \underset{\mathbf{B} \in F(K, N):\, \operatorname{supp}(\mathbf{B}) \subseteq \mathcal{C}^{(t)}}{\argmin} \left\| \mathbf{D}^{(t)} \left( \mathbf{X} - \mathbf{A}^{(t+1)} \mathbf{B} \mathbf{X} \right) \right\|_F^2, \qquad \mathbf{D}^{(t)} = \operatorname{diag}\!\left(\sqrt{w_1^{(t)}}, \dots, \sqrt{w_N^{(t)}}\right),
+\end{equation}
+restricted to the active non-outlier hull support $\mathcal{C}^{(t)}$ ($w_n^{(t)} > 0$ for bisquare; $r_n^{(t+1)} \leq 6\hat{s}$ for Huber) so zero-weight outliers cannot serve as convex-hull vertices, while monitoring monotone decrease of~\eqref{eq:robust_aa_objective}.
 
 \section{Number of Archetypes}
 

@@ -16,7 +16,7 @@ To infer this geometry, [archetypal analysis](https://doi.org/10.1080/00401706.1
 
 ## Key Features
 
-- **Scalable Archetypal Analysis**: Multiple initializers (`plus_plus`, `furthest_sum`, `uniform`), solvers (`PCHA`, `FW`, `regularized_nnls`), hull-relaxation (`delta`), M-estimator outlier robustness (`huber`, `bisquare`), and [coreset acceleration](https://papers.nips.cc/paper_files/paper/2019/file/7f278ad602c7f47aa76d1bfc90f20263-Paper.pdf) scaling to millions of cells.
+- **Scalable Archetypal Analysis**: Multiple initializers (`plus_plus`, `furthest_sum`, `uniform`), solvers (`PCHA`, `FW`, `active_set`, `regularized_nnls`), hull-relaxation (`delta`), M-estimator outlier robustness (`huber`, `bisquare`), and [coreset acceleration](https://papers.nips.cc/paper_files/paper/2019/file/7f278ad602c7f47aa76d1bfc90f20263-Paper.pdf) scaling to millions of cells.
 - **Principled Model Selection**: Shuffled-PCA dimensionality selection, variance explained (R²), information-theoretic criteria, bootstrap archetype stability, and t-ratio polytope significance testing.
 - **Biological Characterization & `scverse` Interoperability**: Native `AnnData` caching and accessors, kernel-weighted archetype expression and metadata aggregation, ParTI quantile-bin enrichment, pathway/TF activity inference via [`decoupler`](https://decoupler-py.readthedocs.io/), spatial mapping, and ligand–receptor crosstalk networks via [`LIANA+`](https://liana-py.readthedocs.io/).
 
