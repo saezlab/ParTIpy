@@ -443,7 +443,7 @@ class AA:
             self.RSS_trace[n_iter] = float(RSS)
             max_window = min(n_iter, 20)
             if self.weight:
-                win_start = max(0, n_iter - max_window + 1)
+                win_start = max(0, n_iter - 19)
                 rel_delta_RSS_mean_last_n = float(np.mean(robust_step_rel_deltas[win_start : (n_iter + 1)]))
             elif n_iter > 0:
                 prev_slice = self.RSS_trace[(n_iter - max_window) : n_iter]
