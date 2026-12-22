@@ -263,8 +263,17 @@ def _init_plus_plus(
             A_prev = _compute_A_projected_gradients(X=X, Z=Z, A=A_warm)
             sq_res = _row_sq_residuals_AZ(X, A_prev, Z)
 
-        p = sq_res + float(epsilon)
-        p /= p.sum()
+        p = np.asarray(sq_res, dtype=np.float64) + float(epsilon)
+        if step < n_samples:
+            p[selected_indices] = 0.0
+        p_sum = float(p.sum())
+        if p_sum <= 0.0:
+            p = np.ones(n_samples, dtype=np.float64)
+            if step < n_samples:
+                p[selected_indices] = 0.0
+            p /= p.sum()
+        else:
+            p /= p_sum
         selected_indices.append(int(rng.choice(a=n_samples, size=1, p=p)[0]))
 
     B = _construct_B_from_indices(X=X, indices=selected_indices)

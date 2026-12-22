@@ -103,40 +103,46 @@ def _step_and_normalize_rows(prev_M: np.ndarray, G: np.ndarray, mu: np.float32) 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _step_and_normalize_rows_into(prev_M: np.ndarray, G: np.ndarray, mu: np.float32, out: np.ndarray) -> None:
     n_rows, n_cols = prev_M.shape
+    mu64 = np.float64(mu)
     for i in range(n_rows):
-        row_sum = np.float32(0.0)
+        row_sum = np.float64(0.0)
         for j in range(n_cols):
-            val = prev_M[i, j] - mu * G[i, j]
-            if val > np.float32(0.0):
-                out[i, j] = val
-                row_sum += val
+            val = np.float64(prev_M[i, j]) - mu64 * np.float64(G[i, j])
+            if val > np.float64(0.0):
+                v32 = np.float32(val)
+                out[i, j] = v32
+                row_sum += np.float64(v32)
             else:
                 out[i, j] = np.float32(0.0)
-        if row_sum > np.float32(0.0):
-            inv_sum = np.float32(1.0) / row_sum
+        if row_sum > np.float64(0.0):
+            inv_sum = np.float64(1.0) / row_sum
             for j in range(n_cols):
-                out[i, j] *= inv_sum
+                out[i, j] = np.float32(np.float64(out[i, j]) * inv_sum)
         else:
             for j in range(n_cols):
                 out[i, j] = prev_M[i, j]
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _eval_quad_A(A: np.ndarray, XZT: np.ndarray, ZZT64: np.ndarray) -> np.float64:
-    """Evaluate <A^T A, Z Z^T> - 2 <A, X Z^T> in float64 without N x D allocations."""
-    ATA = np.dot(A.T, A)
-    k_dim = ZZT64.shape[0]
-    quad = np.float64(0.0)
-    for r in range(k_dim):
-        for c in range(k_dim):
-            quad += np.float64(ATA[r, c]) * ZZT64[r, c]
-    n_rows = A.shape[0]
+def _eval_quad_A(A: np.ndarray, XZT64: np.ndarray, ZZT64: np.ndarray) -> np.float64:
+    """Evaluate <A^T A, Z Z^T> - 2 <A, X Z^T> in float64 without N x D or N x K allocations."""
+    n_rows, k_dim = A.shape
+    ATA64 = np.zeros((k_dim, k_dim), dtype=np.float64)
     lin = np.float64(0.0)
     for i in range(n_rows):
         row_lin = np.float64(0.0)
-        for k in range(k_dim):
-            row_lin += np.float64(A[i, k]) * np.float64(XZT[i, k])
+        for r in range(k_dim):
+            ar = np.float64(A[i, r])
+            row_lin += ar * XZT64[i, r]
+            if ar != np.float64(0.0):
+                for c in range(r, k_dim):
+                    ATA64[r, c] += ar * np.float64(A[i, c])
         lin += row_lin
+    quad = np.float64(0.0)
+    for r in range(k_dim):
+        quad += ATA64[r, r] * ZZT64[r, r]
+        for c in range(r + 1, k_dim):
+            quad += np.float64(2.0) * ATA64[r, c] * ZZT64[r, c]
     return quad - np.float64(2.0) * lin
 
 
@@ -185,16 +191,47 @@ def _eval_quad_Z(Z: np.ndarray, AT_A64: np.ndarray, AT_WX64: np.ndarray) -> np.f
     return quad - np.float64(2.0) * lin
 
 
+def _center_XZ_stats_for_simplex_A(X: np.ndarray, Z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float64]:
+    """Translate X and Z by the float64 centroid of Z and form float64 sufficient statistics."""
+    Z64 = np.asarray(Z, dtype=np.float64)
+    z_mean = Z64.mean(axis=0, keepdims=True)
+    X_c64 = np.asarray(X, dtype=np.float64) - z_mean
+    Z_c64 = Z64 - z_mean
+    XZT64 = np.ascontiguousarray(X_c64 @ Z_c64.T, dtype=np.float64)
+    ZZT64 = np.ascontiguousarray(Z_c64 @ Z_c64.T, dtype=np.float64)
+    norm_X_sq = np.float64(np.sum(X_c64 * X_c64))
+    return XZT64, ZZT64, norm_X_sq
+
+
+def _compute_B_sufficient_stats_f64(eff_A: np.ndarray, WX: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float64]:
+    """Form float64 sufficient statistics (eff_A^T eff_A, eff_A^T WX, ||WX||_F^2) without float32 pre-rounding."""
+    eff_A64 = np.asarray(eff_A, dtype=np.float64)
+    WX64 = np.asarray(WX, dtype=np.float64)
+    AT_A64 = np.ascontiguousarray(eff_A64.T @ eff_A64, dtype=np.float64)
+    AT_WX64 = np.ascontiguousarray(eff_A64.T @ WX64, dtype=np.float64)
+    norm_WX_sq = np.float64(np.sum(WX64 * WX64))
+    return AT_A64, AT_WX64, norm_WX_sq
+
+
 def _compute_A_regularized_nnls(
     X: np.ndarray,
     Z: np.ndarray,
     A: np.ndarray | None = None,
+    derivative_max_iter: int | np.int32 | None = None,
+    line_search_max_iter: int | np.int32 | None = None,
+    rel_tol_ls: float | np.float32 | None = None,
+    rel_tol_conv: float | np.float32 | None = None,
 ) -> np.ndarray:
-    X_padded = np.hstack([X, (LAMBDA * np.ones(X.shape[0]))[:, None]])
-    Zt_padded = np.vstack([Z.T, LAMBDA * np.ones(Z.shape[0])])
+    del A, derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
+    Z64 = np.asarray(Z, dtype=np.float64)
+    z_mean = Z64.mean(axis=0, keepdims=True)
+    X64 = np.asarray(X, dtype=np.float64) - z_mean
+    Z_c64 = Z64 - z_mean
+    X_padded = np.hstack([X64, np.full((X64.shape[0], 1), LAMBDA, dtype=np.float64)])
+    Zt_padded = np.vstack([Z_c64.T, np.full((1, Z_c64.shape[0]), LAMBDA, dtype=np.float64)])
 
     A_out = np.array(
-        [nnls(A=Zt_padded, b=X_padded[n, :], maxiter=5 * Zt_padded.shape[1])[0] for n in range(X.shape[0])]
+        [nnls(A=Zt_padded, b=X_padded[n, :], maxiter=5 * Zt_padded.shape[1])[0] for n in range(X64.shape[0])]
     )
     return A_out.astype(np.float32)
 
@@ -205,24 +242,31 @@ def _compute_B_regularized_nnls(
     A: np.ndarray,
     B: np.ndarray | None = None,
     alpha: np.ndarray | None = None,
+    derivative_max_iter: int | np.int32 | None = None,
+    line_search_max_iter: int | np.int32 | None = None,
+    rel_tol_ls: float | np.float32 | None = None,
+    rel_tol_conv: float | np.float32 | None = None,
 ) -> np.ndarray:
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
+    assert (WX.shape[0] == A.shape[0]) and (WX.shape[1] == X.shape[1])
+    if B is not None:
+        assert (B.shape[0] == A.shape[1]) and (B.shape[1] == X.shape[0])
 
-    Z = np.linalg.lstsq(a=A, b=WX, rcond=None)[0]
-    Z_padded = np.hstack([Z, (LAMBDA * np.ones(Z.shape[0]))[:, None]])
-    Xt_padded = np.vstack([X.T, LAMBDA * np.ones(X.shape[0])])
+    X64 = np.asarray(X, dtype=np.float64)
+    Z = np.linalg.lstsq(a=np.asarray(A, dtype=np.float64), b=np.asarray(WX, dtype=np.float64), rcond=None)[0]
+    Z_padded = np.hstack([Z, np.full((Z.shape[0], 1), LAMBDA, dtype=np.float64)])
+    ones_row = np.full((1, X64.shape[0]), LAMBDA, dtype=np.float64)
     if alpha is None:
+        Xt_padded = np.vstack([X64.T, ones_row])
         B_out = np.array(
             [nnls(A=Xt_padded, b=Z_padded[k, :], maxiter=5 * Xt_padded.shape[1])[0] for k in range(Z.shape[0])]
         )
     else:
-        B_out = np.array(
-            [
-                nnls(A=Xt_padded / alpha[k], b=Z_padded[k, :], maxiter=5 * Xt_padded.shape[1])[0]
-                for k in range(Z.shape[0])
-            ]
-        )
-        B_out /= alpha[:, None]
+        B_rows = []
+        for k in range(Z.shape[0]):
+            Xt_padded_k = np.vstack([float(alpha[k]) * X64.T, ones_row])
+            B_rows.append(nnls(A=Xt_padded_k, b=Z_padded[k, :], maxiter=5 * Xt_padded_k.shape[1])[0])
+        B_out = np.array(B_rows)
     return B_out.astype(np.float32)
 
 
@@ -231,60 +275,53 @@ def _compute_A_projected_gradients(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: int | np.int32 = 80,
+    line_search_max_iter: int | np.int32 = 20,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
-    """Updates the A matrix given the data matrix X and the archetypes Z.
-
-    A is the matrix that provides the best convex approximation of X by Z.
-
-    Parameters
-    ----------
-    X : numpy 2d-array
-        Data matrix with shape (n_samples, n_features).
-    Z : numpy 2d-array
-        Archetypes matrix with shape (n_archetypes, n_features).
-    A : numpy 2d-array
-        A matrix with shape (n_samples, n_archetypes).
-    derivative_max_iter : int
-        Maximum number of steps for optimization.
-
-    Returns
-    -------
-    A : numpy 2d-array
-        Updated A matrix with shape (n_samples, n_archetypes).
-    """
+    """Updates the A matrix given the data matrix X and the archetypes Z."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
 
     derivative_max_iter = np.int32(derivative_max_iter)
+    line_search_max_iter = np.int32(line_search_max_iter)
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
+    XZT64, ZZT64, norm_X_sq = _center_XZ_stats_for_simplex_A(X, Z)
+    A_arr = np.ascontiguousarray(A, dtype=np.float32)
+
     return _compute_A_projected_gradients_jit(
-        X=X, Z=Z, A=A, derivative_max_iter=derivative_max_iter, rel_tol_ls=rel_tol_ls, rel_tol_conv=rel_tol_conv
+        XZT64=XZT64,
+        ZZT64=ZZT64,
+        norm_X_sq=norm_X_sq,
+        A=A_arr,
+        derivative_max_iter=derivative_max_iter,
+        line_search_max_iter=line_search_max_iter,
+        rel_tol_ls=rel_tol_ls,
+        rel_tol_conv=rel_tol_conv,
     )
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_A_projected_gradients_jit(
-    X: np.ndarray,
-    Z: np.ndarray,
+    XZT64: np.ndarray,
+    ZZT64: np.ndarray,
+    norm_X_sq: np.float64,
     A: np.ndarray,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
     mu = np.float32(1.0)
     min_mu = np.float32(1e-6)
 
-    XZT = np.dot(X, Z.T)
-    ZZT = np.dot(Z, Z.T)
-    ZZT64 = ZZT.astype(np.float64)
-    norm_X_sq = _sum_sq_2d_f64(X)
+    XZT = XZT64.astype(np.float32)
+    ZZT = ZZT64.astype(np.float32)
 
     A_curr = A.copy()
     A_cand = np.empty_like(A_curr)
-    prev_q = _eval_quad_A(A_curr, XZT, ZZT64)
+    prev_q = _eval_quad_A(A_curr, XZT64, ZZT64)
     prev_RSS = max(norm_X_sq + prev_q, np.float64(0.0))
     rel_tol_ls64 = np.float64(rel_tol_ls)
     rel_tol_conv64 = np.float64(rel_tol_conv)
@@ -297,9 +334,9 @@ def _compute_A_projected_gradients_jit(
         accepted = False
         cand_q = prev_q
         q_bound = prev_q + rel_tol_ls64 * prev_RSS
-        for _ in range(20):
+        for _ in range(line_search_max_iter):
             _step_and_normalize_rows_into(A_curr, H, mu, A_cand)
-            cand_q = _eval_quad_A(A_cand, XZT, ZZT64)
+            cand_q = _eval_quad_A(A_cand, XZT64, ZZT64)
             if cand_q <= q_bound:
                 mu *= np.float32(1.2)
                 accepted = True
@@ -330,73 +367,63 @@ def _compute_B_projected_gradients(
     B: np.ndarray,
     alpha: np.ndarray = None,  # type: ignore[assignment]
     derivative_max_iter: int | np.int32 = 40,
-    line_search_max_iter: int | np.int32 = 40,
+    line_search_max_iter: int | np.int32 | None = None,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
-    """Updates the B matrix given the data matrix X and the A matrix.
-
-    Parameters
-    ----------
-    X : numpy 2d-array
-        Data matrix with shape (n_samples, n_features).
-    WX : numpy 2d-array
-        Weighted data matrix with shape (n_samples, n_features).
-    A : numpy 2d-array
-        A matrix with shape (n_samples, n_archetypes).
-    B : numpy 2d-array
-        B matrix with shape (n_archetypes, n_samples).
-    alpha : numpy 1d-array
-        Alpha vector with shape (n_archetypes,).
-    derivative_max_iter : int
-        Maximum number of steps for gradient descent.
-    line_search_max_iter : int
-        Maximum number of line search iterations.
-
-    Returns
-    -------
-    B : numpy 2d-array
-        Updated B matrix with shape (n_archetypes, n_samples).
-    """
+    """Updates the B matrix given the dictionary X, weighted data WX, and A."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
 
-    derivative_max_iter = np.int32(derivative_max_iter)
-    rel_tol_ls = np.float32(rel_tol_ls)
-    rel_tol_conv = np.float32(rel_tol_conv)
+    derivative_max_iter_i32 = np.int32(derivative_max_iter)
+    rel_tol_ls_f32 = np.float32(rel_tol_ls)
+    rel_tol_conv_f32 = np.float32(rel_tol_conv)
+    X_arr = np.ascontiguousarray(X, dtype=np.float32)
+    B_arr = np.ascontiguousarray(B, dtype=np.float32)
+    obs_nd = np.float32(WX.shape[0] * WX.shape[1])
 
     if alpha is None:
+        ls_iters = np.int32(20 if line_search_max_iter is None else line_search_max_iter)
+        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX)
         return _compute_B_projected_gradients_core_jit(
-            X=X,
-            WX=WX,
-            eff_A=A,
-            B=B,
-            derivative_max_iter=derivative_max_iter,
-            line_search_max_iter=np.int32(20),
+            X=X_arr,
+            AT_A64=AT_A64,
+            AT_WX64=AT_WX64,
+            norm_WX_sq=norm_WX_sq,
+            obs_nd=obs_nd,
+            B=B_arr,
+            derivative_max_iter=derivative_max_iter_i32,
+            line_search_max_iter=ls_iters,
             min_mu=np.float32(1e-6),
-            rel_tol_ls=rel_tol_ls,
-            rel_tol_conv=rel_tol_conv,
+            rel_tol_ls=rel_tol_ls_f32,
+            rel_tol_conv=rel_tol_conv_f32,
         )
     else:
-        eff_A = np.ascontiguousarray(alpha[None, :] * A, dtype=np.float32)
+        ls_iters = np.int32(40 if line_search_max_iter is None else line_search_max_iter)
+        eff_A64 = np.asarray(alpha, dtype=np.float64)[None, :] * np.asarray(A, dtype=np.float64)
+        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(eff_A64, WX)
         return _compute_B_projected_gradients_core_jit(
-            X=X,
-            WX=WX,
-            eff_A=eff_A,
-            B=B,
-            derivative_max_iter=derivative_max_iter,
-            line_search_max_iter=np.int32(line_search_max_iter),
+            X=X_arr,
+            AT_A64=AT_A64,
+            AT_WX64=AT_WX64,
+            norm_WX_sq=norm_WX_sq,
+            obs_nd=obs_nd,
+            B=B_arr,
+            derivative_max_iter=derivative_max_iter_i32,
+            line_search_max_iter=ls_iters,
             min_mu=np.float32(1e-9),
-            rel_tol_ls=rel_tol_ls,
-            rel_tol_conv=rel_tol_conv,
+            rel_tol_ls=rel_tol_ls_f32,
+            rel_tol_conv=rel_tol_conv_f32,
         )
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_B_projected_gradients_core_jit(
     X: np.ndarray,
-    WX: np.ndarray,
-    eff_A: np.ndarray,
+    AT_A64: np.ndarray,
+    AT_WX64: np.ndarray,
+    norm_WX_sq: np.float64,
+    obs_nd: np.float32,
     B: np.ndarray,
     derivative_max_iter: np.int32,
     line_search_max_iter: np.int32,
@@ -405,14 +432,9 @@ def _compute_B_projected_gradients_core_jit(
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
     mu = np.float32(1.0)
-
-    AT_A = np.dot(eff_A.T, eff_A)
-    AT_WX = np.dot(eff_A.T, WX)
-    AT_A64 = AT_A.astype(np.float64)
-    AT_WX64 = AT_WX.astype(np.float64)
-    norm_WX_sq = _sum_sq_2d_f64(WX)
-
-    scale_grad = np.float32(2.0) / np.float32(X.shape[0] * X.shape[1])
+    AT_A = AT_A64.astype(np.float32)
+    AT_WX = AT_WX64.astype(np.float32)
+    scale_grad = np.float32(2.0) / obs_nd
 
     B_curr = B.copy()
     B_cand = np.empty_like(B_curr)
@@ -424,7 +446,7 @@ def _compute_B_projected_gradients_core_jit(
 
     for _ in range(derivative_max_iter):
         M = scale_grad * (np.dot(AT_A, Z_curr) - AT_WX)  # K x D
-        G = np.dot(M, X.T)  # K x N
+        G = np.dot(M, X.T)  # K x M_dict
         _project_grad_rows_inplace(B_curr, G)
 
         accepted = False
@@ -479,45 +501,114 @@ def _compute_A_frank_wolfe(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: int | np.int32 = 80,
+    line_search_max_iter: int | np.int32 = 20,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
+    del line_search_max_iter, rel_tol_ls
 
-    derivative_max_iter = np.int32(derivative_max_iter)
-    rel_tol_ls = np.float32(rel_tol_ls)
-    rel_tol_conv = np.float32(rel_tol_conv)
+    derivative_max_iter_i32 = np.int32(derivative_max_iter)
+    rel_tol_conv_f32 = np.float32(rel_tol_conv)
+
+    XZT64, ZZT64, norm_X_sq = _center_XZ_stats_for_simplex_A(X, Z)
+    A_arr = np.ascontiguousarray(A, dtype=np.float32)
 
     return _compute_A_frank_wolfe_jit(
-        X=X, Z=Z, A=A, derivative_max_iter=derivative_max_iter, rel_tol_ls=rel_tol_ls, rel_tol_conv=rel_tol_conv
+        XZT64=XZT64,
+        ZZT64=ZZT64,
+        norm_X_sq=norm_X_sq,
+        A=A_arr,
+        derivative_max_iter=derivative_max_iter_i32,
+        rel_tol_conv=rel_tol_conv_f32,
     )
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_A_frank_wolfe_jit(
-    X: np.ndarray,
-    Z: np.ndarray,
+    XZT64: np.ndarray,
+    ZZT64: np.ndarray,
+    norm_X_sq: np.float64,
     A: np.ndarray,
     derivative_max_iter: np.int32,
-    rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
-    """Fused zero-allocation Away-Step Frank-Wolfe for A with exact per-row line search."""
-    XZT = np.dot(X, Z.T)
-    ZZT = np.dot(Z, Z.T)
-    ZZT64 = ZZT.astype(np.float64)
-    norm_X_sq = _sum_sq_2d_f64(X)
-
+    """Fused zero-allocation Away-Step Frank-Wolfe for A with float64 simplex renormalization and descent check."""
     A_curr = A.copy()
     n_rows, k_dim = A_curr.shape
+    a_row = np.empty(k_dim, dtype=np.float64)
+    cand_row = np.empty(k_dim, dtype=np.float64)
+    cand_f32 = np.empty(k_dim, dtype=np.float32)
     h_row = np.empty(k_dim, dtype=np.float64)
 
-    curr_RSS = max(norm_X_sq + _eval_quad_A(A_curr, XZT, ZZT64), np.float64(0.0))
+    q_diag_max = np.float64(0.0)
+    for k in range(k_dim):
+        if ZZT64[k, k] > q_diag_max:
+            q_diag_max = ZZT64[k, k]
+    gap_tol = np.float64(1e-12) * max(q_diag_max, np.float64(1e-30))
+    curv_tol = np.float64(1e-18) * max(q_diag_max, np.float64(1e-30))
+
+    # Repair any non-simplex initial rows up front so feasibility holds even if 0 updates are taken
+    for i in range(n_rows):
+        s_init = np.float64(0.0)
+        has_neg = False
+        for k in range(k_dim):
+            v = np.float64(A_curr[i, k])
+            if v < np.float64(0.0):
+                has_neg = True
+                v = np.float64(0.0)
+            a_row[k] = v
+            s_init += v
+        if has_neg or abs(s_init - np.float64(1.0)) > np.float64(1e-6):
+            if s_init > np.float64(0.0):
+                inv_init = np.float64(1.0) / s_init
+                s32 = np.float64(0.0)
+                for k in range(k_dim):
+                    c32 = np.float32(a_row[k] * inv_init)
+                    cand_f32[k] = c32
+                    s32 += np.float64(c32)
+                inv32 = np.float64(1.0) / s32
+                for k in range(k_dim):
+                    A_curr[i, k] = np.float32(np.float64(cand_f32[k]) * inv32)
+            else:
+                uni = np.float32(1.0 / float(k_dim))
+                for k in range(k_dim):
+                    A_curr[i, k] = uni
+
+    curr_RSS = max(norm_X_sq + _eval_quad_A(A_curr, XZT64, ZZT64), np.float64(0.0))
     rel_tol_conv64 = np.float64(rel_tol_conv)
 
     for _ in range(derivative_max_iter):
         total_drop = np.float64(0.0)
         for i in range(n_rows):
+            row_s = np.float64(0.0)
+            for k in range(k_dim):
+                v = np.float64(A_curr[i, k])
+                if v < np.float64(0.0):
+                    v = np.float64(0.0)
+                a_row[k] = v
+                row_s += v
+            if row_s > np.float64(0.0):
+                inv_row_s = np.float64(1.0) / row_s
+                for k in range(k_dim):
+                    a_row[k] *= inv_row_s
+            else:
+                uni64 = np.float64(1.0) / np.float64(k_dim)
+                for k in range(k_dim):
+                    a_row[k] = uni64
+
+            # Evaluate actual stored float32 row quadratic objective q_old
+            q_old_quad = np.float64(0.0)
+            q_old_lin = np.float64(0.0)
+            for k in range(k_dim):
+                ak_stored = np.float64(A_curr[i, k])
+                q_old_lin += ak_stored * XZT64[i, k]
+                hk_stored = np.float64(0.0)
+                for l in range(k_dim):
+                    hk_stored += np.float64(A_curr[i, l]) * ZZT64[l, k]
+                q_old_quad += ak_stored * hk_stored
+            q_old = q_old_quad - np.float64(2.0) * q_old_lin
+
             dot_ah = np.float64(0.0)
             dot_a_half_g = np.float64(0.0)
             min_half_g = np.float64(1e300)
@@ -527,10 +618,10 @@ def _compute_A_frank_wolfe_jit(
             for k in range(k_dim):
                 hk = np.float64(0.0)
                 for l in range(k_dim):
-                    hk += np.float64(A_curr[i, l]) * ZZT64[l, k]
+                    hk += a_row[l] * ZZT64[l, k]
                 h_row[k] = hk
-                half_gk = hk - np.float64(XZT[i, k])
-                ak = np.float64(A_curr[i, k])
+                half_gk = hk - XZT64[i, k]
+                ak = a_row[k]
                 dot_ah += ak * hk
                 dot_a_half_g += ak * half_gk
                 if half_gk < min_half_g:
@@ -541,76 +632,99 @@ def _compute_A_frank_wolfe_jit(
                     j_max = k
 
             gap_fw = np.float64(2.0) * (dot_a_half_g - min_half_g)
-            a_jmax = np.float64(A_curr[i, j_max]) if j_max >= 0 else np.float64(1.0)
+            a_jmax = a_row[j_max] if j_max >= 0 else np.float64(1.0)
             gap_away = (
                 np.float64(2.0) * (max_half_g - dot_a_half_g)
                 if (j_max >= 0 and a_jmax < np.float64(1.0 - 1e-12))
                 else np.float64(-1.0)
             )
 
-            if gap_fw <= np.float64(1e-12) and gap_away <= np.float64(1e-12):
+            if gap_fw <= gap_tol and gap_away <= gap_tol:
                 continue
 
             if gap_fw >= gap_away:
                 # Standard Frank-Wolfe step towards e_{j_min}
                 curv = ZZT64[j_min, j_min] - np.float64(2.0) * h_row[j_min] + dot_ah
-                if curv > np.float64(1e-15):
+                if curv > curv_tol:
                     mu_opt = gap_fw / (np.float64(2.0) * curv)
                     if mu_opt > np.float64(1.0):
                         mu_opt = np.float64(1.0)
                 else:
                     mu_opt = np.float64(1.0)
 
-                drop_i = mu_opt * gap_fw - (mu_opt * mu_opt) * curv
-                if drop_i <= np.float64(0.0):
+                if mu_opt * gap_fw - (mu_opt * mu_opt) * curv <= np.float64(0.0):
                     continue
 
                 if mu_opt >= np.float64(1.0):
                     for k in range(k_dim):
-                        A_curr[i, k] = np.float32(0.0)
-                    A_curr[i, j_min] = np.float32(1.0)
+                        cand_row[k] = np.float64(0.0)
+                    cand_row[j_min] = np.float64(1.0)
                 else:
-                    one_minus_mu = np.float32(np.float64(1.0) - mu_opt)
-                    mu_f32 = np.float32(mu_opt)
+                    one_minus_mu = np.float64(1.0) - mu_opt
                     for k in range(k_dim):
-                        A_curr[i, k] *= one_minus_mu
-                    A_curr[i, j_min] += mu_f32
-                total_drop += drop_i
+                        cand_row[k] = one_minus_mu * a_row[k]
+                    cand_row[j_min] += mu_opt
             else:
                 # Away step away from active vertex e_{j_max}: d = a_i - e_{j_max}
                 curv = ZZT64[j_max, j_max] - np.float64(2.0) * h_row[j_max] + dot_ah
                 mu_max = a_jmax / (np.float64(1.0) - a_jmax)
-                if curv > np.float64(1e-15):
+                if curv > curv_tol:
                     mu_opt = gap_away / (np.float64(2.0) * curv)
                     if mu_opt > mu_max:
                         mu_opt = mu_max
                 else:
                     mu_opt = mu_max
 
-                drop_i = mu_opt * gap_away - (mu_opt * mu_opt) * curv
-                if drop_i <= np.float64(0.0):
+                if mu_opt * gap_away - (mu_opt * mu_opt) * curv <= np.float64(0.0):
                     continue
 
                 if mu_opt >= mu_max - np.float64(1e-12):
-                    # Drop vertex j_max cleanly to exact zero and renormalize
-                    A_curr[i, j_max] = np.float32(0.0)
-                    row_s = np.float32(0.0)
                     for k in range(k_dim):
-                        row_s += A_curr[i, k]
-                    if row_s > np.float32(0.0):
-                        inv_s = np.float32(1.0) / row_s
-                        for k in range(k_dim):
-                            A_curr[i, k] *= inv_s
-                    else:
-                        A_curr[i, j_min] = np.float32(1.0)
+                        cand_row[k] = a_row[k]
+                    cand_row[j_max] = np.float64(0.0)
                 else:
-                    one_plus_mu = np.float32(np.float64(1.0) + mu_opt)
-                    mu_f32 = np.float32(mu_opt)
+                    one_plus_mu = np.float64(1.0) + mu_opt
                     for k in range(k_dim):
-                        A_curr[i, k] *= one_plus_mu
-                    val_j = A_curr[i, j_max] - mu_f32
-                    A_curr[i, j_max] = val_j if val_j > np.float32(0.0) else np.float32(0.0)
-                total_drop += drop_i
+                        cand_row[k] = one_plus_mu * a_row[k]
+                    val_j = cand_row[j_max] - mu_opt
+                    cand_row[j_max] = val_j if val_j > np.float64(0.0) else np.float64(0.0)
+
+            # Renormalize candidate row in float64 and float32 to enforce exact simplex invariance
+            s64 = np.float64(0.0)
+            for k in range(k_dim):
+                if cand_row[k] < np.float64(0.0):
+                    cand_row[k] = np.float64(0.0)
+                s64 += cand_row[k]
+            if s64 <= np.float64(0.0):
+                continue
+            inv64 = np.float64(1.0) / s64
+            s32 = np.float64(0.0)
+            for k in range(k_dim):
+                c32 = np.float32(cand_row[k] * inv64)
+                cand_f32[k] = c32
+                s32 += np.float64(c32)
+            if s32 <= np.float64(0.0):
+                continue
+            inv32 = np.float64(1.0) / s32
+            for k in range(k_dim):
+                cand_f32[k] = np.float32(np.float64(cand_f32[k]) * inv32)
+
+            # Evaluate actual feasible float32 step before committing
+            q_new_quad = np.float64(0.0)
+            q_new_lin = np.float64(0.0)
+            for k in range(k_dim):
+                ck = np.float64(cand_f32[k])
+                q_new_lin += ck * XZT64[i, k]
+                hk_new = np.float64(0.0)
+                for l in range(k_dim):
+                    hk_new += np.float64(cand_f32[l]) * ZZT64[l, k]
+                q_new_quad += ck * hk_new
+            q_new = q_new_quad - np.float64(2.0) * q_new_lin
+
+            if q_new < q_old:
+                for k in range(k_dim):
+                    A_curr[i, k] = cand_f32[k]
+                total_drop += q_old - q_new
 
         denom = curr_RSS + np.float64(1e-9)
         curr_RSS = max(curr_RSS - total_drop, np.float64(0.0))
@@ -630,45 +744,30 @@ def _compute_B_frank_wolfe(
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
-    """Updates the B matrix given the data matrix X and the A matrix.
-
-    Parameters
-    ----------
-    X : numpy 2d-array
-        Data matrix with shape (n_samples, n_features).
-    WX : numpy 2d-array
-        Weighted data matrix with shape (n_samples, n_features).
-    A : numpy 2d-array
-        A matrix with shape (n_samples, n_archetypes).
-    B : numpy 2d-array
-        B matrix with shape (n_archetypes, n_samples).
-    alpha : numpy 1d-array
-        Alpha vector with shape (n_archetypes,).
-    derivative_max_iter : int
-        Maximum number of steps for gradient descent.
-    line_search_max_iter : int
-        Maximum number of line search iterations.
-
-    Returns
-    -------
-    B : numpy 2d-array
-        Updated B matrix with shape (n_archetypes, n_samples).
-    """
+    """Updates the B matrix given the dictionary X, weighted data WX, and A."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    del line_search_max_iter, rel_tol_ls
 
-    derivative_max_iter = np.int32(derivative_max_iter)
-    rel_tol_ls = np.float32(rel_tol_ls)
-    rel_tol_conv = np.float32(rel_tol_conv)
+    derivative_max_iter_i32 = np.int32(derivative_max_iter)
+    rel_tol_conv_f32 = np.float32(rel_tol_conv)
+    X_arr = np.ascontiguousarray(X, dtype=np.float32)
+    B_arr = np.ascontiguousarray(B, dtype=np.float32)
 
-    eff_A = A if alpha is None else np.ascontiguousarray(alpha[None, :] * A, dtype=np.float32)
+    if alpha is None:
+        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX)
+    else:
+        eff_A64 = np.asarray(alpha, dtype=np.float64)[None, :] * np.asarray(A, dtype=np.float64)
+        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(eff_A64, WX)
+
     return _compute_B_frank_wolfe_core_jit(
-        X=X,
-        WX=WX,
-        eff_A=eff_A,
-        B=B,
-        derivative_max_iter=derivative_max_iter,
-        rel_tol_conv=rel_tol_conv,
+        X=X_arr,
+        AT_A64=AT_A64,
+        AT_WX64=AT_WX64,
+        norm_WX_sq=norm_WX_sq,
+        B=B_arr,
+        derivative_max_iter=derivative_max_iter_i32,
+        rel_tol_conv=rel_tol_conv_f32,
     )
 
 
@@ -687,43 +786,57 @@ def _row_argmins_2d(G: np.ndarray, out_argmins: np.ndarray) -> None:
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _update_B_fw_inplace(B: np.ndarray, argmins: np.ndarray, mu: np.float32) -> None:
+def _update_B_fw_inplace(B: np.ndarray, argmins: np.ndarray, mu: np.float64) -> None:
     n_rows, n_cols = B.shape
-    one_minus_mu = np.float32(1.0) - mu
+    if mu >= np.float64(1.0):
+        for r in range(n_rows):
+            for c in range(n_cols):
+                B[r, c] = np.float32(0.0)
+            B[r, argmins[r]] = np.float32(1.0)
+        return
+    one_minus_mu = np.float64(1.0) - mu
     for r in range(n_rows):
+        row_s = np.float64(0.0)
+        idx_r = argmins[r]
         for c in range(n_cols):
-            B[r, c] *= one_minus_mu
-        B[r, argmins[r]] += mu
+            v = np.float64(B[r, c]) * one_minus_mu
+            if c == idx_r:
+                v += mu
+            b32 = np.float32(v)
+            B[r, c] = b32
+            row_s += np.float64(b32)
+        if row_s > np.float64(0.0) and abs(row_s - np.float64(1.0)) > np.float64(1e-7):
+            inv_s = np.float64(1.0) / row_s
+            for c in range(n_cols):
+                B[r, c] = np.float32(np.float64(B[r, c]) * inv_s)
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_B_frank_wolfe_core_jit(
     X: np.ndarray,
-    WX: np.ndarray,
-    eff_A: np.ndarray,
+    AT_A64: np.ndarray,
+    AT_WX64: np.ndarray,
+    norm_WX_sq: np.float64,
     B: np.ndarray,
     derivative_max_iter: np.int32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
     """Frank-Wolfe for B using incremental Z = B X and O(K^2 D) exact closed-form line search."""
-    AT_A = np.dot(eff_A.T, eff_A)
-    AT_WX = np.dot(eff_A.T, WX)
-    AT_A64 = AT_A.astype(np.float64)
-    AT_WX64 = AT_WX.astype(np.float64)
-    norm_WX_sq = _sum_sq_2d_f64(WX)
-
+    AT_A = AT_A64.astype(np.float32)
+    AT_WX = AT_WX64.astype(np.float32)
     B_curr = B.copy()
-    k_dim, d_dim = AT_WX.shape
+    k_dim, d_dim = AT_WX64.shape
     Z_curr = np.dot(B_curr, X)  # K x D (maintained incrementally in O(K D) inside loop)
     D_Z = np.empty((k_dim, d_dim), dtype=np.float64)
     argmins = np.empty(k_dim, dtype=np.int64)
 
     curr_RSS = max(norm_WX_sq + _eval_quad_Z(Z_curr, AT_A64, AT_WX64), np.float64(0.0))
     rel_tol_conv64 = np.float64(rel_tol_conv)
+    scale_ref = max(norm_WX_sq, np.float64(1e-30))
 
     for _ in range(derivative_max_iter):
         M = np.dot(AT_A, Z_curr) - AT_WX  # K x D (half-gradient wrt Z)
-        G_half = np.dot(M, X.T)  # K x N
+        G_half = np.dot(M, X.T)  # K x M_dict
         _row_argmins_2d(G_half, argmins)
 
         # Direction in Z-space: D_Z[k, d] = X[argmins[k], d] - Z_curr[k, d]
@@ -733,9 +846,13 @@ def _compute_B_frank_wolfe_core_jit(
             for d in range(d_dim):
                 dz = np.float64(X[idx_k, d]) - np.float64(Z_curr[k, d])
                 D_Z[k, d] = dz
-                gap -= np.float64(2.0) * np.float64(M[k, d]) * dz
+                m_kd64 = np.float64(0.0)
+                for j in range(k_dim):
+                    m_kd64 += AT_A64[k, j] * np.float64(Z_curr[j, d])
+                m_kd64 -= AT_WX64[k, d]
+                gap -= np.float64(2.0) * m_kd64 * dz
 
-        if gap <= np.float64(1e-12):
+        if gap <= np.float64(1e-12) * scale_ref:
             break
 
         # Exact curvature: <AT_A @ D_Z, D_Z> in O(K^2 D)
@@ -748,7 +865,7 @@ def _compute_B_frank_wolfe_core_jit(
                     dot_dd += D_Z[k1, d] * D_Z[k2, d]
                 curv += a_12 * dot_dd
 
-        if curv > np.float64(1e-15):
+        if curv > np.float64(1e-18) * scale_ref:
             mu_opt = gap / (np.float64(2.0) * curv)
             if mu_opt > np.float64(1.0):
                 mu_opt = np.float64(1.0)
@@ -759,8 +876,7 @@ def _compute_B_frank_wolfe_core_jit(
         if drop <= np.float64(0.0):
             break
 
-        mu_f32 = np.float32(mu_opt)
-        _update_B_fw_inplace(B_curr, argmins, mu_f32)
+        _update_B_fw_inplace(B_curr, argmins, mu_opt)
         for k in range(k_dim):
             for d in range(d_dim):
                 Z_curr[k, d] = np.float32(np.float64(Z_curr[k, d]) + mu_opt * D_Z[k, d])
@@ -781,63 +897,50 @@ def _compute_alpha(
     alpha: np.ndarray,
     delta: float | np.float32,
     derivative_max_iter: int | np.int32 = 1,
+    line_search_max_iter: int | np.int32 = 10,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
-    """Updates the relaxation vector alpha given X, WX, B, and A.
-
-    Parameters
-    ----------
-    X : numpy 2d-array
-        Data matrix with shape (n_samples, n_features).
-    WX : numpy 2d-array
-        Weighted data matrix with shape (n_samples, n_features).
-    B : numpy 2d-array
-        Archetypes weight matrix with shape (n_archetypes, n_samples).
-    A : numpy 2d-array
-        Cell weight matrix with shape (n_samples, n_archetypes).
-    alpha : numpy 1d-array
-        Relaxation vector with shape (n_archetypes,).
-    delta : np.float32
-        Relaxation hyperparameter.
-    derivative_max_iter : int
-        Maximum number of steps for optimization.
-
-    Returns
-    -------
-    alpha : numpy 1d-array
-        Updated vector with shape (n_archetypes,).
-    """
+    """Updates the relaxation vector alpha given X, WX, B, and A."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
 
-    delta = np.float32(delta)
-    derivative_max_iter = np.int32(derivative_max_iter)
-    rel_tol_ls = np.float32(rel_tol_ls)
-    rel_tol_conv = np.float32(rel_tol_conv)
+    delta_f32 = np.float32(delta)
+    derivative_max_iter_i32 = np.int32(derivative_max_iter)
+    line_search_max_iter_i32 = np.int32(line_search_max_iter)
+    rel_tol_ls_f32 = np.float32(rel_tol_ls)
+    rel_tol_conv_f32 = np.float32(rel_tol_conv)
+
+    AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX)
+    B_X = np.ascontiguousarray(np.asarray(B, dtype=np.float64) @ np.asarray(X, dtype=np.float64), dtype=np.float32)
+    obs_nd = np.float32(WX.shape[0] * WX.shape[1])
 
     return _compute_alpha_jit(
-        X=X,
-        WX=WX,
-        B=B,
-        A=A,
-        alpha=alpha,
-        delta=delta,
-        derivative_max_iter=derivative_max_iter,
-        rel_tol_ls=rel_tol_ls,
-        rel_tol_conv=rel_tol_conv,
+        B_X=B_X,
+        AT_A64=AT_A64,
+        AT_WX64=AT_WX64,
+        norm_WX_sq=norm_WX_sq,
+        obs_nd=obs_nd,
+        alpha=np.ascontiguousarray(alpha, dtype=np.float32),
+        delta=delta_f32,
+        derivative_max_iter=derivative_max_iter_i32,
+        line_search_max_iter=line_search_max_iter_i32,
+        rel_tol_ls=rel_tol_ls_f32,
+        rel_tol_conv=rel_tol_conv_f32,
     )
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_alpha_jit(
-    X: np.ndarray,
-    WX: np.ndarray,
-    B: np.ndarray,
-    A: np.ndarray,
+    B_X: np.ndarray,
+    AT_A64: np.ndarray,
+    AT_WX64: np.ndarray,
+    norm_WX_sq: np.float64,
+    obs_nd: np.float32,
     alpha: np.ndarray,
     delta: np.float32,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
@@ -845,14 +948,8 @@ def _compute_alpha_jit(
     mu = np.float32(1.0)
     min_mu = np.float32(1e-6)
 
-    AT_A = np.dot(A.T, A)
-    B_X = np.dot(B, X)
-    AT_WX = np.dot(A.T, WX)
-    AT_A64 = AT_A.astype(np.float64)
-    AT_WX64 = AT_WX.astype(np.float64)
-    norm_WX_sq = _sum_sq_2d_f64(WX)
-
-    ND = np.float32(X.shape[0] * X.shape[1])
+    AT_A = AT_A64.astype(np.float32)
+    AT_WX = AT_WX64.astype(np.float32)
     lower_bound = np.float32(1.0) - delta
     upper_bound = np.float32(1.0) + delta
 
@@ -865,13 +962,13 @@ def _compute_alpha_jit(
 
     for _ in range(derivative_max_iter):
         alpha_B_X = alpha_curr[:, None] * B_X
-        G_alpha = (np.float32(2.0) / ND) * np.sum((np.dot(AT_A, alpha_B_X) - AT_WX) * B_X, axis=1)
+        G_alpha = (np.float32(2.0) / obs_nd) * np.sum((np.dot(AT_A, alpha_B_X) - AT_WX) * B_X, axis=1)
 
         accepted = False
         cand_q = prev_q
         alpha_cand = alpha_curr
         q_bound = prev_q + rel_tol_ls64 * prev_RSS
-        for _ in range(10):
+        for _ in range(line_search_max_iter):
             alpha_cand = alpha_curr - mu * G_alpha
             for k in range(alpha_cand.shape[0]):
                 if alpha_cand[k] < lower_bound:
