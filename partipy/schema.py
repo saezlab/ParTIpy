@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 # Allowed sets (from your consts)
 # -----------------------------
 INIT_ALG_TYPES = Literal["uniform", "furthest_sum", "plus_plus"]
-OPTIM_ALGS_TYPES = Literal["regularized_nnls", "projected_gradients", "frank_wolfe"]
+OPTIM_ALGS_TYPES = Literal["regularized_nnls", "projected_gradients", "frank_wolfe", "active_set"]
 WEIGHT_ALGS_TYPES = Literal[None, "bisquare", "huber"]
 CORESET_ALGS_TYPES = Literal[None, "standard", "lightweight_kmeans", "uniform"]
 
@@ -25,6 +25,8 @@ _OPTIM_ALIAS_MAP.update(
         "projectedgradients": "projected_gradients",
         "fw": "frank_wolfe",
         "frankwolfe": "frank_wolfe",
+        "as": "active_set",
+        "activeset": "active_set",
     }
 )
 

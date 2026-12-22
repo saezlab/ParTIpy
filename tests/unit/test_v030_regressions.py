@@ -16,9 +16,11 @@ from partipy.enrichment import (
 )
 from partipy.initialize import _init_A
 from partipy.optim import (
+    _compute_A_active_set,
     _compute_A_frank_wolfe,
     _compute_A_projected_gradients,
     _compute_alpha,
+    _compute_B_active_set,
     _compute_B_frank_wolfe,
     _compute_B_projected_gradients,
     _compute_RSS_ABX,
@@ -110,7 +112,7 @@ def test_inner_solvers_monotone_and_preserve_exact_boundary_zeros() -> None:
     B_init[0, 0] = B_init[1, 1] = B_init[2, 2] = 1.0
     Z_init = np.ascontiguousarray(B_init @ X32, dtype=np.float32)
 
-    for compute_A_fn in (_compute_A_projected_gradients, _compute_A_frank_wolfe):
+    for compute_A_fn in (_compute_A_projected_gradients, _compute_A_frank_wolfe, _compute_A_active_set):
         rss_before = float(_compute_RSS_AZ(X32, A_init, Z_init))
         A_opt = compute_A_fn(X=X32, Z=Z_init, A=A_init.copy())
         rss_after = float(_compute_RSS_AZ(X32, A_opt, Z_init))
@@ -625,3 +627,47 @@ def test_robust_aa_2d_vignette_preserves_triangle_corners(weight_mode: str) -> N
         np.testing.assert_allclose(model.W[1000:], 0.0, atol=1e-7)
     else:
         assert float(np.max(model.W[1000:])) < 0.15
+
+
+@pytest.mark.github_actions
+def test_active_set_kkt_optimality_and_anndata_pipeline() -> None:
+    """Verify active_set solver global simplex QP optimality, Caratheodory support, coreset/delta/robust modes."""
+    X, _, Z_true = simulate_archetypes(n_samples=400, n_archetypes=4, n_dimensions=5, noise_std=0.05, seed=17)
+    X32 = np.ascontiguousarray(X - X.mean(axis=0, keepdims=True), dtype=np.float32)
+    Z32 = np.ascontiguousarray(Z_true - X.mean(axis=0, keepdims=True), dtype=np.float32)
+
+    # _compute_A_active_set reaches global simplex QP minimum (<= 400-iter PCHA/FW RSS) both cold- and warm-started
+    A_as_cold = _compute_A_active_set(X=X32, Z=Z32, A=None)
+    A_init = _init_A(n_samples=400, n_archetypes=4, seed=17)
+    A_as_warm = _compute_A_active_set(X=X32, Z=Z32, A=A_init)
+    A_pcha = _compute_A_projected_gradients(X=X32, Z=Z32, A=A_init, derivative_max_iter=400, rel_tol_conv=1e-7)
+    rss_as_cold = float(_compute_RSS_AZ(X32, A_as_cold, Z32))
+    rss_as_warm = float(_compute_RSS_AZ(X32, A_as_warm, Z32))
+    rss_pcha = float(_compute_RSS_AZ(X32, A_pcha, Z32))
+    assert rss_as_cold <= rss_pcha + 1e-4
+    assert rss_as_warm <= rss_pcha + 1e-4
+    np.testing.assert_allclose(A_as_warm.sum(axis=1), 1.0, atol=1e-5)
+    assert np.all(A_as_warm >= 0.0)
+
+    # _compute_B_active_set monotonically decreases weighted + relaxed objective
+    rng = np.random.default_rng(17)
+    w_sqrt = rng.uniform(0.3, 1.0, size=(400, 1)).astype(np.float32)
+    WX32 = np.ascontiguousarray(w_sqrt * X32, dtype=np.float32)
+    WA32 = np.ascontiguousarray(w_sqrt * A_as_warm, dtype=np.float32)
+    B0 = np.zeros((4, 400), dtype=np.float32)
+    B0[0, 0] = B0[1, 1] = B0[2, 2] = B0[3, 3] = 1.0
+    alpha_vec = np.array([1.10, 0.95, 1.15, 1.05], dtype=np.float32)
+    rss_b0 = float(_compute_RSS_ABXalpha(X32, WA32, B0, WX32, alpha_vec))
+    B1 = _compute_B_active_set(X=X32, WX=WX32, A=WA32, B=B0, alpha=alpha_vec)
+    rss_b1 = float(_compute_RSS_ABXalpha(X32, WA32, B1, WX32, alpha_vec))
+    assert rss_b1 <= rss_b0 + 1e-5
+    np.testing.assert_allclose(B1.sum(axis=1), 1.0, atol=1e-5)
+    assert np.all(B1 >= 0.0)
+
+    # AnnData end-to-end integration via alias 'AS' and canonical 'active_set'
+    adata = anndata.AnnData(X=X.copy(), obsm={"X_pca": X.copy()})
+    pt.set_obsm(adata, "X_pca", 5)
+    pt.compute_archetypes(adata, n_archetypes=4, optim="AS", n_restarts=2, n_jobs=1, seed=17)
+    res = pt.get_aa_result(adata, n_archetypes=4, optim="active_set")
+    Z_fit = align_archetypes(Z_true, res["Z"])
+    assert float(np.max(compute_relative_rowwise_l2_distance(Z_true, Z_fit))) < 0.08

@@ -10,6 +10,9 @@ b) Projected Gradients (PCHA)
 c) Adapted Frank-Wolfe algorithm
 - Paper: C. Bauckhage, K. Kersting, F. Hoppe, and C. Thurau, “Archetypal analysis as an autoencoder,” presented at the Workshop “New Challenges in Neural Computation” (NC2) 2015, 2015. Accessed: Feb. 10, 2025. [Online]. Available: https://publica.fraunhofer.de/handle/publica/393337
 
+d) Active-Set Simplex Quadratic Programming
+- Paper: Y. Chen, J. Mairal, and Z. Harchaoui, “Fast and robust archetypal analysis for representation learning,” in 2014 IEEE Conference on Computer Vision and Pattern Recognition (CVPR), pp. 1478-1485, 2014, doi: 10.1109/CVPR.2014.192.
+
 Code adapted from
 a) https://github.com/nichohelmut/football_results/blob/master/clustering/clustering.py
 b) https://github.com/atmguille/archetypal-analysis (by Guillermo García Cobo)
@@ -901,3 +904,556 @@ def _compute_alpha_jit(
         if (delta_RSS / denom) < rel_tol_conv64:
             break
     return alpha_curr
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _solve_spd_two_rhs(
+    M: np.ndarray, size: int, b1: np.ndarray, b2: np.ndarray, x1: np.ndarray, x2: np.ndarray
+) -> bool:
+    """In-place Cholesky solve of (size x size) SPD matrix M for two RHS vectors b1, b2."""
+    for i in range(size):
+        for j in range(i + 1):
+            s = M[i, j]
+            for k in range(j):
+                s -= M[i, k] * M[j, k]
+            if i == j:
+                if s <= 1e-13:
+                    return False
+                M[i, i] = np.sqrt(s)
+            else:
+                M[i, j] = s / M[j, j]
+
+    for i in range(size):
+        s1 = b1[i]
+        s2 = b2[i]
+        for k in range(i):
+            lik = M[i, k]
+            s1 -= lik * x1[k]
+            s2 -= lik * x2[k]
+        inv_d = 1.0 / M[i, i]
+        x1[i] = s1 * inv_d
+        x2[i] = s2 * inv_d
+
+    for i in range(size - 1, -1, -1):
+        s1 = x1[i]
+        s2 = x2[i]
+        for k in range(i + 1, size):
+            lki = M[k, i]
+            s1 -= lki * x1[k]
+            s2 -= lki * x2[k]
+        inv_d = 1.0 / M[i, i]
+        x1[i] = s1 * inv_d
+        x2[i] = s2 * inv_d
+    return True
+
+
+@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+def _compute_A_active_set_jit(
+    X: np.ndarray, Z: np.ndarray, A_init: np.ndarray, use_warm_start: bool, max_steps: int
+) -> np.ndarray:
+    """Solve min_{a_n in Delta_{K-1}} ||x_n - Z^T a_n||_2^2 for all n in parallel active-set chunks."""
+    n_samples = X.shape[0]
+    k_dim = Z.shape[0]
+    XZT = np.dot(X, Z.T)
+    Z64 = Z.astype(np.float64)
+    Q = np.dot(Z64, Z64.T)
+
+    A_out = np.zeros((n_samples, k_dim), dtype=np.float32)
+    chunk_size = 256
+    n_chunks = (n_samples + chunk_size - 1) // chunk_size
+
+    for chunk_idx in prange(n_chunks):
+        start_n = chunk_idx * chunk_size
+        end_n = start_n + chunk_size
+        if end_n > n_samples:
+            end_n = n_samples
+
+        active = np.empty(k_dim, dtype=np.int64)
+        in_active = np.zeros(k_dim, dtype=np.uint8)
+        alpha = np.zeros(k_dim, dtype=np.float64)
+        M = np.empty((k_dim, k_dim), dtype=np.float64)
+        b_sub = np.empty(k_dim, dtype=np.float64)
+        ones_sub = np.ones(k_dim, dtype=np.float64)
+        w_vec = np.empty(k_dim, dtype=np.float64)
+        v_vec = np.empty(k_dim, dtype=np.float64)
+        u_star = np.empty(k_dim, dtype=np.float64)
+        grad = np.empty(k_dim, dtype=np.float64)
+
+        for n in range(start_n, end_n):
+            for j in range(k_dim):
+                in_active[j] = 0
+                alpha[j] = 0.0
+
+            a_size = 0
+            if use_warm_start:
+                s_pos = 0.0
+                for j in range(k_dim):
+                    val = np.float64(A_init[n, j])
+                    if val > 1e-7:
+                        alpha[j] = val
+                        active[a_size] = j
+                        in_active[j] = 1
+                        a_size += 1
+                        s_pos += val
+                if a_size > 0 and s_pos > 0.0:
+                    inv_s = 1.0 / s_pos
+                    for idx in range(a_size):
+                        alpha[active[idx]] *= inv_s
+                else:
+                    a_size = 0
+
+            if a_size == 0:
+                best_j = 0
+                best_obj = 0.5 * Q[0, 0] - np.float64(XZT[n, 0])
+                for j in range(1, k_dim):
+                    obj = 0.5 * Q[j, j] - np.float64(XZT[n, j])
+                    if obj < best_obj:
+                        best_obj = obj
+                        best_j = j
+                active[0] = best_j
+                in_active[best_j] = 1
+                alpha[best_j] = 1.0
+                a_size = 1
+
+            for _ in range(max_steps):
+                q_zero = False
+                if a_size == 1:
+                    u_star[0] = 1.0
+                    q_zero = abs(1.0 - alpha[active[0]]) <= 1e-9
+                else:
+                    reg = 1e-11
+                    solved = False
+                    for _attempt in range(3):
+                        for r in range(a_size):
+                            ir = active[r]
+                            b_sub[r] = np.float64(XZT[n, ir])
+                            for c in range(r + 1):
+                                ic = active[c]
+                                M[r, c] = Q[ir, ic] + (reg if r == c else 0.0)
+                        if _solve_spd_two_rhs(M, a_size, b_sub, ones_sub, w_vec, v_vec):
+                            solved = True
+                            break
+                        reg *= 100.0
+
+                    if not solved:
+                        q_zero = True
+                    else:
+                        sum_w = 0.0
+                        sum_v = 0.0
+                        for r in range(a_size):
+                            sum_w += w_vec[r]
+                            sum_v += v_vec[r]
+                        nu = (sum_w - 1.0) / max(sum_v, 1e-18)
+                        max_q = 0.0
+                        for r in range(a_size):
+                            ur = w_vec[r] - nu * v_vec[r]
+                            u_star[r] = ur
+                            qr = abs(ur - alpha[active[r]])
+                            if qr > max_q:
+                                max_q = qr
+                        q_zero = max_q <= 1e-8
+
+                if q_zero:
+                    mu_eq = 0.0
+                    for j in range(k_dim):
+                        gj = -np.float64(XZT[n, j])
+                        for r in range(a_size):
+                            ir = active[r]
+                            gj += Q[j, ir] * alpha[ir]
+                        grad[j] = gj
+                    for r in range(a_size):
+                        mu_eq += grad[active[r]]
+                    mu_eq /= np.float64(a_size)
+
+                    best_inactive = -1
+                    min_g = mu_eq - 1e-7
+                    for j in range(k_dim):
+                        if in_active[j] == 0 and grad[j] < min_g:
+                            min_g = grad[j]
+                            best_inactive = j
+
+                    if best_inactive == -1:
+                        break
+                    active[a_size] = best_inactive
+                    in_active[best_inactive] = 1
+                    alpha[best_inactive] = 0.0
+                    a_size += 1
+                else:
+                    gamma = 1.0
+                    drop_pos = -1
+                    for r in range(a_size):
+                        ir = active[r]
+                        qr = u_star[r] - alpha[ir]
+                        if qr < -1e-15:
+                            cand_gamma = -alpha[ir] / qr
+                            if cand_gamma < gamma:
+                                gamma = cand_gamma
+                                drop_pos = r
+
+                    if gamma < 1.0 and drop_pos >= 0:
+                        for r in range(a_size):
+                            ir = active[r]
+                            qr = u_star[r] - alpha[ir]
+                            alpha[ir] = max(alpha[ir] + gamma * qr, 0.0)
+                        drop_idx = active[drop_pos]
+                        alpha[drop_idx] = 0.0
+                        in_active[drop_idx] = 0
+                        for r in range(drop_pos, a_size - 1):
+                            active[r] = active[r + 1]
+                        a_size -= 1
+                    else:
+                        for r in range(a_size):
+                            alpha[active[r]] = max(u_star[r], 0.0)
+
+            row_sum = 0.0
+            for r in range(a_size):
+                row_sum += alpha[active[r]]
+            if row_sum > 0.0:
+                inv_sum = 1.0 / row_sum
+                for r in range(a_size):
+                    ir = active[r]
+                    A_out[n, ir] = np.float32(alpha[ir] * inv_sum)
+            else:
+                A_out[n, active[0]] = np.float32(1.0)
+
+            if use_warm_start:
+                # Guarantee float32 cast never degrades objective relative to feasible warm-start A_init[n]
+                init_sum = 0.0
+                init_min = 0.0
+                for j in range(k_dim):
+                    vj = np.float64(A_init[n, j])
+                    init_sum += vj
+                    if vj < init_min:
+                        init_min = vj
+                if init_min >= -1e-7 and abs(init_sum - 1.0) <= 1e-5:
+                    obj_old = 0.0
+                    obj_new = 0.0
+                    for j1 in range(k_dim):
+                        a_old1 = np.float64(A_init[n, j1])
+                        a_new1 = np.float64(A_out[n, j1])
+                        c1 = np.float64(XZT[n, j1])
+                        q_old = 0.0
+                        q_new = 0.0
+                        for j2 in range(k_dim):
+                            q12 = Q[j1, j2]
+                            q_old += q12 * np.float64(A_init[n, j2])
+                            q_new += q12 * np.float64(A_out[n, j2])
+                        obj_old += a_old1 * (0.5 * q_old - c1)
+                        obj_new += a_new1 * (0.5 * q_new - c1)
+                    if obj_new > obj_old:
+                        for j in range(k_dim):
+                            A_out[n, j] = A_init[n, j]
+
+    return A_out
+
+
+def _compute_A_active_set(
+    X: np.ndarray,
+    Z: np.ndarray,
+    A: np.ndarray | None = None,
+    derivative_max_iter: int | np.int32 = 80,
+    line_search_max_iter: int | np.int32 = 40,
+    rel_tol_ls: float | np.float32 = 0.0,
+    rel_tol_conv: float | np.float32 = 1e-4,
+) -> np.ndarray:
+    """Update A on the unit simplex via Chen, Mairal & Harchaoui (CVPR 2014) active-set QP."""
+    del line_search_max_iter, rel_tol_ls, rel_tol_conv
+    X_c = np.ascontiguousarray(X, dtype=np.float32)
+    Z_c = np.ascontiguousarray(Z, dtype=np.float32)
+    k_dim = Z_c.shape[0]
+    max_steps = max(int(derivative_max_iter), 4 * k_dim + 8)
+    if A is None:
+        A_dummy = np.empty((1, k_dim), dtype=np.float32)
+        return _compute_A_active_set_jit(X=X_c, Z=Z_c, A_init=A_dummy, use_warm_start=False, max_steps=max_steps)
+    A_c = np.ascontiguousarray(A, dtype=np.float32)
+    return _compute_A_active_set_jit(X=X_c, Z=Z_c, A_init=A_c, use_warm_start=True, max_steps=max_steps)
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _project_point_onto_conv_X_active_set(
+    X: np.ndarray,
+    X_norms_sq: np.ndarray,
+    target: np.ndarray,
+    beta_init: np.ndarray,
+    max_support: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project target in R^D onto conv(X) without forming X X^T (Chen et al. 2014)."""
+    n_samples, d_dim = X.shape
+    active = np.empty(max_support, dtype=np.int64)
+    in_active = np.zeros(n_samples, dtype=np.uint8)
+    alpha_sub = np.zeros(max_support, dtype=np.float64)
+
+    a_size = 0
+    s_pos = 0.0
+    for idx in range(n_samples):
+        val = np.float64(beta_init[idx])
+        if val > 1e-6 and a_size < max_support - 1:
+            active[a_size] = idx
+            alpha_sub[a_size] = val
+            in_active[idx] = 1
+            a_size += 1
+            s_pos += val
+
+    if a_size > 0 and s_pos > 0.0:
+        inv_s = 1.0 / s_pos
+        for r in range(a_size):
+            alpha_sub[r] *= inv_s
+    else:
+        a_size = 0
+
+    Xt = np.dot(X, target.astype(np.float32))
+
+    if a_size == 0:
+        best_i = 0
+        best_obj = 0.5 * X_norms_sq[0] - np.float64(Xt[0])
+        for i in range(1, n_samples):
+            obj = 0.5 * X_norms_sq[i] - np.float64(Xt[i])
+            if obj < best_obj:
+                best_obj = obj
+                best_i = i
+        active[0] = best_i
+        alpha_sub[0] = 1.0
+        in_active[best_i] = 1
+        a_size = 1
+
+    Q_sub = np.empty((max_support, max_support), dtype=np.float64)
+    M = np.empty((max_support, max_support), dtype=np.float64)
+    b_sub = np.empty(max_support, dtype=np.float64)
+    ones_sub = np.ones(max_support, dtype=np.float64)
+    w_vec = np.empty(max_support, dtype=np.float64)
+    v_vec = np.empty(max_support, dtype=np.float64)
+    u_star = np.empty(max_support, dtype=np.float64)
+    diff_z = np.empty(d_dim, dtype=np.float32)
+
+    for r in range(a_size):
+        ir = active[r]
+        for c in range(r + 1):
+            ic = active[c]
+            dot_xx = 0.0
+            for d in range(d_dim):
+                dot_xx += np.float64(X[ir, d]) * np.float64(X[ic, d])
+            Q_sub[r, c] = dot_xx
+            Q_sub[c, r] = dot_xx
+
+    max_steps = 3 * max_support + 10
+    for _ in range(max_steps):
+        q_zero = False
+        if a_size == 1:
+            u_star[0] = 1.0
+            q_zero = abs(1.0 - alpha_sub[0]) <= 1e-9
+        else:
+            reg = 1e-10
+            solved = False
+            for _attempt in range(3):
+                for r in range(a_size):
+                    b_sub[r] = np.float64(Xt[active[r]])
+                    for c in range(r + 1):
+                        M[r, c] = Q_sub[r, c] + (reg if r == c else 0.0)
+                if _solve_spd_two_rhs(M, a_size, b_sub, ones_sub, w_vec, v_vec):
+                    solved = True
+                    break
+                reg *= 100.0
+            if not solved:
+                q_zero = True
+            else:
+                sum_w = 0.0
+                sum_v = 0.0
+                for r in range(a_size):
+                    sum_w += w_vec[r]
+                    sum_v += v_vec[r]
+                nu = (sum_w - 1.0) / max(sum_v, 1e-18)
+                max_q = 0.0
+                for r in range(a_size):
+                    ur = w_vec[r] - nu * v_vec[r]
+                    u_star[r] = ur
+                    qr = abs(ur - alpha_sub[r])
+                    if qr > max_q:
+                        max_q = qr
+                q_zero = max_q <= 1e-7
+
+        if q_zero:
+            for d in range(d_dim):
+                acc = 0.0
+                for r in range(a_size):
+                    acc += alpha_sub[r] * np.float64(X[active[r], d])
+                diff_z[d] = np.float32(acc - target[d])
+
+            grad_all = np.dot(X, diff_z)
+            mu_eq = 0.0
+            for r in range(a_size):
+                mu_eq += np.float64(grad_all[active[r]])
+            mu_eq /= np.float64(a_size)
+
+            if a_size >= max_support:
+                break
+
+            best_i = -1
+            min_g = mu_eq - 1e-6
+            for i in range(n_samples):
+                if in_active[i] == 0:
+                    gi = np.float64(grad_all[i])
+                    if gi < min_g:
+                        min_g = gi
+                        best_i = i
+
+            if best_i == -1:
+                break
+
+            new_pos = a_size
+            active[new_pos] = best_i
+            alpha_sub[new_pos] = 0.0
+            in_active[best_i] = 1
+            a_size += 1
+            for c in range(a_size):
+                ic = active[c]
+                dot_xx = 0.0
+                for d in range(d_dim):
+                    dot_xx += np.float64(X[best_i, d]) * np.float64(X[ic, d])
+                Q_sub[new_pos, c] = dot_xx
+                Q_sub[c, new_pos] = dot_xx
+        else:
+            gamma = 1.0
+            drop_pos = -1
+            for r in range(a_size):
+                qr = u_star[r] - alpha_sub[r]
+                if qr < -1e-15:
+                    cand_gamma = -alpha_sub[r] / qr
+                    if cand_gamma < gamma:
+                        gamma = cand_gamma
+                        drop_pos = r
+
+            if gamma < 1.0 and drop_pos >= 0:
+                for r in range(a_size):
+                    qr = u_star[r] - alpha_sub[r]
+                    alpha_sub[r] = max(alpha_sub[r] + gamma * qr, 0.0)
+                in_active[active[drop_pos]] = 0
+                for r in range(drop_pos, a_size - 1):
+                    active[r] = active[r + 1]
+                    alpha_sub[r] = alpha_sub[r + 1]
+                for r in range(drop_pos, a_size - 1):
+                    for c in range(a_size):
+                        Q_sub[r, c] = Q_sub[r + 1, c]
+                for c in range(drop_pos, a_size - 1):
+                    for r in range(a_size - 1):
+                        Q_sub[r, c] = Q_sub[r, c + 1]
+                a_size -= 1
+            else:
+                for r in range(a_size):
+                    alpha_sub[r] = max(u_star[r], 0.0)
+
+    beta_out = np.zeros(n_samples, dtype=np.float32)
+    z_out = np.zeros(d_dim, dtype=np.float32)
+    s_tot = 0.0
+    for r in range(a_size):
+        s_tot += alpha_sub[r]
+    if s_tot > 0.0:
+        inv_s = 1.0 / s_tot
+        for r in range(a_size):
+            w_r = np.float32(alpha_sub[r] * inv_s)
+            ir = active[r]
+            beta_out[ir] = w_r
+            for d in range(d_dim):
+                z_out[d] += w_r * X[ir, d]
+    else:
+        beta_out[active[0]] = np.float32(1.0)
+        for d in range(d_dim):
+            z_out[d] = X[active[0], d]
+    return beta_out, z_out
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _compute_B_active_set_jit(
+    X: np.ndarray,
+    WX: np.ndarray,
+    A: np.ndarray,
+    B: np.ndarray,
+    alpha_vec: np.ndarray,
+    n_sweeps: int,
+) -> np.ndarray:
+    """Cyclic Gauss-Seidel convex-hull projection update for B supporting sample weights and hull relaxation."""
+    n_samples, d_dim = X.shape
+    k_dim = B.shape[0]
+    X_norms_sq = np.empty(n_samples, dtype=np.float64)
+    for i in range(n_samples):
+        acc = 0.0
+        for d in range(d_dim):
+            v = np.float64(X[i, d])
+            acc += v * v
+        X_norms_sq[i] = acc
+
+    AT_A = np.dot(A.T, A).astype(np.float64)
+    AT_WX = np.dot(A.T, WX).astype(np.float64)
+    B_out = B.copy()
+    BX = np.dot(B_out, X)
+    Z_out = np.empty((k_dim, d_dim), dtype=np.float64)
+    for k in range(k_dim):
+        ak = np.float64(alpha_vec[k])
+        for d in range(d_dim):
+            Z_out[k, d] = ak * np.float64(BX[k, d])
+
+    max_support = min(n_samples, max(3 * d_dim + 8, 32))
+    target = np.empty(d_dim, dtype=np.float64)
+
+    for _sweep in range(n_sweeps):
+        changed = False
+        for k in range(k_dim):
+            ak = np.float64(alpha_vec[k])
+            diag_kk = AT_A[k, k]
+            if diag_kk <= 1e-12 or ak <= 1e-12:
+                continue
+            inv_denom = 1.0 / (ak * diag_kk)
+            for d in range(d_dim):
+                rhs = AT_WX[k, d]
+                for ell in range(k_dim):
+                    if ell != k:
+                        rhs -= AT_A[k, ell] * Z_out[ell, d]
+                target[d] = rhs * inv_denom
+
+            # Current unscaled hull point z_hull_old = Z_out[k] / ak
+            obj_old = 0.0
+            for d in range(d_dim):
+                zh_old = Z_out[k, d] / ak
+                diff_old = zh_old - target[d]
+                obj_old += diff_old * diff_old
+
+            beta_k, z_hull_k = _project_point_onto_conv_X_active_set(X, X_norms_sq, target, B_out[k], max_support)
+
+            obj_new = 0.0
+            for d in range(d_dim):
+                diff_new = np.float64(z_hull_k[d]) - target[d]
+                obj_new += diff_new * diff_new
+
+            if obj_new < obj_old - 1e-13:
+                B_out[k, :] = beta_k
+                for d in range(d_dim):
+                    Z_out[k, d] = ak * np.float64(z_hull_k[d])
+                changed = True
+        if not changed:
+            break
+    return B_out
+
+
+def _compute_B_active_set(
+    X: np.ndarray,
+    WX: np.ndarray,
+    A: np.ndarray,
+    B: np.ndarray,
+    alpha: np.ndarray | None = None,
+    derivative_max_iter: int | np.int32 = 80,
+    line_search_max_iter: int | np.int32 = 40,
+    rel_tol_ls: float | np.float32 = 0.0,
+    rel_tol_conv: float | np.float32 = 1e-4,
+) -> np.ndarray:
+    """Update B on the unit simplex via cyclic active-set convex-hull projection (Chen et al., CVPR 2014)."""
+    del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
+    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    X_c = np.ascontiguousarray(X, dtype=np.float32)
+    WX_c = np.ascontiguousarray(WX, dtype=np.float32)
+    A_c = np.ascontiguousarray(A, dtype=np.float32)
+    B_c = np.ascontiguousarray(B, dtype=np.float32)
+    if alpha is None:
+        alpha_c = np.ones(B_c.shape[0], dtype=np.float32)
+    else:
+        alpha_c = np.ascontiguousarray(alpha, dtype=np.float32)
+    n_sweeps = 2 if B_c.shape[0] > 1 else 1
+    return _compute_B_active_set_jit(X=X_c, WX=WX_c, A=A_c, B=B_c, alpha_vec=alpha_c, n_sweeps=n_sweeps)

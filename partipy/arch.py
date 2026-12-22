@@ -7,10 +7,12 @@ from ._threading import _capped_threadpool_limits
 from .coreset import construct_lightweight_coreset, construct_standard_coreset, construct_uniform_coreset
 from .initialize import _init_A, _init_furthest_sum, _init_plus_plus, _init_uniform
 from .optim import (
+    _compute_A_active_set,
     _compute_A_frank_wolfe,
     _compute_A_projected_gradients,
     _compute_A_regularized_nnls,
     _compute_alpha,
+    _compute_B_active_set,
     _compute_B_frank_wolfe,
     _compute_B_projected_gradients,
     _compute_B_regularized_nnls,
@@ -217,6 +219,9 @@ class AA:
         elif self.optim == "frank_wolfe":
             compute_A = _compute_A_frank_wolfe  # type: ignore[assignment]
             compute_B = _compute_B_frank_wolfe  # type: ignore[assignment]
+        elif self.optim == "active_set":
+            compute_A = _compute_A_active_set  # type: ignore[assignment]
+            compute_B = _compute_B_active_set  # type: ignore[assignment]
         else:
             raise NotImplementedError()
 
@@ -450,12 +455,19 @@ class AA:
             else:
                 Z = np.dot(B, X_raw)
             A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
-            A = _compute_A_projected_gradients(
-                X=X_raw.astype(np.float32),
-                Z=Z.astype(np.float32),
-                A=A.astype(np.float32),
-                derivative_max_iter=200,  # put this sufficiently high
-            )
+            if self.optim == "active_set":
+                A = _compute_A_active_set(
+                    X=X_raw.astype(np.float32),
+                    Z=Z.astype(np.float32),
+                    A=A.astype(np.float32),
+                )
+            else:
+                A = _compute_A_projected_gradients(
+                    X=X_raw.astype(np.float32),
+                    Z=Z.astype(np.float32),
+                    A=A.astype(np.float32),
+                    derivative_max_iter=200,  # put this sufficiently high
+                )
 
         # Finalize robust convex projections A and weights W without overwriting robust archetypes Z
         if self.weight:
@@ -536,5 +548,7 @@ class AA:
             return _compute_A_projected_gradients(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
         elif self.optim == "frank_wolfe":
             return _compute_A_frank_wolfe(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
+        elif self.optim == "active_set":
+            return _compute_A_active_set(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
         else:
             raise NotImplementedError()
