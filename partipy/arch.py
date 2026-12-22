@@ -3,6 +3,7 @@
 import numpy as np
 
 from ._docs import docs
+from ._threading import _capped_threadpool_limits
 from .coreset import construct_lightweight_coreset, construct_standard_coreset, construct_uniform_coreset
 from .initialize import _init_A, _init_furthest_sum, _init_plus_plus, _init_uniform
 from .optim import (
@@ -194,6 +195,11 @@ class AA:
         self : AA
             The instance of the AA class, with computed archetypes and RSS stored as attributes.
         """
+        max_blas_threads = 2 if (X.shape[0] * X.shape[1]) < 200_000 else 4
+        with _capped_threadpool_limits(max_blas_threads):
+            return self._fit_impl(X)
+
+    def _fit_impl(self, X: np.ndarray):
         self.n_samples, self.n_features = X.shape
 
         # set the initalization function

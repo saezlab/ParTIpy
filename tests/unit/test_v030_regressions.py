@@ -399,6 +399,63 @@ def test_schema_default_coreset_none_and_plotting_draw_regressions() -> None:
 
 
 @pytest.mark.github_actions
+def test_incremental_furthest_sum_matches_reference_cdist_indices() -> None:
+    from partipy.initialize import _init_furthest_sum, _project_onto_segment_2
+    from scipy.spatial.distance import cdist
+
+    X, _, _ = simulate_archetypes(n_samples=250, n_archetypes=6, n_dimensions=7, noise_std=0.05, seed=31)
+    X32 = np.ascontiguousarray(X, dtype=np.float32)
+
+    for seed in (0, 42, 123):
+        for k in (2, 5, 8):
+            rng = np.random.default_rng(seed=seed)
+            first_idx = int(rng.choice(X32.shape[0], size=1)[0])
+            all_indices = np.arange(X32.shape[0], dtype=int)
+            ref_selected = [first_idx]
+            for step in range(1, k + 11):
+                if step > (k - 1):
+                    ref_selected = ref_selected[1:]
+                dists = cdist(X32[ref_selected, :], X32, metric="euclidean")
+                mean_d = dists.mean(axis=0)
+                zero_d = dists.min(axis=0)
+                allowed = all_indices[zero_d > 0]
+                ref_selected.append(int(allowed[np.argmax(mean_d[zero_d > 0])]))
+
+            B_fast, fast_selected = _init_furthest_sum(X32, n_archetypes=k, seed=seed, return_indices=True)
+            assert fast_selected == ref_selected
+            assert B_fast.shape == (k, X32.shape[0])
+
+    # Verify closed-form k=2 segment projection is exact (achieves <= RSS of 300-step PCHA)
+    A_seg, sq_res = _project_onto_segment_2(X32, X32[0], X32[1])
+    Z2 = np.ascontiguousarray(X32[:2], dtype=np.float32)
+    A_pcha = _compute_A_projected_gradients(
+        X=X32, Z=Z2, A=_init_A(X32.shape[0], 2, seed=0), derivative_max_iter=300, rel_tol_conv=1e-7
+    )
+    assert float(_compute_RSS_AZ(X32, A_seg, Z2)) <= float(_compute_RSS_AZ(X32, A_pcha, Z2)) + 1e-5
+    np.testing.assert_allclose(A_seg, A_pcha, atol=6e-3)
+    np.testing.assert_allclose(sq_res, np.sum((X32 - A_seg @ Z2) ** 2, axis=1), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.github_actions
+def test_shuffled_pca_parallel_parity_and_capped_threadpool_limits() -> None:
+    from partipy._threading import _capped_threadpool_limits
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    X, _, _ = simulate_archetypes(n_samples=240, n_archetypes=3, n_dimensions=12, noise_std=0.02, seed=19)
+    adata = anndata.AnnData(X=X.copy())
+    df_serial = pt.compute_shuffled_pca(adata, n_components=8, n_shuffle=6, seed=77, n_jobs=1, save_to_anndata=False)
+    df_parallel = pt.compute_shuffled_pca(adata, n_components=8, n_shuffle=6, seed=77, n_jobs=2, save_to_anndata=False)
+    assert df_serial is not None and df_parallel is not None
+    pd.testing.assert_frame_equal(df_serial, df_parallel, rtol=1e-5, atol=1e-5)
+
+    # Stricter outer threadpool limit (1) must never be raised by an inner cap (4)
+    with threadpool_limits(limits=1):
+        with _capped_threadpool_limits(4):
+            for info in threadpool_info():
+                assert int(info["num_threads"]) <= 1
+
+
+@pytest.mark.github_actions
 @pytest.mark.parametrize("weight_mode", ["bisquare", "huber"])
 def test_robust_aa_2d_vignette_preserves_triangle_corners(weight_mode: str) -> None:
     """Ensure full-dimensional 2D triangle (K=3, D=2) with zero-residual interior does not shrink inward."""
@@ -508,6 +565,38 @@ def test_pr42_codex_review_regressions() -> None:
     assert p_vals[0] == pytest.approx(p_vals[1], abs=1e-12)
 
 
+@pytest.mark.github_actions
+def test_pr43_codex_review_regressions() -> None:
+    """Regression coverage for PR #43 review findings: Away-Step FW simplex invariant, legacy positional compute_selection_metrics, and AA++ duplicate-index prevention."""
+    from partipy.initialize import _init_plus_plus
+
+    # H1: Uncentered bisquare Away-Step Frank-Wolfe preserves exact simplex row sums on embedded triangle
+    X_fw = np.zeros((100, 5), dtype=np.float32)
+    X_fw[:, :2] = np.random.default_rng(42).dirichlet(np.ones(3), 100)[:, :2].astype(np.float32)
+    m_fw = AA(3, weight="bisquare", optim="frank_wolfe", centering=False, max_iter=45).fit(X_fw)
+    assert np.all(m_fw.A >= 0.0)
+    np.testing.assert_allclose(m_fw.A.sum(axis=1), 1.0, atol=1e-6)
+    assert np.all(m_fw.B >= 0.0)
+    np.testing.assert_allclose(m_fw.B.sum(axis=1), 1.0, atol=1e-6)
+
+    # M4: Legacy v0.2.0 18-argument positional call to compute_selection_metrics works (save_to_anndata=False, return_result=True)
+    X_pos = np.random.default_rng(0).normal(size=(30, 2))
+    ad_pos = anndata.AnnData(X=X_pos, obsm={"X_pca": X_pos.copy()})
+    pt.set_obsm(ad_pos, "X_pca", 2)
+    df_pos = pt.compute_selection_metrics(
+        ad_pos, None, None, [3], 1, None, None, None, 20, True, 1e-4, None, 0.1, None, 0.0, 42, False, True, n_jobs=1
+    )
+    assert isinstance(df_pos, pd.DataFrame) and len(df_pos) == 1
+    assert "AA_selection_metrics" not in ad_pos.uns
+
+    # Low-3c: AA++ never selects duplicate indices on tiny-scale distinct points (1e-6 << epsilon=1e-9)
+    X_tiny = (np.random.default_rng(7).normal(size=(15, 3)) * 1e-6).astype(np.float32)
+    for seed_val in range(10):
+        _, idx_pp = _init_plus_plus(X_tiny, n_archetypes=5, seed=seed_val, return_indices=True)
+        assert len(set(idx_pp)) == 5
+
+
+@pytest.mark.github_actions
 def test_pcha_scaling_false_and_tiny_default_scaling_regressions() -> None:
     """Regression tests for Round-2 H-1 (PCHA with scaling=False across extreme scales) and L-3 (RMS < 1e-12)."""
     X0, _, _ = pt.simulate_archetypes(n_samples=400, n_archetypes=4, n_dimensions=5, noise_std=0.03, seed=5)
@@ -528,6 +617,7 @@ def test_pcha_scaling_false_and_tiny_default_scaling_regressions() -> None:
         assert m_tiny_nnls.varexpl > ref_r2 - 0.03
 
 
+@pytest.mark.github_actions
 def test_compute_archetypes_ranks_robust_restarts_by_robust_loss() -> None:
     """Regression test for Round-2 L-2: robust multi-restart selection uses final M-estimator loss, not raw varexpl."""
     rng = np.random.default_rng(12)
