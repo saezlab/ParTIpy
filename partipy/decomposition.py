@@ -1,3 +1,5 @@
+from typing import Any
+
 import anndata
 import numpy as np
 import pandas as pd
@@ -16,7 +18,7 @@ def compute_shuffled_pca(
     mask_var: None | str = None,
     n_components: int = 50,
     n_shuffle: int = 50,
-    seed: int = 42,
+    seed: int | None = 42,
     save_to_anndata: bool = True,
     n_jobs: int = 1,
     **pca_kwargs,
@@ -71,6 +73,12 @@ def compute_shuffled_pca(
         X = adata[:, mask_vec].X.copy()
     else:
         X = adata[:, mask_vec].layers[layer_key].copy()
+    n_samples, n_features = X.shape
+    if n_components > min(n_samples, n_features):
+        raise ValueError(
+            f"n_components ({n_components}) cannot exceed min(n_samples, n_features) = {min(n_samples, n_features)} "
+            f"(got shape {X.shape})."
+        )
     # if we center the data, we can anyway densify it!
     if issparse(X):
         X = X.toarray()
@@ -78,15 +86,27 @@ def compute_shuffled_pca(
         X = X.astype(np.float64, copy=False)
     feature_means = X.mean(axis=0)
     X -= feature_means
-    n_samples, n_features = X.shape
     # total_variance = np.sum(X**2) / n_samples # same for X_perm, since permutation corresponds to mulitplication with orthogonal matrix
     X_f = np.asfortranarray(X)
-    with _capped_threadpool_limits(4):
-        pca_unshuffled = PCA(n_components=n_components, **pca_kwargs).fit(X)
-    variance_unshuffled = pca_unshuffled.explained_variance_
-
     rng = np.random.default_rng(seed)
     seeds = rng.choice(a=int(1e9), size=n_shuffle, replace=False)
+
+    base_pca_kwargs = dict(pca_kwargs)
+    has_explicit_random_state = "random_state" in base_pca_kwargs
+    explicit_rs = base_pca_kwargs.pop("random_state", None)
+    if not has_explicit_random_state:
+        unshuffled_rs: Any = int(rng.integers(0, 2**31 - 1))
+        iter_pca_rs: list[Any] = [int(s) for s in seeds]
+    elif isinstance(explicit_rs, np.random.RandomState):
+        unshuffled_rs = int(explicit_rs.randint(0, 2**31 - 1))
+        iter_pca_rs = [int(explicit_rs.randint(0, 2**31 - 1)) for _ in range(n_shuffle)]
+    else:
+        unshuffled_rs = explicit_rs
+        iter_pca_rs = [explicit_rs for _ in range(n_shuffle)]
+
+    with _capped_threadpool_limits(4):
+        pca_unshuffled = PCA(n_components=n_components, random_state=unshuffled_rs, **base_pca_kwargs).fit(X)
+    variance_unshuffled = pca_unshuffled.explained_variance_
 
     variance_shuffled = np.zeros((n_shuffle, n_components), dtype=np.float32)
     if n_jobs == 1:
@@ -98,21 +118,28 @@ def compute_shuffled_pca(
                 for col_idx in range(n_features):
                     X_perm[:, col_idx] = X_f[:, col_idx]
                     rng_inner.shuffle(X_perm[:, col_idx])
-                pca_shuffled = PCA(n_components=n_components, **pca_kwargs).fit(X_perm)
+                pca_shuffled = PCA(
+                    n_components=n_components, random_state=iter_pca_rs[shuffle_iter], **base_pca_kwargs
+                ).fit(X_perm)
                 variance_shuffled[shuffle_iter, :] = pca_shuffled.explained_variance_
     else:
 
-        def _single_shuffle_pca(seed_value: int) -> np.ndarray:
+        def _single_shuffle_pca(seed_value: int, pca_rs_val: Any) -> np.ndarray:
             with _capped_threadpool_limits(1):
                 rng_inner = np.random.default_rng(seed=int(seed_value))
                 X_perm_local = np.empty_like(X_f)
                 for col_idx in range(n_features):
                     X_perm_local[:, col_idx] = X_f[:, col_idx]
                     rng_inner.shuffle(X_perm_local[:, col_idx])
-                pca_shuffled = PCA(n_components=n_components, **pca_kwargs).fit(X_perm_local)
+                pca_shuffled = PCA(n_components=n_components, random_state=pca_rs_val, **base_pca_kwargs).fit(
+                    X_perm_local
+                )
                 return np.asarray(pca_shuffled.explained_variance_, dtype=np.float32)
 
-        rows = Parallel(n_jobs=n_jobs)(delayed(_single_shuffle_pca)(int(s)) for s in tqdm(seeds, total=n_shuffle))
+        pairs = list(zip((int(s) for s in seeds), iter_pca_rs, strict=True))
+        rows = Parallel(n_jobs=n_jobs)(
+            delayed(_single_shuffle_pca)(s_val, rs_val) for s_val, rs_val in tqdm(pairs, total=n_shuffle)
+        )
         variance_shuffled[:, :] = np.vstack(rows)
 
     variance_shuffled_mean = variance_shuffled.mean(axis=0)

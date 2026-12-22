@@ -187,14 +187,16 @@ def plot_weighted_network(
     matplotlib.figure.Figure or None
         Returns figure object if return_fig=True, otherwise None
     """
-    # create interaction matrix
-    interactions_mtx = np.zeros((len(specific_genes_per_archetype), len(specific_genes_per_archetype)))
-    for sender_arch in specific_genes_per_archetype.keys():
-        for receiver_arch in specific_genes_per_archetype.keys():
-            interactions_mtx[sender_arch, receiver_arch] = len(archetype_crosstalk_dict[sender_arch][receiver_arch])
+    # create interaction matrix supporting arbitrary archetype keys (0..K-1, 1..K, sparse ints, or string labels)
+    arch_keys = list(specific_genes_per_archetype.keys())
+    num_nodes = len(arch_keys)
+    interactions_mtx = np.zeros((num_nodes, num_nodes))
+    for s_idx, sender_arch in enumerate(arch_keys):
+        for r_idx, receiver_arch in enumerate(arch_keys):
+            interactions_mtx[s_idx, r_idx] = len(archetype_crosstalk_dict[sender_arch][receiver_arch])
 
     G = nx.DiGraph()
-    num_nodes = interactions_mtx.shape[0]
+    G.add_nodes_from(range(num_nodes))
 
     # Build graph
     for i in range(num_nodes):
@@ -215,7 +217,7 @@ def plot_weighted_network(
 
     # Draw nodes
     node_degree = dict(G.degree(weight="weight"))
-    max_degree = max(node_degree.values()) if node_degree else 1
+    max_degree = max(node_degree.values(), default=0) or 1
     node_sizes = [500 + 100 * (node_degree[n] / max_degree) for n in G.nodes()]
 
     nx.draw_networkx_nodes(
@@ -237,21 +239,22 @@ def plot_weighted_network(
         else:
             edge_widths = [1.0 + 7.0 * (w - min_weight) / (max_weight - min_weight) for w in edge_weights]
 
-    nx.draw_networkx_edges(
-        G,
-        pos,
-        edge_color=edge_weights,
-        edge_cmap=cmap,
-        alpha=0.7,
-        width=edge_widths,
-        arrows=True,
-        arrowsize=15,
-        connectionstyle="arc3,rad=0.1",
-        ax=ax,
-    )
+        nx.draw_networkx_edges(
+            G,
+            pos,
+            edge_color=edge_weights,
+            edge_cmap=cmap,
+            alpha=0.7,
+            width=edge_widths,
+            arrows=True,
+            arrowsize=15,
+            connectionstyle="arc3,rad=0.1",
+            ax=ax,
+        )
 
-    # Draw node labels
-    nx.draw_networkx_labels(G, pos, font_size=10, font_weight="bold", font_color="darkblue", ax=ax)
+    # Draw node labels using original archetype keys
+    node_labels = {idx: str(arch_keys[idx]) for idx in G.nodes()}
+    nx.draw_networkx_labels(G, pos, labels=node_labels, font_size=10, font_weight="bold", font_color="darkblue", ax=ax)
 
     # ANGLE-BASED EDGE LABELS
     if (G.number_of_edges() < 50) and plot_edge_labels:
