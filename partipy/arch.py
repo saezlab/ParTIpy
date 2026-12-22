@@ -323,22 +323,25 @@ class AA:
         ) -> np.ndarray:
             active_mask = W_curr >= np.float32(0.1)
             if bool(np.all(active_mask)) or not bool(np.any(active_mask)):
-                return compute_A(X=X_all, Z=Z_curr, A=A_curr, **self.optim_kwargs)
-            A_next = A_curr.copy()
-            A_next[active_mask] = compute_A(
-                X=np.ascontiguousarray(X_all[active_mask], dtype=np.float32),
-                Z=Z_curr,
-                A=np.ascontiguousarray(A_curr[active_mask], dtype=np.float32),
-                **self.optim_kwargs,
-            )
-            inactive_mask = ~active_mask
-            A_next[inactive_mask] = compute_A(
-                X=np.ascontiguousarray(X_all[inactive_mask], dtype=np.float32),
-                Z=Z_curr,
-                A=np.ascontiguousarray(A_curr[inactive_mask], dtype=np.float32),
-                **self.optim_kwargs,
-            )
-            return A_next
+                A_next = compute_A(X=X_all, Z=Z_curr, A=A_curr, **self.optim_kwargs)
+            else:
+                A_next = A_curr.copy()
+                A_next[active_mask] = compute_A(
+                    X=np.ascontiguousarray(X_all[active_mask], dtype=np.float32),
+                    Z=Z_curr,
+                    A=np.ascontiguousarray(A_curr[active_mask], dtype=np.float32),
+                    **self.optim_kwargs,
+                )
+                inactive_mask = ~active_mask
+                A_next[inactive_mask] = compute_A(
+                    X=np.ascontiguousarray(X_all[inactive_mask], dtype=np.float32),
+                    Z=Z_curr,
+                    A=np.ascontiguousarray(A_curr[inactive_mask], dtype=np.float32),
+                    **self.optim_kwargs,
+                )
+            r_old_sq = np.sum(np.square(X_all - np.dot(A_curr, Z_curr)), axis=1)
+            r_new_sq = np.sum(np.square(X_all - np.dot(A_next, Z_curr)), axis=1)
+            return np.ascontiguousarray(np.where((r_new_sq <= r_old_sq)[:, None], A_next, A_curr), dtype=np.float32)
 
         convergence_flag = False
         n_steps_run = 0
@@ -365,6 +368,8 @@ class AA:
                     cand_indices = inlier_indices
                 X_cand = np.ascontiguousarray(X[cand_indices, :], dtype=np.float32)
                 B_cand = B[:, cand_indices].copy()
+                b_kept_mass = float(B_cand.sum())
+                support_evicted = b_kept_mass < (float(self.n_archetypes) - 1e-4)
                 b_row_sums = B_cand.sum(axis=1, keepdims=True)
                 B_cand = np.ascontiguousarray(
                     np.where(b_row_sums > 1e-8, B_cand / np.maximum(b_row_sums, 1e-8), 1.0 / float(cand_indices.size)),
@@ -393,7 +398,7 @@ class AA:
                 A_cand = _update_A_robust(X_all=X, Z_curr=Z_cand, A_curr=A, W_curr=W_iter)
                 R_cand = X - np.dot(A_cand, Z_cand)
                 _, loss_after = compute_weights(R_cand, return_loss=True, scale=s_iter)
-                if loss_after <= loss_before + 1e-6 * max(loss_before, 1.0):
+                if support_evicted or (loss_after <= loss_before + 1e-6 * max(loss_before, 1.0)):
                     A = A_cand
                     B.fill(0.0)
                     B[:, cand_indices] = B_cand_new
@@ -401,9 +406,13 @@ class AA:
                         alpha = alpha_new
                     Z = Z_cand
                     R_curr = R_cand
-                    robust_step_rel_deltas[n_iter] = (loss_after - loss_before) / max(loss_before, 1.0)
+                    rel_step = (loss_after - loss_before) / max(loss_before, 1.0)
+                    robust_step_rel_deltas[n_iter] = min(rel_step, 0.0) if not support_evicted else -abs(rel_step)
                 else:
-                    robust_step_rel_deltas[n_iter] = 0.0
+                    A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W_iter)
+                    R_curr = X - np.dot(A, Z)
+                    _, loss_a_only = compute_weights(R_curr, return_loss=True, scale=s_iter)
+                    robust_step_rel_deltas[n_iter] = min((loss_a_only - loss_before) / max(loss_before, 1.0), 0.0)
                 W_post, post_loss = compute_weights(R_curr, return_loss=True)
                 W = np.asarray(W_post, dtype=np.float32)
                 RSS = float(post_loss)
@@ -492,21 +501,31 @@ class AA:
 
         Z64_out = Z.astype(np.float64) * global_scale64 + feature_means64
         Z_out = np.ascontiguousarray(Z64_out, dtype=out_dtype)
+        if out_dtype == np.float64:
+            A64_pos = np.maximum(A.astype(np.float64), 0.0)
+            a_sums = A64_pos.sum(axis=1, keepdims=True)
+            A_out = np.ascontiguousarray(
+                np.where(a_sums > 0.0, A64_pos / np.maximum(a_sums, 1e-30), 1.0 / float(self.n_archetypes)),
+                dtype=np.float64,
+            )
+        else:
+            A_out = A
 
         # save the output (centered TSS per methods Eq. 39, evaluated in float64 on raw input)
         X_centered64 = X64_raw - X64_raw.mean(axis=0, keepdims=True)
         TSS = float(np.sum(X_centered64 * X_centered64))
-        diff_full64 = X64_raw - A.astype(np.float64) @ Z_out.astype(np.float64)
+        diff_full64 = X64_raw - A_out.astype(np.float64) @ Z_out.astype(np.float64)
         RSS = float(np.sum(diff_full64 * diff_full64))
         self.RSS = RSS
         raw_scale_sq = float(np.sum(X64_raw * X64_raw))
-        zero_tol = max(1e-24, 1e-11 * raw_scale_sq)
-        if TSS > zero_tol:
+        tss_zero_tol = max(1e-24, 1e-25 * raw_scale_sq)
+        rss_zero_tol = max(1e-20, 1e-11 * raw_scale_sq)
+        if TSS > tss_zero_tol:
             self.varexpl = (TSS - RSS) / TSS
         else:
-            self.varexpl = 1.0 if RSS <= zero_tol else 0.0
+            self.varexpl = 1.0 if RSS <= rss_zero_tol else 0.0
         self.Z = Z_out
-        self.A = A
+        self.A = A_out
         self.B = B
         if self.use_delta:
             self.alpha = alpha
