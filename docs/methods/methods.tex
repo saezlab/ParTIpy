@@ -332,6 +332,7 @@ Then for each archetype $\mathbf{b}_1, \dots, \mathbf{b}_K$ (i.e.\ each row $\ma
         &= \underset{\mathbf{b}_k \in \mathbb{R}^N}{\argmin} \left\| \begin{bmatrix} \mathbf{z}_k \\ \lambda \end{bmatrix} -  \begin{bmatrix} \mathbf{X}^T \\ \lambda \mathbf{1}_N^T \end{bmatrix} \mathbf{b}_k \right\|_2^2 \quad \text{ subject to } \quad \mathbf{b}_k \geq 0.
     \end{aligned}
 \end{equation}
+In our implementation, both subproblems exploit simplex translation invariance by centering around the archetype mean $\bar{\mathbf{z}}$ (for $\mathbf{A}$) and dictionary mean $\bar{\mathbf{x}}$ (for $\mathbf{B}$), scale the penalty weight per row as $\lambda_n = \Lambda \max\!\bigl(\operatorname{RMS}(\mathbf{Z}_c), \operatorname{RMS}(\mathbf{x}_n - \bar{\mathbf{z}})\bigr)$ and $\lambda_k = \Lambda \max\!\bigl(|\alpha_k|\operatorname{RMS}(\mathbf{X}_c), \operatorname{RMS}(\mathbf{z}_k - \alpha_k \bar{\mathbf{x}})\bigr)$ (with base constant $\Lambda = 1000$), and renormalize each non-zero NNLS solution vector onto the unit simplex so extreme data scales, coordinate offsets, or distant outlier cells cannot cause row-sum drift.
 
 \subsubsection{Principal Convex Hull Analysis (PCHA)}
 
@@ -473,7 +474,7 @@ The algorithm to update $\mathbf{B}$ is given in Algorithm~\ref{alg:pcha_update_
     \end{algorithmic}
 \end{algorithm}
 
-In implementation, the PCHA inner loops also pre-scale the initial step size $\mu$ inversely with the unscaled Gram/feature variance when the data scale lies far from unit RMS, retain reduced step sizes across inner gradient iterations down to $\mu_{\min} = 10^{-35}$, terminate early once the relative RSS decrease falls below \texttt{rel\_tol\_conv} ($10^{-4}$ by default), and guard the $\mathbf{A}$ update against symmetric quadratic-valley overshoot via a half-step ($0.5\,\mu$) check.
+In implementation, the PCHA inner loops also pre-scale the initial step size $\mu$ inversely with the unscaled Gram/feature variance when the variance is small ($< 0.1$, and also for large variances in the $\mathbf{B}$ and $\boldsymbol{\alpha}$ updates), retain reduced step sizes across inner gradient iterations down to $\mu_{\min} = 10^{-35}$, terminate early once the relative RSS decrease falls below \texttt{rel\_tol\_conv} ($10^{-4}$ by default), and guard the $\mathbf{A}$ update against symmetric quadratic-valley overshoot via a half-step ($0.5\,\mu$) check.
 
 \subsubsection{Frank-Wolfe (FW) Algorithm}
 \label{subsec:frank_wolfe}
@@ -1181,7 +1182,7 @@ For a given number of archetypes and reconstructed matrix $\hat{\mathbf{X}} = \m
         &= 1 - \frac{\| \mathbf{X} - \mathbf{A} \mathbf{Z} \|_F^2}{\| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2},
     \end{aligned}
 \end{equation}
-when $\text{TSS} > \tau_{\mathrm{TSS}}$ ($\tau_{\mathrm{TSS}} = \max(10^{-24}, 10^{-25}\|\mathbf{X}\|_F^2)$), and $R^2 = 1$ if $\text{RSS} \le \tau_{\mathrm{RSS}}$ ($\tau_{\mathrm{RSS}} = \max(10^{-20}, 10^{-11}\|\mathbf{X}\|_F^2)$, else $0$) for zero-variance inputs.
+when $\text{TSS} > \tau_{\mathrm{TSS}}$ ($\tau_{\mathrm{TSS}} = \max(10^{-300}, 10^{-25}\|\mathbf{X}\|_F^2)$), and $R^2 = 1$ if $\text{RSS} \le \tau_{\mathrm{RSS}}$ ($\tau_{\mathrm{RSS}} = \max(10^{-290}, 10^{-11}\|\mathbf{X}\|_F^2)$, else $0$) for zero-variance inputs.
 
 An "elbow" in this curve indicates that adding another archetype does not capture substantially more variance \autocite{cutlerArchetypalAnalysis1994,morupArchetypalAnalysisMachine2012, eugsterSpiderManHeroArchetypal2009}.
 

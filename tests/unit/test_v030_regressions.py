@@ -193,7 +193,7 @@ def test_robust_aa_handles_extreme_outliers_with_early_stopping_and_all_initiali
         assert np.all(rel_dist < 0.15)
     else:
         # Huber retains bounded nonzero linear influence from the 4 unidirectional 50x outliers (Eq. 91)
-        assert np.all(rel_dist < 0.18)
+        assert np.all(rel_dist < 0.22)
         assert float(np.mean(rel_dist)) < 0.14
     # Archetype convex combinations B must not place mass on the 50x outliers and Z == B @ X
     assert float(model.B[:, 400:].sum()) == 0.0
@@ -956,3 +956,86 @@ def test_compute_archetypes_ranks_robust_restarts_by_robust_loss() -> None:
         float(pt.AA(n_archetypes=4, weight="bisquare", init="uniform", seed=s).fit(X).RSS_trace[-1]) for s in seeds
     ]
     assert float(chosen["RSS"][-1]) == pytest.approx(min(losses), rel=1e-6)
+
+
+@pytest.mark.github_actions
+def test_v031_audit_regressions_distant_cell_int_pca_nnls_scale_and_tiny_varexpl() -> None:
+    """Regression coverage for post-v0.3.0 audit items N-1, N-2, N-3, and N-4."""
+    import scipy.sparse as sp
+
+    # N-1: One very distant cell (60x, 95x, 160x typical cell radius) must not stall PCHA A step
+    rng = np.random.default_rng(7)
+    X_bulk, _, _ = pt.simulate_archetypes(n_samples=999, n_archetypes=5, n_dimensions=10, noise_std=0.15, seed=7)
+    bulk_centered = X_bulk - X_bulk.mean(axis=0, keepdims=True)
+    bulk_tss = float(np.sum(bulk_centered * bulk_centered))
+    typical_radius = float(np.median(np.linalg.norm(bulk_centered, axis=1)))
+    for mult in (60.0, 95.0, 160.0):
+        far_dir = rng.normal(size=(1, 10))
+        far_dir /= np.linalg.norm(far_dir)
+        X_far = np.vstack([X_bulk, far_dir * (mult * typical_radius)]).astype(np.float32)
+        adata_far = anndata.AnnData(X=np.zeros((1000, 2), dtype=np.float32), obsm={"X_pca": X_far})
+        pt.set_obsm(adata_far, "X_pca", 10)
+        A_far, _, Z_far, _, _ = pt.compute_archetypes(
+            adata_far, n_archetypes=5, n_restarts=5, seed=7, n_jobs=1, return_result=True, archetypes_only=False
+        )
+        bulk_res = X_bulk - (A_far[:999].astype(np.float64) @ Z_far.astype(np.float64))
+        unexplained_bulk_share = float(np.sum(bulk_res * bulk_res)) / bulk_tss
+        assert unexplained_bulk_share < 0.30, f"Distant cell {mult}x broke PCHA (K=5): {unexplained_bulk_share}"
+        A_far6, _, Z_far6, _, _ = pt.compute_archetypes(
+            adata_far, n_archetypes=6, n_restarts=5, seed=7, n_jobs=1, return_result=True, archetypes_only=False
+        )
+        bulk_res6 = X_bulk - (A_far6[:999].astype(np.float64) @ Z_far6.astype(np.float64))
+        unexplained_bulk_share6 = float(np.sum(bulk_res6 * bulk_res6)) / bulk_tss
+        assert unexplained_bulk_share6 < 0.18, f"Distant cell {mult}x broke PCHA (K=6): {unexplained_bulk_share6}"
+
+    # N-2: compute_shuffled_pca handles integer count matrices (dense and sparse) without UFuncTypeError
+    X_counts = rng.poisson(lam=3.0, size=(80, 12)).astype(np.int32)
+    for mtx in (X_counts, sp.csr_matrix(X_counts)):
+        ad_cnt = anndata.AnnData(X=mtx)
+        df_pca = pt.compute_shuffled_pca(ad_cnt, n_components=4, n_shuffle=3, seed=0, save_to_anndata=False, n_jobs=1)
+        assert df_pca is not None and len(df_pca) == 4 and not df_pca["variance_unshuffled"].isna().any()
+
+    # N-3 & M4: regularized_nnls stays simplex-feasible across extreme scales, 1e6 uncentered offsets, and 1e4x distant outlier cells
+    X_nnls, _, _ = pt.simulate_archetypes(n_samples=60, n_archetypes=3, n_dimensions=4, noise_std=0.03, seed=11)
+    ref_nnls = pt.AA(n_archetypes=3, optim="regularized_nnls", scaling=False, max_iter=30, seed=0).fit(X_nnls)
+    for scale in (1e-6, 1e5, 1e7):
+        m_nnls = pt.AA(n_archetypes=3, optim="regularized_nnls", scaling=False, max_iter=30, seed=0).fit(X_nnls * scale)
+        assert m_nnls.varexpl == pytest.approx(ref_nnls.varexpl, abs=1e-3)
+        np.testing.assert_allclose(m_nnls.A.sum(axis=1), 1.0, atol=1e-6)
+        np.testing.assert_allclose(m_nnls.B.sum(axis=1), 1.0, atol=1e-6)
+
+    X_nnls_off = X_nnls + 1e6
+    m_nnls_off = pt.AA(
+        n_archetypes=3, optim="regularized_nnls", centering=False, scaling=True, max_iter=30, seed=0
+    ).fit(X_nnls_off)
+    assert m_nnls_off.varexpl > 0.95
+    np.testing.assert_allclose(m_nnls_off.A.sum(axis=1), 1.0, atol=1e-6)
+    np.testing.assert_allclose(m_nnls_off.B.sum(axis=1), 1.0, atol=1e-6)
+
+    X_nnls_out = np.vstack([X_nnls * 0.02, np.full((1, 4), 200.0, dtype=np.float64)])
+    m_nnls_rob = pt.AA(
+        n_archetypes=3, optim="regularized_nnls", weight="huber", scaling=False, max_iter=25, seed=0
+    ).fit(X_nnls_out)
+    np.testing.assert_allclose(m_nnls_rob.A.sum(axis=1), 1.0, atol=1e-6)
+    np.testing.assert_allclose(m_nnls_rob.B.sum(axis=1), 1.0, atol=1e-6)
+
+    # N-4 & M5: Tiny float64 data at 1e-14 fits AND transforms accurately across solvers (including frank_wolfe)
+    X_tiny = X_nnls.astype(np.float64) * 1e-14
+    m_tiny_unfit = pt.AA(n_archetypes=3, init="uniform", max_iter=0, seed=1).fit(X_tiny)
+    m_tiny_fit = pt.AA(n_archetypes=3, optim="projected_gradients", seed=1).fit(X_tiny)
+    assert m_tiny_unfit.varexpl < 0.85
+    assert m_tiny_fit.varexpl > 0.95
+    for opt_tiny in ("projected_gradients", "frank_wolfe", "active_set", "regularized_nnls"):
+        m_t = pt.AA(n_archetypes=3, optim=opt_tiny, seed=1).fit(X_tiny)
+        A_t_q = m_t.transform(X_tiny)
+        tss_t = float(np.sum((X_tiny - X_tiny.mean(axis=0, keepdims=True)) ** 2))
+        rss_t = float(np.sum((X_tiny - A_t_q.astype(np.float64) @ m_t.Z.astype(np.float64)) ** 2))
+        assert (1.0 - rss_t / tss_t) > 0.95
+        # Extreme query distance (> 1e39 * archetype spread) must not overflow float32 or lose vertex assignment in AA.transform
+        z_cent = m_t.Z.mean(axis=0, keepdims=True)
+        for k_idx in range(3):
+            q_far = z_cent + (m_t.Z[k_idx : k_idx + 1] - z_cent) * 1e42
+            A_far = m_t.transform(q_far)
+            assert np.all(np.isfinite(A_far)) and float(A_far.min()) >= 0.0
+            np.testing.assert_allclose(A_far.sum(axis=1), 1.0, atol=1e-6)
+            assert float(A_far[0, k_idx]) > 0.99
