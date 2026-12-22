@@ -4,14 +4,16 @@ import numpy as np
 
 
 def _estimate_residual_scale(l2_norm: np.ndarray, epsilon: float = 1e-6) -> float:
-    """Estimate a high-breakdown isotropic residual scale for polytope residuals."""
+    """Estimate a high-breakdown, scale-equivariant residual scale for polytope residuals."""
     if l2_norm.size == 0:
         return max(float(epsilon), 1e-12)
-    pos_mask = l2_norm > max(float(epsilon), 1e-5)
-    if float(np.mean(pos_mask)) >= 0.15:
-        scale = float(np.median(l2_norm[pos_mask]))
+    q85 = float(np.quantile(l2_norm, 0.85))
+    floor = max(float(epsilon), 0.1 * q85)
+    ext_mask = (l2_norm > floor) & (l2_norm <= max(q85, floor))
+    if bool(np.any(ext_mask)):
+        scale = float(np.median(l2_norm[ext_mask]))
     else:
-        scale = float(np.quantile(l2_norm, 0.85))
+        scale = q85
     return max(scale, float(epsilon), 1e-12)
 
 

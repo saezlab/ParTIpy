@@ -343,18 +343,34 @@ class AA:
                 R = X - np.dot(A, Z)
                 W_new, robust_loss = compute_weights(R, return_loss=True)
                 W = np.asarray(W_new, dtype=np.float32)
-                sqrt_w_inl = np.sqrt(W[inlier_indices])[:, None].astype(np.float32)
-                WX_inl = np.ascontiguousarray(sqrt_w_inl * X_inliers, dtype=np.float32)
-                WA_inl = np.ascontiguousarray(sqrt_w_inl * A[inlier_indices, :], dtype=np.float32)
-                if self.use_delta:
-                    B_sub = compute_B(X=X_inliers, WX=WX_inl, A=WA_inl, B=B_sub, alpha=alpha, **self.optim_kwargs)
-                    alpha = _compute_alpha(
-                        X=X_inliers, WX=WX_inl, B=B_sub, A=WA_inl, alpha=alpha, delta=self.delta, **self.optim_kwargs
-                    )
-                    Z = np.ascontiguousarray(np.dot(alpha[:, None] * B_sub, X_inliers), dtype=np.float32)
+                if self.weight == "bisquare":
+                    cand_indices = np.where(W > np.float32(0.0))[0]
                 else:
-                    B_sub = compute_B(X=X_inliers, WX=WX_inl, A=WA_inl, B=B_sub, **self.optim_kwargs)
-                    Z = np.ascontiguousarray(np.dot(B_sub, X_inliers), dtype=np.float32)
+                    # Huber weight >= 1.345 / (6 * 0.6745) corresponds to ||r_n||_2 <= 6 * scale
+                    cand_indices = np.where(W >= np.float32(1.345 / (6.0 * 0.6745)))[0]
+                if cand_indices.size < self.n_archetypes:
+                    cand_indices = inlier_indices
+                X_cand = np.ascontiguousarray(X[cand_indices, :], dtype=np.float32)
+                B_cand = B[:, cand_indices].copy()
+                b_row_sums = B_cand.sum(axis=1, keepdims=True)
+                B_cand = np.ascontiguousarray(
+                    np.where(b_row_sums > 1e-8, B_cand / np.maximum(b_row_sums, 1e-8), 1.0 / float(cand_indices.size)),
+                    dtype=np.float32,
+                )
+                sqrt_w_cand = np.sqrt(W[cand_indices])[:, None].astype(np.float32)
+                WX_cand = np.ascontiguousarray(sqrt_w_cand * X_cand, dtype=np.float32)
+                WA_cand = np.ascontiguousarray(sqrt_w_cand * A[cand_indices, :], dtype=np.float32)
+                if self.use_delta:
+                    B_cand = compute_B(X=X_cand, WX=WX_cand, A=WA_cand, B=B_cand, alpha=alpha, **self.optim_kwargs)
+                    alpha = _compute_alpha(
+                        X=X_cand, WX=WX_cand, B=B_cand, A=WA_cand, alpha=alpha, delta=self.delta, **self.optim_kwargs
+                    )
+                    Z = np.ascontiguousarray(np.dot(alpha[:, None] * B_cand, X_cand), dtype=np.float32)
+                else:
+                    B_cand = compute_B(X=X_cand, WX=WX_cand, A=WA_cand, B=B_cand, **self.optim_kwargs)
+                    Z = np.ascontiguousarray(np.dot(B_cand, X_cand), dtype=np.float32)
+                B.fill(0.0)
+                B[:, cand_indices] = B_cand
                 RSS = float(robust_loss)
 
             elif self.coreset_algorithm:
@@ -435,10 +451,8 @@ class AA:
                 derivative_max_iter=200,  # put this sufficiently high
             )
 
-        # Finalize robust convex projections A and expand B without overwriting robust archetypes Z
+        # Finalize robust convex projections A and weights W without overwriting robust archetypes Z
         if self.weight:
-            B = np.zeros((self.n_archetypes, self.n_samples), dtype=np.float32)
-            B[:, inlier_indices] = B_sub
             A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
             W = np.asarray(compute_weights(X - np.dot(A, Z)), dtype=np.float32)
 
