@@ -244,11 +244,13 @@ def _compute_A_projected_gradients_jit(
         prev_RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
         prev_A = A
         accepted = False
+        accepted_mu = mu
         ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(line_search_max_iter):
             A = _step_and_normalize_rows(prev_M=prev_A, G=G, mu=mu)
             RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
             if RSS <= ls_bound:
+                accepted_mu = mu
                 mu *= np.float32(1.2)
                 accepted = True
                 break
@@ -261,8 +263,16 @@ def _compute_A_projected_gradients_jit(
             A = prev_A
             break
 
-        # check for convergence
+        # check for convergence (guarding against symmetric quadratic-valley overshoot)
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
+            half_mu = np.float32(0.5) * accepted_mu
+            if half_mu >= min_mu:
+                A_half = _step_and_normalize_rows(prev_M=prev_A, G=G, mu=half_mu)
+                RSS_half = _compute_RSS_AZ(X=X, A=A_half, Z=Z)
+                if RSS_half < RSS and (np.abs(prev_RSS - RSS_half) / (prev_RSS + 1e-9)) >= rel_tol_conv:
+                    A = A_half
+                    mu = half_mu
+                    continue
             break
     return A
 
