@@ -10,6 +10,35 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+### Added
+- Optional `n_jobs` parallel execution parameter for `compute_shuffled_pca` and `compute_selection_metrics`, with oversubscription-free BLAS/OpenMP thread capping via `threadpoolctl`.
+- Benjamini–Hochberg FDR adjustment (`pval_adj` column and `p_adjust_scope: Literal["global", "per_archetype", "none"] = "per_archetype"`) in `compute_quantile_based_continuous_enrichment` and `compute_quantile_based_categorical_enrichment`, plus `"none"` scope support in `compute_quantile_based_gene_enrichment`.
+- High-dimensional convex-hull guardrail (`max_hull_dim: int | None = 8`) and exact inscribed-simplex interior-point pruning in `compute_t_ratio` and `t_ratio_significance`.
+
+### Changed
+- **Performance (AA core & initialization)**:
+  - Rewrote PCHA (`projected_gradients`), Frank-Wolfe (`frank_wolfe`, now using zero-allocation per-row Away-Step Frank-Wolfe for `A` and incremental $O(K^2 D)$ exact-line-search updates for `B`), and relaxed `alpha` inner updates around precomputed sufficient statistics and `@njit(nogil=True, cache=True)` fused kernels, yielding 7×–55× speedups on large single-cell embeddings (`10k`–`250k` cells).
+  - Replaced repeated $O(K N D)$ `cdist` calls in `_init_furthest_sum` with incremental $O(N D)$ distance updates (preserving identical selected indices up to floating-point distance ties) and accelerated `_init_plus_plus` with exact closed-form $k = 2$ segment projection and warm-started convex weights (6×–7× faster).
+  - Capped inner BLAS/OpenMP threads via `threadpoolctl` inside `AA.fit` and `joblib.Parallel` workers to eliminate multi-core / dual-socket thread oversubscription.
+- **Performance (Quantile gene enrichment)**:
+  - Replaced the pure-Python per-gene CSR slicing loop in `compute_quantile_based_gene_enrichment` with compiled `@njit(nogil=True, cache=True)` CSC-sparse and Fortran-dense kernels matching `scipy.stats.mannwhitneyu` (with exact tie and continuity corrections) and Welch's $t$-test (`scipy.stats.ttest_ind`), accelerating 12k–20k-gene sparse single-cell runs by >1,000×.
+- **Numerical & mathematical definitions** (note: outputs may differ slightly from `v0.2.0`; paper reproducibility remains pinned to `v0.2.0` and `saezlab/ParTIpy_paper`):
+  - `AA.varexpl` now computes centered total sum of squares $\text{TSS} = \|\mathbf{X} - \mathbf{1}\bar{\mathbf{x}}^T\|_F^2$ per Eq. (39) of the published Methods (`10.1038/s44320-026-00209-6`), ensuring translation invariance.
+  - `compute_IC` now divides the complexity penalty $(K_\mu + K_\beta + 1)$ by `n_samples` instead of `n_features` per Suleman (2017) Eq. (12). Pre-`v0.3.0` `.h5ad` files containing cached `adata.uns["AA_selection_metrics"]` entries should pass `force_recompute=True` to `compute_selection_metrics` (and `compute_archetypes` when changing `n_restarts`) to recompute cached metrics under `v0.3.0`.
+  - Redesigned robust archetypal analysis (`weight="huber"` and `weight="bisquare"`) via Majorization-Minimization / $\sqrt{w}$-IRLS (Chen, Mairal & Harchaoui, CVPR 2014) with robust median/row-norm centering & scaling, kNN-density outlier-safe initialization, isotropic $\ell_2$ bisquare weights, M-estimator loss tracking (enabling `early_stopping=True` by default in robust mode), and removal of the post-loop unweighted `B` overwrite.
+
+### Fixed
+- Fixed `AA.transform(X)` on query matrices with `X.shape[0] != self.n_samples`, unfitted models, non-contiguous inputs, large coordinate offsets/scales, and custom `optim_kwargs`.
+- Fixed stale `alpha_B_X` gradient across multi-step `_compute_alpha_jit` iterations, non-monotone inner line-search acceptance (`rel_tol_ls`), missing line-search fallback revert in Frank-Wolfe, and unconditional `+ 1e-9` simplex projection bias in PCHA.
+- Fixed `AA.fit` mutating `self.coreset_size` in-place, dropping exact `0.0` entries from `RSS_trace`, and raising `UnboundLocalError` when `max_iter=0` with `verbose=True`.
+- Fixed off-by-one 0-based index bounds validation in `set_obsm` and `_validate_aa_config`, and allowed passing `coreset_size` to `compute_archetypes`, `compute_selection_metrics`, and `compute_bootstrap_variance` without explicitly passing `coreset_fraction=None`.
+- Fixed `compute_meta_enrichment(..., datatype="automatic")` rejecting `pd.Categorical`, `bool`, and `object` columns, and prevented `"continuous"` mode from mutating cached `adata.uns["AA_cell_weights"]` in-place.
+- Fixed `plot_shuffled_pca` when zero PCs exceed the shuffled noise threshold.
+- Fixed `ArchetypeConfig` rejecting default `coreset_algorithm=None` when both `coreset_fraction` and `coreset_size` are `None`.
+- Fixed `barplot_enrichment_comparison` melting `act_*` / `pval_*` metadata columns, `barplot_functional_enrichment` mutating caller DataFrames and failing on integer archetype columns, 2D archetype color palette off-by-one for `n_archetypes == 8`, restored backwards-compatible `n_archetypes` keyword shorthand on `plot_bootstrap_2D/3D` and `plot_archetypes_2D/3D`, migrated `docs/notebooks/spatial.ipynb` to the `v0.0.5+` `result_filters` / `get_aa_cell_weights` API, and removed a stray unexecuted scratch cell in `docs/notebooks/cross_condition_fibroblast.ipynb`.
+- Fixed BH-FDR multiple-testing correction poisoning all `pval_adj` values to `NaN` whenever any single gene or column has an undefined `NaN` p-value (e.g., zero-variance genes under `test="ttest"` or constant-tie vectors under `scipy.stats.mannwhitneyu(..., alternative="two-sided")` on SciPy >= 1.18), and normalized constant-tie Mann–Whitney p-values to `1.0` across SciPy versions.
+- Fixed `DeprecationWarning` from `scipy.spatial.distance_matrix` on SciPy >= 1.18 and gated `pytest-xvfb` to Linux so `pytest` runs natively on macOS.
+
 ## 0.2.0
 
 ### Added

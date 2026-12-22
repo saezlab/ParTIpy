@@ -394,8 +394,12 @@ def test_schema_default_coreset_none_and_plotting_draw_regressions() -> None:
     pt.compute_bootstrap_variance(adata8, n_bootstrap=3, n_archetypes_list=[8], n_jobs=1)
     fig_a = plot_archetypes_2D(adata8, result_filters={"n_archetypes": 8}).draw()
     plt.close(fig_a)
+    fig_a2 = plot_archetypes_2D(adata8, n_archetypes=8).draw()
+    plt.close(fig_a2)
     fig_b = plot_bootstrap_2D(adata8, result_filters={"n_archetypes": 8}).draw()
     plt.close(fig_b)
+    fig_b2 = plot_bootstrap_2D(adata8, n_archetypes=8).draw()
+    plt.close(fig_b2)
 
 
 @pytest.mark.github_actions
@@ -453,6 +457,158 @@ def test_shuffled_pca_parallel_parity_and_capped_threadpool_limits() -> None:
         with _capped_threadpool_limits(4):
             for info in threadpool_info():
                 assert int(info["num_threads"]) <= 1
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize("test_kind", ["wilcox", "ttest"])
+@pytest.mark.parametrize("alternative", ["two-sided", "greater", "less"])
+@pytest.mark.parametrize("bin_stat", ["mean", "median"])
+def test_fast_jit_gene_enrichment_exact_scipy_parity_sparse_and_dense(
+    test_kind: str,
+    alternative: str,
+    bin_stat: str,
+) -> None:
+    from partipy.enrichment import (
+        _eval_single_gene_fallback,
+        compute_quantile_based_gene_enrichment,
+    )
+    from scipy import sparse as sp
+    from scipy.spatial.distance import cdist
+
+    rng = np.random.default_rng(2026)
+    n_cells, n_genes, n_pcs, k = 180, 24, 3, 3
+    X_pca, _, _ = simulate_archetypes(n_samples=n_cells, n_archetypes=k, n_dimensions=n_pcs, noise_std=0.05, seed=10)
+    # Build matrix with dense ties, negative values, explicit zeros, all-zero gene, and constant gene
+    expr_dense = rng.choice([-1.5, 0.0, 0.0, 0.0, 1.0, 2.5, 4.0], size=(n_cells, n_genes)).astype(np.float64)
+    expr_dense[:, 0] = 0.0  # all-zero gene
+    expr_dense[:, 1] = 2.0  # constant non-zero gene
+    expr_dense[0, 2] = 0.0
+    if test_kind == "ttest":
+        expr_dense[3, 4] = np.nan  # NaN fallback column
+    # Build CSR and explicitly retain a stored 0.0 at (0, 2) without changing matrix values
+    coo = sp.coo_matrix(expr_dense)
+    expr_csr = sp.csr_matrix(
+        (
+            np.append(coo.data, 0.0),
+            (np.append(coo.row, 0), np.append(coo.col, 2)),
+        ),
+        shape=expr_dense.shape,
+    )
+    expr_csr.sum_duplicates()
+    # Explicitly keep a stored zero in column 2 by setting first nonzero of col 2 (and matching dense) to 0.0
+    col2_rows = np.where(expr_dense[:, 2] != 0.0)[0]
+    if col2_rows.size > 0:
+        r_exp0 = int(col2_rows[0])
+        expr_dense[r_exp0, 2] = 0.0
+        expr_csr = sp.csr_matrix(expr_dense)
+        # Re-add explicit stored zero directly in CSR data array
+        r_other_nz = int(col2_rows[1]) if col2_rows.size > 1 else 0
+        expr_dense[r_other_nz, 2] = 0.0
+        for p in range(expr_csr.indptr[r_other_nz], expr_csr.indptr[r_other_nz + 1]):
+            if expr_csr.indices[p] == 2:
+                expr_csr.data[p] = 0.0
+    assert int(np.sum(expr_csr.data == 0.0)) >= 1
+
+    adata_dense = anndata.AnnData(X=expr_dense.copy(), obsm={"X_pca": X_pca.copy()})
+    adata_dense.var_names = [f"g_{i}" for i in range(n_genes)]
+    pt.set_obsm(adata_dense, "X_pca", n_pcs)
+    pt.compute_archetypes(adata_dense, n_archetypes=k, n_restarts=1, n_jobs=1, seed=10)
+
+    adata_sparse = adata_dense.copy()
+    adata_sparse.X = expr_csr
+
+    df_dense = compute_quantile_based_gene_enrichment(
+        adata_dense,
+        test=test_kind,  # type: ignore[arg-type]
+        alternative=alternative,  # type: ignore[arg-type]
+        max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
+    )
+    df_sparse = compute_quantile_based_gene_enrichment(
+        adata_sparse,
+        test=test_kind,  # type: ignore[arg-type]
+        alternative=alternative,  # type: ignore[arg-type]
+        max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
+    )
+    pd.testing.assert_frame_equal(df_dense, df_sparse, rtol=1e-11, atol=1e-12)
+    # Zero-variance / constant genes must never poison valid genes' BH-FDR pval_adj to NaN
+    non_const_df = df_dense[~df_dense["gene"].isin(["g_0", "g_1"])]
+    assert np.all(np.isfinite(non_const_df["pval_adj"].to_numpy()))
+
+    # Verify exact row-by-row parity against direct SciPy reference calls
+    Z = pt.get_aa_result(adata_dense, n_archetypes=k)["Z"]
+    dists = cdist(X_pca, Z)
+    for arch_idx in range(k):
+        r_vec = np.argsort(np.argsort(dists[:, arch_idx]))
+        bin_id = np.minimum((r_vec * 10) // n_cells, 9)
+        sub_df = df_dense[df_dense["arch_idx"] == arch_idx].reset_index(drop=True)
+        for g_idx in range(n_genes):
+            ref = _eval_single_gene_fallback(
+                gene_vec=expr_dense[:, g_idx],
+                bin_id=bin_id,
+                n_bins=10,
+                test=test_kind,  # type: ignore[arg-type]
+                alternative=alternative,  # type: ignore[arg-type]
+                require_max_in_bin0=True,
+                max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
+            )
+            row = sub_df.iloc[g_idx]
+            assert row["stat"] == pytest.approx(ref[0], rel=1e-11, abs=1e-11, nan_ok=True)
+            assert row["pval"] == pytest.approx(ref[1], rel=1e-10, abs=1e-11, nan_ok=True)
+            assert row["mean_diff"] == pytest.approx(ref[2], rel=1e-11, abs=1e-12, nan_ok=True)
+            assert row["median_diff"] == pytest.approx(ref[3], rel=1e-11, abs=1e-12, nan_ok=True)
+            assert bool(row["max_in_bin0"]) is bool(ref[8])
+
+
+@pytest.mark.github_actions
+def test_obs_enrichment_fdr_and_t_ratio_pruning_and_guardrail() -> None:
+    from partipy.enrichment import (
+        compute_quantile_based_categorical_enrichment,
+        compute_quantile_based_continuous_enrichment,
+    )
+    from partipy.paretoti import _prune_interior_points_exact
+    from scipy.spatial import ConvexHull
+
+    X_4d, _, _ = simulate_archetypes(n_samples=2500, n_archetypes=5, n_dimensions=4, noise_std=0.05, seed=44)
+    pruned_4d = _prune_interior_points_exact(X_4d)
+    assert pruned_4d.shape[0] < X_4d.shape[0]
+    assert ConvexHull(pruned_4d).volume == pytest.approx(ConvexHull(X_4d).volume, rel=1e-12)
+
+    adata = anndata.AnnData(X=np.zeros((250, 4)), obsm={"X_pca": X_4d[:250].copy()})
+    rng = np.random.default_rng(44)
+    adata.obs["s1"] = X_4d[:250, 0]
+    adata.obs["s2"] = rng.normal(size=250)
+    adata.obs["cat"] = pd.Categorical(np.where(X_4d[:250, 0] > 0.0, "hi", "lo"))
+    pt.set_obsm(adata, "X_pca", 4)
+    pt.compute_archetypes(adata, n_archetypes=4, n_restarts=1, n_jobs=1, seed=44)
+
+    for scope in ("per_archetype", "global", "none"):
+        cont_df = compute_quantile_based_continuous_enrichment(
+            adata,
+            colnames=["s1", "s2"],
+            p_adjust_scope=scope,  # type: ignore[arg-type]
+        )
+        cat_df = compute_quantile_based_categorical_enrichment(
+            adata,
+            colnames="cat",
+            min_category_count=10,
+            p_adjust_scope=scope,  # type: ignore[arg-type]
+        )
+        assert "pval_adj" in cont_df.columns
+        assert "pval_adj" in cat_df.columns
+        if scope == "none":
+            np.testing.assert_allclose(cont_df["pval_adj"], cont_df["pval"])
+            np.testing.assert_allclose(cat_df["pval_adj"], cat_df["pval"])
+
+    # High-dimensional t-ratio guardrail
+    X_10d, _, _ = simulate_archetypes(n_samples=160, n_archetypes=10, n_dimensions=10, noise_std=0.05, seed=10)
+    adata_hi = anndata.AnnData(X=np.zeros((160, 2)), obsm={"X_pca": X_10d})
+    pt.set_obsm(adata_hi, "X_pca", 10)
+    pt.compute_archetypes(adata_hi, n_archetypes=10, n_restarts=1, n_jobs=1, seed=10)
+    with pytest.raises(ValueError, match="max_hull_dim"):
+        pt.compute_t_ratio(adata_hi, return_result=True)
+    # Can override with max_hull_dim=10 or None on a smaller 4D case
+    tr_ok = pt.compute_t_ratio(adata, max_hull_dim=4, return_result=True)
+    assert tr_ok is not None and tr_ok > 0.0
 
 
 @pytest.mark.github_actions
@@ -594,6 +750,73 @@ def test_pr43_codex_review_regressions() -> None:
     for seed_val in range(10):
         _, idx_pp = _init_plus_plus(X_tiny, n_archetypes=5, seed=seed_val, return_indices=True)
         assert len(set(idx_pp)) == 5
+
+
+@pytest.mark.github_actions
+def test_pr44_codex_review_regressions() -> None:
+    """Regression coverage for PR #44 review findings: non-canonical CSC/CSR duplicate coordinates, 1e9-shifted Welch t-test & +Inf background isolation, and thin-simplex hull pruning."""
+    import scipy.sparse as sp
+    from partipy.enrichment import compute_quantile_based_gene_enrichment
+    from partipy.paretoti import _prune_interior_points_exact
+    from scipy.stats import ttest_ind
+
+    def _make_1d_aa_adata(expr_mtx: np.ndarray | sp.spmatrix) -> anndata.AnnData:
+        ad_tmp = anndata.AnnData(expr_mtx)
+        ad_tmp.obsm["X_pca"] = np.arange(ad_tmp.n_obs, dtype=float)[:, None]
+        ad_tmp.uns["AA_config"] = {"obsm_key": "X_pca", "n_dimensions": [0]}
+        cfg_tmp = ArchetypeConfig(n_dimensions=(0,), n_archetypes=2, optim_kwargs={})
+        ad_tmp.uns["AA_results"] = {cfg_tmp: {"Z": ad_tmp.obsm["X_pca"][[0, -1]]}}
+        return ad_tmp
+
+    # C1: Non-canonical CSC and CSR matrices with 2 and 21 duplicate entries on a 20x1 matrix match summed dense without mutating input
+    for dup_nnz in (2, 21):
+        X_dup_csc = sp.csc_matrix(
+            (np.ones(dup_nnz, dtype=np.float64), np.zeros(dup_nnz, dtype=np.int32), np.array([0, dup_nnz])),
+            shape=(20, 1),
+        )
+        X_dup_csr = sp.csr_matrix(
+            (
+                np.ones(dup_nnz, dtype=np.float64),
+                (np.zeros(dup_nnz, dtype=np.int32), np.zeros(dup_nnz, dtype=np.int32)),
+            ),
+            shape=(20, 1),
+        )
+        assert not X_dup_csc.has_canonical_format
+        orig_csc_nnz = X_dup_csc.nnz
+        res_dense = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(X_dup_csc.toarray()), n_bins=2)
+        res_csc = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(X_dup_csc), n_bins=2)
+        res_csr = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(X_dup_csr), n_bins=2)
+        assert X_dup_csc.nnz == orig_csc_nnz and not X_dup_csc.has_canonical_format
+        pd.testing.assert_frame_equal(res_csc, res_dense, rtol=1e-12, atol=1e-12)
+        pd.testing.assert_frame_equal(res_csr, res_dense, rtol=1e-12, atol=1e-12)
+
+    # H7a: 1e9-shifted Welch t-test matches scipy.stats.ttest_ind in both dense and CSC sparse paths
+    x_idx = np.arange(20, dtype=np.float64)
+    y_shift = 1e9 + (x_idx % 3) + 0.5 * (x_idx < 10)
+    ref_t, ref_p = ttest_ind(y_shift[:10], y_shift[10:], equal_var=False)
+    for mtx in (y_shift[:, None], sp.csc_matrix(y_shift[:, None])):
+        row = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(mtx), n_bins=2, test="ttest").iloc[0]
+        assert float(row["stat"]) == pytest.approx(float(ref_t), rel=1e-6)
+        assert float(row["pval"]) == pytest.approx(float(ref_p), rel=1e-6)
+        assert not bool(row["enriched"])
+
+    # H7b: +Inf in foreground bin 0 does not poison finite background mean_rest (expected 14.5)
+    y_inf = np.arange(20, dtype=np.float64)
+    y_inf[0] = np.inf
+    for mtx_inf in (np.asfortranarray(y_inf[:, None]), sp.csc_matrix(y_inf[:, None])):
+        row_inf = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(mtx_inf), n_bins=2, test="ttest").iloc[0]
+        assert float(row_inf["mean_rest"]) == pytest.approx(14.5, rel=1e-12)
+
+    # M6: Near-collinear thin triangle retains opposite-side extreme vertex under conditioned solve guard
+    rng64 = np.random.default_rng(64)
+    P_thin = (
+        np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1e-10], [rng64.uniform(0.1, 0.9), -1e-17]], dtype=np.float64)
+        @ np.linalg.qr(rng64.normal(size=(2, 2)))[0]
+        * 100.0
+    )
+    X_thin = np.vstack([P_thin, np.tile(P_thin[:3].mean(axis=0), (508, 1))])
+    R_thin = _prune_interior_points_exact(X_thin)
+    assert bool((R_thin == P_thin[3]).all(axis=1).any())
 
 
 @pytest.mark.github_actions

@@ -827,9 +827,88 @@ def _project_on_affine_subspace(X, Z) -> np.ndarray:
     return X_proj
 
 
-def _compute_t_ratio(X: np.ndarray, Z: np.ndarray) -> float:  # pragma: no cover
+def _prune_interior_points_exact(points: np.ndarray, *, min_points_for_pruning: int = 512) -> np.ndarray:
+    """Prune points strictly inside inscribed extreme-point d-simplices without altering conv(points)."""
+    n_pts, dim = points.shape
+    if n_pts < min_points_for_pruning or dim < 2:
+        return points
+
+    pts64 = np.asarray(points, dtype=np.float64)
+    keep_mask = np.ones(n_pts, dtype=bool)
+    rng = np.random.default_rng(0)
+
+    for trial in range(4):
+        active_indices = np.where(keep_mask)[0]
+        if active_indices.size < max(dim + 2, 128):
+            break
+
+        # Greedily select dim + 1 extreme vertices of points spanning a non-degenerate d-simplex
+        if trial == 0:
+            d0 = np.zeros(dim, dtype=np.float64)
+            d0[0] = 1.0
+        else:
+            d0 = rng.standard_normal(dim)
+        v_indices = [int(np.argmax(pts64 @ d0))]
+        v0 = pts64[v_indices[0]]
+        basis: list[np.ndarray] = []
+
+        for step in range(dim):
+            if step == 0:
+                dir_vec = -(pts64[v_indices[0]] - pts64.mean(axis=0))
+                if np.linalg.norm(dir_vec) <= 1e-12:
+                    dir_vec = rng.standard_normal(dim)
+            else:
+                dir_vec = rng.standard_normal(dim)
+                for b_vec in basis:
+                    dir_vec = dir_vec - np.dot(dir_vec, b_vec) * b_vec
+                norm_d = float(np.linalg.norm(dir_vec))
+                if norm_d <= 1e-12:
+                    break
+                dir_vec /= norm_d
+
+            proj = pts64 @ dir_vec
+            i_max = int(np.argmax(proj))
+            i_min = int(np.argmin(proj))
+            v0_proj = float(np.dot(v0, dir_vec))
+            cand = i_max if abs(float(proj[i_max]) - v0_proj) >= abs(float(proj[i_min]) - v0_proj) else i_min
+            if cand in v_indices:
+                break
+            v_indices.append(cand)
+            edge = pts64[cand] - v0
+            for b_vec in basis:
+                edge = edge - np.dot(edge, b_vec) * b_vec
+            edge_norm = float(np.linalg.norm(edge))
+            if edge_norm <= 1e-10:
+                break
+            basis.append(edge / edge_norm)
+
+        if len(v_indices) != dim + 1:
+            continue
+
+        # Edge matrix T has columns (v_j - v_0); solve barycentric coordinates only when well-conditioned
+        T = (pts64[v_indices[1:]] - v0).T  # (dim, dim)
+        cond_T = float(np.linalg.cond(T))
+        if not np.isfinite(cond_T) or cond_T >= 1e8:
+            continue
+        try:
+            rel_pts = pts64[active_indices] - v0
+            bary_rest = np.linalg.solve(T, rel_pts.T).T
+        except np.linalg.LinAlgError:
+            continue
+
+        margin = max(1e-6, 64.0 * float(np.finfo(np.float64).eps) * cond_T * float(dim))
+        bary_0 = 1.0 - np.sum(bary_rest, axis=1)
+        strictly_interior = (bary_0 > margin) & np.all(bary_rest > margin, axis=1)
+        # Never drop the anchor vertices themselves
+        keep_mask[active_indices[strictly_interior]] = False
+        keep_mask[v_indices] = True
+
+    return pts64[keep_mask]
+
+
+def _compute_t_ratio(X: np.ndarray, Z: np.ndarray, *, max_hull_dim: int | None = 8) -> float:  # pragma: no cover
     """
-    Compute the t-ratio: volume(polytope defined by Z) / volume(convex hull of X)
+    Compute the t-ratio: volume(polytope defined by Z) / volume(convex hull of X).
 
     Parameters
     ----------
@@ -837,6 +916,9 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray) -> float:  # pragma: no cover
         Data matrix.
     Z : np.ndarray, shape (n_archetypes, n_features)
         Archetypes matrix.
+    max_hull_dim : int | None, default ``8``
+        Maximum effective convex-hull dimensionality permitted before raising a ``ValueError``
+        guardrail (pass ``None`` to override).
 
     Returns
     -------
@@ -848,13 +930,23 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray) -> float:  # pragma: no cover
     if n_archetypes < 2:
         raise ValueError("At least 2 archetypes are required (k >= 2).")
 
+    eff_dim = (n_archetypes - 1) if n_archetypes < (n_features + 1) else n_features
+    if max_hull_dim is not None and eff_dim > max_hull_dim:
+        raise ValueError(
+            f"Effective convex hull dimension ({eff_dim}) exceeds max_hull_dim={max_hull_dim}; "
+            "exact Qhull volume scales exponentially in dimension and may hang or exhaust memory. "
+            "Reduce n_archetypes/n_dimensions or pass max_hull_dim=None to override."
+        )
+
     if n_archetypes < (n_features + 1):
         proj_X = _project_on_affine_subspace(X, Z)
         proj_Z = _project_on_affine_subspace(Z, Z)
-        convhull_volume = ConvexHull(proj_X).volume
+        pruned_X = _prune_interior_points_exact(proj_X)
+        convhull_volume = ConvexHull(pruned_X).volume
         polytope_volume = ConvexHull(proj_Z).volume
     else:
-        convhull_volume = ConvexHull(X).volume
+        pruned_X = _prune_interior_points_exact(X)
+        convhull_volume = ConvexHull(pruned_X).volume
         polytope_volume = ConvexHull(Z).volume
 
     return polytope_volume / convhull_volume
@@ -888,6 +980,7 @@ def compute_t_ratio(
     /,
     *,
     result_filters: Mapping[str, Any] | None = None,
+    max_hull_dim: int | None = 8,
     save_to_anndata: bool = True,
     return_result: bool = False,
 ) -> float | None:  # pragma: no cover
@@ -925,7 +1018,7 @@ def compute_t_ratio(
     Z = payload["Z"]
     if Z.shape[0] <= 2:
         raise ValueError("Number of archetypes must be greater than 2")
-    t_ratio = _compute_t_ratio(X, Z)
+    t_ratio = _compute_t_ratio(X, Z, max_hull_dim=max_hull_dim)
 
     if save_to_anndata:
         ensure_archetype_config_keys(adata, uns_keys=("AA_t_ratio",))
@@ -948,6 +1041,7 @@ def t_ratio_significance(
     n_iter: int = 100,
     seed: int = 42,
     n_jobs: int = -1,
+    max_hull_dim: int | None = 8,
     save_permutation_results: bool = False,
     result_filters: Mapping[str, Any] | None = None,
 ):  # pragma: no cover
@@ -979,6 +1073,7 @@ def t_ratio_significance(
     t_ratio = compute_t_ratio(
         adata,
         result_filters=result_filters,
+        max_hull_dim=max_hull_dim,
         save_to_anndata=True,
         return_result=True,
     )
@@ -1039,7 +1134,7 @@ def t_ratio_significance(
             AA_perm.fit(X_perm)
             Z_perm = AA_perm.Z
             rss_perm = AA_perm.RSS
-            t_ratio_perm = _compute_t_ratio(X_perm, Z_perm)
+            t_ratio_perm = _compute_t_ratio(X_perm, Z_perm, max_hull_dim=max_hull_dim)
             return t_ratio_perm, rss_perm
 
     if n_jobs == 1:
