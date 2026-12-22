@@ -521,6 +521,9 @@ def test_fast_jit_gene_enrichment_exact_scipy_parity_sparse_and_dense(
         max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
     )
     pd.testing.assert_frame_equal(df_dense, df_sparse, rtol=1e-11, atol=1e-12)
+    # Zero-variance / constant genes must never poison valid genes' BH-FDR pval_adj to NaN
+    non_const_df = df_dense[~df_dense["gene"].isin(["g_0", "g_1"])]
+    assert np.all(np.isfinite(non_const_df["pval_adj"].to_numpy()))
 
     # Verify exact row-by-row parity against direct SciPy reference calls
     Z = pt.get_aa_result(adata_dense, n_archetypes=k)["Z"]

@@ -390,6 +390,15 @@ def compute_meta_enrichment(
     return weighted_meta_df
 
 
+def _bh_adjust_nan_safe(pvals: np.ndarray, *, alpha: float) -> np.ndarray:
+    valid = ~np.isnan(pvals)
+    pval_adj = np.full(pvals.shape, np.nan, dtype=float)
+    if np.any(valid):
+        _, pval_adj_valid, _, _ = multipletests(pvals[valid], alpha=alpha, method="fdr_bh")
+        pval_adj[valid] = pval_adj_valid
+    return pval_adj
+
+
 def _apply_multiple_testing_correction(
     enrichment_df: pd.DataFrame,
     *,
@@ -402,7 +411,7 @@ def _apply_multiple_testing_correction(
         return
 
     if p_adjust_scope == "global":
-        _, pval_adj, _, _ = multipletests(enrichment_df["pval"].to_numpy(dtype=float), alpha=alpha, method="fdr_bh")
+        pval_adj = _bh_adjust_nan_safe(enrichment_df["pval"].to_numpy(dtype=float), alpha=alpha)
         enrichment_df["pval_adj"] = pval_adj
         enrichment_df["signif"] = enrichment_df["pval_adj"] <= alpha
     elif p_adjust_scope == "per_archetype":
@@ -410,8 +419,7 @@ def _apply_multiple_testing_correction(
         pval_adj_all = np.full(len(enrichment_df), np.nan, dtype=float)
         for _arch_idx, idx in enrichment_df.groupby("arch_idx").groups.items():
             idx_arr = np.asarray(list(idx), dtype=int)
-            _, pval_adj_grp, _, _ = multipletests(pval_vals[idx_arr], alpha=alpha, method="fdr_bh")
-            pval_adj_all[idx_arr] = pval_adj_grp
+            pval_adj_all[idx_arr] = _bh_adjust_nan_safe(pval_vals[idx_arr], alpha=alpha)
         enrichment_df["pval_adj"] = pval_adj_all
         enrichment_df["signif"] = enrichment_df["pval_adj"] <= alpha
     elif p_adjust_scope == "none":
@@ -476,7 +484,12 @@ def _eval_single_gene_fallback(
             warnings.simplefilter("ignore", RuntimeWarning)
             stat_res, pval_res = ttest_ind(a=x0, b=x1, equal_var=False, alternative=alternative, nan_policy="omit")
     elif test == "wilcox":
-        stat_res, pval_res = mannwhitneyu(x=x0, y=x1, alternative=alternative, method="auto")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            stat_res, pval_res = mannwhitneyu(x=x0, y=x1, alternative=alternative, method="auto")
+        # SciPy >= 1.18 yields 0.0 / 0.0 = NaN for two-sided constant-tie vectors (where U == mu and var_U == 0)
+        if np.isnan(pval_res) and x0.size > 0 and x1.size > 0 and not (np.isnan(x0).any() or np.isnan(x1).any()):
+            pval_res = 1.0
     else:
         raise ValueError(f"{test} not supported")
     return (
@@ -972,20 +985,31 @@ def compute_quantile_based_continuous_enrichment(
             # significance test (closest bin vs rest)
             match test:
                 case "ttest":
-                    stat, pval = ttest_ind(
-                        a=x0,
-                        b=x1,
-                        equal_var=False,
-                        alternative=alternative,
-                        nan_policy="omit",
-                    )
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        stat, pval = ttest_ind(
+                            a=x0,
+                            b=x1,
+                            equal_var=False,
+                            alternative=alternative,
+                            nan_policy="omit",
+                        )
                 case "wilcox":
-                    stat, pval = mannwhitneyu(
-                        x=x0,
-                        y=x1,
-                        alternative=alternative,
-                        method="auto",
-                    )
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        stat, pval = mannwhitneyu(
+                            x=x0,
+                            y=x1,
+                            alternative=alternative,
+                            method="auto",
+                        )
+                    if (
+                        np.isnan(pval)
+                        and x0.size > 0
+                        and x1.size > 0
+                        and not (np.isnan(x0).any() or np.isnan(x1).any())
+                    ):
+                        pval = 1.0
                 case _:
                     raise ValueError(f"{test} not supported")
 
