@@ -27,7 +27,7 @@ from .schema import (
     WEIGHT_ALGS,
     canonicalize_optim,
 )
-from .weights import compute_bisquare_weights, compute_huber_weights
+from .weights import _estimate_residual_scale, compute_bisquare_weights, compute_huber_weights
 
 
 def _compute_robust_inlier_indices(X: np.ndarray, n_archetypes: int, seed: int) -> np.ndarray:
@@ -138,6 +138,11 @@ class AA:
         self.scaling = scaling
         self.verbose = verbose
         self.seed = seed
+        valid_optim_kwargs = {"derivative_max_iter", "line_search_max_iter", "rel_tol_ls", "rel_tol_conv"}
+        unknown_optim_kwargs = set(optim_kwargs) - valid_optim_kwargs
+        if unknown_optim_kwargs:
+            unknown_str = ", ".join(sorted(unknown_optim_kwargs))
+            raise TypeError(f"Unexpected optimizer keyword argument(s): {unknown_str}")
         self.optim_kwargs = optim_kwargs
         # NOTE: I don't want to use here type annotation np.ndarray: None | np.ndarray
         # because it makes little sense for downstream type checking
@@ -223,36 +228,39 @@ class AA:
             else:
                 raise NotImplementedError()
 
-        # ensure C-contiguous format for numba (plus using np.float32 datatype)
-        X = np.ascontiguousarray(
-            X, dtype=np.float32
-        ).copy()  # if we don't explicitly copy here, multiprocessing can fail
+        # Center and scale in float64 before float32 solver cast to preserve variance under large offsets
+        X_in_arr = np.asarray(X)
+        out_dtype = np.float32 if X_in_arr.dtype == np.float32 else np.float64
+        X64_raw = np.asarray(X_in_arr, dtype=np.float64)
+        X64_work = X64_raw.copy()
         self.RSS_trace = np.zeros(self.max_iter, dtype=np.float32)
 
-        # center X by subtracting feature center (robust median when weighting is enabled)
         if self.centering:
             if self.weight:
-                feature_means = np.median(X, axis=0, keepdims=True).astype(np.float32)
+                feature_means64 = np.median(X64_work, axis=0, keepdims=True)
             else:
-                feature_means = X.mean(axis=0, keepdims=True)
-            X -= feature_means
+                feature_means64 = X64_work.mean(axis=0, keepdims=True)
+            X64_work -= feature_means64
+        else:
+            feature_means64 = np.zeros((1, self.n_features), dtype=np.float64)
 
-        # scale X globally (robust median row-norm scale when weighting is enabled)
         if self.scaling:
             if self.weight:
-                row_norms = np.linalg.norm(X, axis=1)
-                robust_scale = float(np.median(row_norms)) / np.sqrt(float(X.shape[1]))
+                row_norms = np.linalg.norm(X64_work, axis=1)
+                robust_scale = float(np.median(row_norms)) / np.sqrt(float(self.n_features))
                 if robust_scale > 1e-12:
-                    global_scale = np.float32(robust_scale)
+                    global_scale64 = robust_scale
                 else:
-                    raw_norm = float(np.linalg.norm(X)) / np.sqrt(float(np.prod(X.shape)))
-                    global_scale = np.float32(raw_norm if raw_norm > 1e-12 else 1.0)
+                    raw_norm = float(np.linalg.norm(X64_work)) / np.sqrt(float(X64_work.size))
+                    global_scale64 = raw_norm if raw_norm > 1e-12 else 1.0
             else:
-                raw_norm = float(np.linalg.norm(X)) / np.sqrt(float(np.prod(X.shape)))
-                global_scale = np.float32(raw_norm if raw_norm > 1e-12 else 1.0)
-            X /= global_scale
+                raw_norm = float(np.linalg.norm(X64_work)) / np.sqrt(float(X64_work.size))
+                global_scale64 = raw_norm if raw_norm > 1e-12 else 1.0
+            X64_work /= global_scale64
+        else:
+            global_scale64 = 1.0
 
-        # keep the raw X
+        X = np.ascontiguousarray(X64_work, dtype=np.float32)
         X_raw = X.copy()
 
         # construct the coreset and initialize A
@@ -335,19 +343,24 @@ class AA:
         convergence_flag = False
         n_steps_run = 0
         last_iter: int | None = None
+        if self.weight and self.max_iter > 0:
+            A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
+            R_curr = X - np.dot(A, Z)
+            robust_step_rel_deltas = np.zeros(self.max_iter, dtype=np.float64)
+
         for n_iter in range(self.max_iter):
             n_steps_run = n_iter + 1
             last_iter = n_iter
             if self.weight:
-                A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
-                R = X - np.dot(A, Z)
-                W_new, robust_loss = compute_weights(R, return_loss=True)
-                W = np.asarray(W_new, dtype=np.float32)
+                r_prev = np.sqrt(np.sum(np.square(R_curr), axis=1))
+                s_iter = _estimate_residual_scale(r_prev)
+                W_iter_arr, loss_before = compute_weights(R_curr, return_loss=True, scale=s_iter)
+                W_iter = np.asarray(W_iter_arr, dtype=np.float32)
                 if self.weight == "bisquare":
-                    cand_indices = np.where(W > np.float32(0.0))[0]
+                    cand_indices = np.where(W_iter > np.float32(0.0))[0]
                 else:
                     # Huber weight >= 1.345 / (6 * 0.6745) corresponds to ||r_n||_2 <= 6 * scale
-                    cand_indices = np.where(W >= np.float32(1.345 / (6.0 * 0.6745)))[0]
+                    cand_indices = np.where(W_iter >= np.float32(1.345 / (6.0 * 0.6745)))[0]
                 if cand_indices.size < self.n_archetypes:
                     cand_indices = inlier_indices
                 X_cand = np.ascontiguousarray(X[cand_indices, :], dtype=np.float32)
@@ -357,21 +370,43 @@ class AA:
                     np.where(b_row_sums > 1e-8, B_cand / np.maximum(b_row_sums, 1e-8), 1.0 / float(cand_indices.size)),
                     dtype=np.float32,
                 )
-                sqrt_w_cand = np.sqrt(W[cand_indices])[:, None].astype(np.float32)
-                WX_cand = np.ascontiguousarray(sqrt_w_cand * X_cand, dtype=np.float32)
-                WA_cand = np.ascontiguousarray(sqrt_w_cand * A[cand_indices, :], dtype=np.float32)
+                # Keep ALL N observations in weighted targets WX_all and design WA_all, restricting only dictionary X_cand
+                sqrt_w_all = np.sqrt(W_iter)[:, None].astype(np.float32)
+                WX_all = np.ascontiguousarray(sqrt_w_all * X, dtype=np.float32)
+                WA_all = np.ascontiguousarray(sqrt_w_all * A, dtype=np.float32)
                 if self.use_delta:
-                    B_cand = compute_B(X=X_cand, WX=WX_cand, A=WA_cand, B=B_cand, alpha=alpha, **self.optim_kwargs)
-                    alpha = _compute_alpha(
-                        X=X_cand, WX=WX_cand, B=B_cand, A=WA_cand, alpha=alpha, delta=self.delta, **self.optim_kwargs
+                    B_cand_new = compute_B(X=X_cand, WX=WX_all, A=WA_all, B=B_cand, alpha=alpha, **self.optim_kwargs)
+                    alpha_new = _compute_alpha(
+                        X=X_cand,
+                        WX=WX_all,
+                        B=B_cand_new,
+                        A=WA_all,
+                        alpha=alpha,
+                        delta=self.delta,
+                        **self.optim_kwargs,
                     )
-                    Z = np.ascontiguousarray(np.dot(alpha[:, None] * B_cand, X_cand), dtype=np.float32)
+                    Z_cand = np.ascontiguousarray(np.dot(alpha_new[:, None] * B_cand_new, X_cand), dtype=np.float32)
                 else:
-                    B_cand = compute_B(X=X_cand, WX=WX_cand, A=WA_cand, B=B_cand, **self.optim_kwargs)
-                    Z = np.ascontiguousarray(np.dot(B_cand, X_cand), dtype=np.float32)
-                B.fill(0.0)
-                B[:, cand_indices] = B_cand
-                RSS = float(robust_loss)
+                    B_cand_new = compute_B(X=X_cand, WX=WX_all, A=WA_all, B=B_cand, **self.optim_kwargs)
+                    alpha_new = None
+                    Z_cand = np.ascontiguousarray(np.dot(B_cand_new, X_cand), dtype=np.float32)
+                A_cand = _update_A_robust(X_all=X, Z_curr=Z_cand, A_curr=A, W_curr=W_iter)
+                R_cand = X - np.dot(A_cand, Z_cand)
+                _, loss_after = compute_weights(R_cand, return_loss=True, scale=s_iter)
+                if loss_after <= loss_before + 1e-6 * max(loss_before, 1.0):
+                    A = A_cand
+                    B.fill(0.0)
+                    B[:, cand_indices] = B_cand_new
+                    if self.use_delta and alpha_new is not None:
+                        alpha = alpha_new
+                    Z = Z_cand
+                    R_curr = R_cand
+                    robust_step_rel_deltas[n_iter] = (loss_after - loss_before) / max(loss_before, 1.0)
+                else:
+                    robust_step_rel_deltas[n_iter] = 0.0
+                W_post, post_loss = compute_weights(R_curr, return_loss=True)
+                W = np.asarray(W_post, dtype=np.float32)
+                RSS = float(post_loss)
 
             elif self.coreset_algorithm:
                 # compute A using the unweighted data X, because optimal A is the same if we consider the weights or not
@@ -401,7 +436,10 @@ class AA:
             # Check for convergence
             self.RSS_trace[n_iter] = float(RSS)
             max_window = min(n_iter, 20)
-            if n_iter > 0:
+            if self.weight:
+                win_start = max(0, n_iter - max_window + 1)
+                rel_delta_RSS_mean_last_n = float(np.mean(robust_step_rel_deltas[win_start : (n_iter + 1)]))
+            elif n_iter > 0:
                 prev_slice = self.RSS_trace[(n_iter - max_window) : n_iter]
                 curr_slice = self.RSS_trace[(n_iter - max_window + 1) : (n_iter + 1)]
                 denom = np.where(prev_slice > 0.0, prev_slice, 1.0)
@@ -419,11 +457,7 @@ class AA:
                 break
 
             if (n_iter >= MIN_ITERATIONS) and self.early_stopping:
-                if (
-                    (RSS == 0.0)
-                    or (rel_delta_RSS_mean_last_n >= 0.0)
-                    or (np.abs(rel_delta_RSS_mean_last_n) < self.rel_tol)
-                ):
+                if (RSS == 0.0) or (np.abs(rel_delta_RSS_mean_last_n) < self.rel_tol):
                     convergence_flag = True
                     break
         if self.verbose and last_iter is not None:
@@ -451,29 +485,27 @@ class AA:
                 derivative_max_iter=200,  # put this sufficiently high
             )
 
-        # Finalize robust convex projections A and weights W without overwriting robust archetypes Z
-        if self.weight:
+        # Finalize robust convex projections A and weights W when max_iter == 0
+        if self.weight and self.max_iter == 0:
             A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
             W = np.asarray(compute_weights(X - np.dot(A, Z)), dtype=np.float32)
 
-        if self.scaling:
-            X *= global_scale
-            X_raw *= global_scale
-            Z *= global_scale
+        Z64_out = Z.astype(np.float64) * global_scale64 + feature_means64
+        Z_out = np.ascontiguousarray(Z64_out, dtype=out_dtype)
 
-        if self.centering:
-            X += feature_means
-            X_raw += feature_means
-            Z += feature_means
-
-        # save the output (centered TSS per methods Eq. 39)
-        X_centered = X_raw - X_raw.mean(axis=0, keepdims=True)
-        TSS = float(np.sum(X_centered * X_centered, dtype=np.float64))
-        diff_full = X_raw - A @ Z
-        RSS = float(np.sum(diff_full * diff_full, dtype=np.float64))
+        # save the output (centered TSS per methods Eq. 39, evaluated in float64 on raw input)
+        X_centered64 = X64_raw - X64_raw.mean(axis=0, keepdims=True)
+        TSS = float(np.sum(X_centered64 * X_centered64))
+        diff_full64 = X64_raw - A.astype(np.float64) @ Z_out.astype(np.float64)
+        RSS = float(np.sum(diff_full64 * diff_full64))
         self.RSS = RSS
-        self.varexpl = (TSS - RSS) / TSS if TSS > 0.0 else (1.0 if RSS == 0.0 else 0.0)
-        self.Z = Z
+        raw_scale_sq = float(np.sum(X64_raw * X64_raw))
+        zero_tol = max(1e-24, 1e-11 * raw_scale_sq)
+        if TSS > zero_tol:
+            self.varexpl = (TSS - RSS) / TSS
+        else:
+            self.varexpl = 1.0 if RSS <= zero_tol else 0.0
+        self.Z = Z_out
         self.A = A
         self.B = B
         if self.use_delta:

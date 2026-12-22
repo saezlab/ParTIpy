@@ -91,19 +91,38 @@ def _step_and_normalize_rows(prev_M: np.ndarray, G: np.ndarray, mu: np.float32) 
     return out
 
 
+def _center_XZ_for_simplex_A(X: np.ndarray, Z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Translate X and Z by the float64 centroid of Z (invariant on the probability simplex)."""
+    Z64 = np.asarray(Z, dtype=np.float64)
+    z_mean = Z64.mean(axis=0, keepdims=True)
+    X_c = np.ascontiguousarray(np.asarray(X, dtype=np.float64) - z_mean, dtype=np.float32)
+    Z_c = np.ascontiguousarray(Z64 - z_mean, dtype=np.float32)
+    return X_c, Z_c
+
+
 def _compute_A_regularized_nnls(
     X: np.ndarray,
     Z: np.ndarray,
     A: np.ndarray | None = None,
+    derivative_max_iter: int | np.int32 | None = None,
+    line_search_max_iter: int | np.int32 | None = None,
+    rel_tol_ls: float | np.float32 | None = None,
+    rel_tol_conv: float | np.float32 | None = None,
 ) -> np.ndarray:
-    # huge_constant is added as a new column to account for w norm constraint
-    X_padded = np.hstack([X, (LAMBDA * np.ones(X.shape[0]))[:, None]])
-    Zt_padded = np.vstack([Z.T, LAMBDA * np.ones(Z.shape[0])])
+    del A, derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
+    Z64 = np.asarray(Z, dtype=np.float64)
+    z_mean = Z64.mean(axis=0, keepdims=True)
+    X64 = np.asarray(X, dtype=np.float64) - z_mean
+    Z_c64 = Z64 - z_mean
+    # huge_constant is added as a new column to account for simplex sum-to-one constraint
+    X_padded = np.hstack([X64, np.full((X64.shape[0], 1), LAMBDA, dtype=np.float64)])
+    Zt_padded = np.vstack([Z_c64.T, np.full((1, Z_c64.shape[0]), LAMBDA, dtype=np.float64)])
 
     # Use non-negative least squares to solve the optimization problem
-    A = np.array([nnls(A=Zt_padded, b=X_padded[n, :], maxiter=5 * Zt_padded.shape[1])[0] for n in range(X.shape[0])])
-    A = A.astype(np.float32)
-    return A
+    A_out = np.array(
+        [nnls(A=Zt_padded, b=X_padded[n, :], maxiter=5 * Zt_padded.shape[1])[0] for n in range(X64.shape[0])]
+    )
+    return A_out.astype(np.float32)
 
 
 def _compute_B_regularized_nnls(
@@ -112,27 +131,32 @@ def _compute_B_regularized_nnls(
     A: np.ndarray,
     B: np.ndarray | None = None,
     alpha: np.ndarray | None = None,
+    derivative_max_iter: int | np.int32 | None = None,
+    line_search_max_iter: int | np.int32 | None = None,
+    rel_tol_ls: float | np.float32 | None = None,
+    rel_tol_conv: float | np.float32 | None = None,
 ) -> np.ndarray:
-    # checks
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
+    assert (WX.shape[0] == A.shape[0]) and (WX.shape[1] == X.shape[1])
+    if B is not None:
+        assert (B.shape[0] == A.shape[1]) and (B.shape[1] == X.shape[0])
 
-    Z = np.linalg.lstsq(a=A, b=WX, rcond=None)[0]
-    Z_padded = np.hstack([Z, (LAMBDA * np.ones(Z.shape[0]))[:, None]])
-    Xt_padded = np.vstack([X.T, LAMBDA * np.ones(X.shape[0])])  # this should actually be precomputed once
+    X64 = np.asarray(X, dtype=np.float64)
+    Z = np.linalg.lstsq(a=np.asarray(A, dtype=np.float64), b=np.asarray(WX, dtype=np.float64), rcond=None)[0]
+    Z_padded = np.hstack([Z, np.full((Z.shape[0], 1), LAMBDA, dtype=np.float64)])
+    ones_row = np.full((1, X64.shape[0]), LAMBDA, dtype=np.float64)
     if alpha is None:
-        B = np.array(
+        Xt_padded = np.vstack([X64.T, ones_row])
+        B_out = np.array(
             [nnls(A=Xt_padded, b=Z_padded[k, :], maxiter=5 * Xt_padded.shape[1])[0] for k in range(Z.shape[0])]
         )
     else:
-        B = np.array(
-            [
-                nnls(A=Xt_padded / alpha[k], b=Z_padded[k, :], maxiter=5 * Xt_padded.shape[1])[0]
-                for k in range(Z.shape[0])
-            ]
-        )
-        B /= alpha[:, None]
-    B = B.astype(np.float32)
-    return B
+        B_rows = []
+        for k in range(Z.shape[0]):
+            Xt_padded_k = np.vstack([float(alpha[k]) * X64.T, ones_row])
+            B_rows.append(nnls(A=Xt_padded_k, b=Z_padded[k, :], maxiter=5 * Xt_padded_k.shape[1])[0])
+        B_out = np.array(B_rows)
+    return B_out.astype(np.float32)
 
 
 def _compute_A_projected_gradients(
@@ -140,6 +164,7 @@ def _compute_A_projected_gradients(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: int | np.int32 = 80,
+    line_search_max_iter: int | np.int32 = 20,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
@@ -171,12 +196,22 @@ def _compute_A_projected_gradients(
 
     # ensure correct data type for parameters
     derivative_max_iter = np.int32(derivative_max_iter)
+    line_search_max_iter = np.int32(line_search_max_iter)
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
+    X_c, Z_c = _center_XZ_for_simplex_A(X, Z)
+    A_arr = np.ascontiguousarray(A, dtype=np.float32)
+
     # optimize A
     A = _compute_A_projected_gradients_jit(
-        X=X, Z=Z, A=A, derivative_max_iter=derivative_max_iter, rel_tol_ls=rel_tol_ls, rel_tol_conv=rel_tol_conv
+        X=X_c,
+        Z=Z_c,
+        A=A_arr,
+        derivative_max_iter=derivative_max_iter,
+        line_search_max_iter=line_search_max_iter,
+        rel_tol_ls=rel_tol_ls,
+        rel_tol_conv=rel_tol_conv,
     )
     return A
 
@@ -187,6 +222,7 @@ def _compute_A_projected_gradients_jit(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
@@ -209,7 +245,7 @@ def _compute_A_projected_gradients_jit(
         prev_A = A
         accepted = False
         ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
-        for _ in range(20):
+        for _ in range(line_search_max_iter):
             A = _step_and_normalize_rows(prev_M=prev_A, G=G, mu=mu)
             RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
             if RSS <= ls_bound:
@@ -277,11 +313,12 @@ def _compute_B_projected_gradients(
 
     # ensure correct data type for parameters
     derivative_max_iter = np.int32(derivative_max_iter)
+    line_search_max_iter = np.int32(line_search_max_iter)
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
     # checks
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
 
     if alpha is None:
         B = _compute_B_projected_gradients_jit(
@@ -290,6 +327,7 @@ def _compute_B_projected_gradients(
             A=A,
             B=B,
             derivative_max_iter=derivative_max_iter,
+            line_search_max_iter=line_search_max_iter,
             rel_tol_ls=rel_tol_ls,
             rel_tol_conv=rel_tol_conv,
         )
@@ -315,6 +353,7 @@ def _compute_B_projected_gradients_jit(
     A: np.ndarray,
     B: np.ndarray,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
@@ -326,7 +365,7 @@ def _compute_B_projected_gradients_jit(
     AT_WX_XT = np.dot(np.dot(A.T, WX), X.T)
     AT_A = np.dot(A.T, A)
 
-    ND = np.float32(X.shape[0] * X.shape[1])
+    ND = np.float32(WX.shape[0] * WX.shape[1])
 
     for _ in range(derivative_max_iter):
         # make sure to multiply things in the right order to keep matrix sizes minimal
@@ -339,7 +378,7 @@ def _compute_B_projected_gradients_jit(
         prev_B = B
         accepted = False
         ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
-        for _ in range(20):
+        for _ in range(line_search_max_iter):
             B = _step_and_normalize_rows(prev_M=prev_B, G=G, mu=mu)
             RSS = _compute_RSS_ABX(X=X, A=A, B=B, WX=WX)
             if RSS <= ls_bound:
@@ -382,7 +421,7 @@ def _compute_alpha_B_projected_gradients_jit(
     AT_WX_XT = np.dot(np.dot(alpha_A.T, WX), X.T)
     alpha_AT_A_alpha = np.dot(alpha_A.T, alpha_A)
 
-    ND = np.float32(X.shape[0] * X.shape[1])
+    ND = np.float32(WX.shape[0] * WX.shape[1])
 
     for _ in range(derivative_max_iter):
         # make sure to multiply things in the right order to keep matrix sizes minimal
@@ -437,6 +476,7 @@ def _compute_A_frank_wolfe(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: int | np.int32 = 80,
+    line_search_max_iter: int | np.int32 = 20,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
@@ -445,12 +485,22 @@ def _compute_A_frank_wolfe(
 
     # ensure correct data type for parameters
     derivative_max_iter = np.int32(derivative_max_iter)
+    line_search_max_iter = np.int32(line_search_max_iter)
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
+    X_c, Z_c = _center_XZ_for_simplex_A(X, Z)
+    A_arr = np.ascontiguousarray(A, dtype=np.float32)
+
     # optimize A
     A = _compute_A_frank_wolfe_jit(
-        X=X, Z=Z, A=A, derivative_max_iter=derivative_max_iter, rel_tol_ls=rel_tol_ls, rel_tol_conv=rel_tol_conv
+        X=X_c,
+        Z=Z_c,
+        A=A_arr,
+        derivative_max_iter=derivative_max_iter,
+        line_search_max_iter=line_search_max_iter,
+        rel_tol_ls=rel_tol_ls,
+        rel_tol_conv=rel_tol_conv,
     )
     return A
 
@@ -461,6 +511,7 @@ def _compute_A_frank_wolfe_jit(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
@@ -483,7 +534,7 @@ def _compute_A_frank_wolfe_jit(
         prev_A = A
         accepted = False
         ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
-        for _ in range(20):
+        for _ in range(line_search_max_iter):
             A = (np.float32(1.0) - mu) * prev_A
             A = _add_argmins_per_row(mtx=A, argmins=argmins, mu=mu)
             RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
@@ -549,11 +600,12 @@ def _compute_B_frank_wolfe(
 
     # ensure correct data type for parameters
     derivative_max_iter = np.int32(derivative_max_iter)
+    line_search_max_iter = np.int32(line_search_max_iter)
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
     # checks
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
 
     if alpha is None:
         B = _compute_B_frank_wolfe_jit(
@@ -562,6 +614,7 @@ def _compute_B_frank_wolfe(
             A=A,
             B=B,
             derivative_max_iter=derivative_max_iter,
+            line_search_max_iter=line_search_max_iter,
             rel_tol_ls=rel_tol_ls,
             rel_tol_conv=rel_tol_conv,
         )
@@ -587,6 +640,7 @@ def _compute_B_frank_wolfe_jit(
     A: np.ndarray,
     B: np.ndarray,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
@@ -609,7 +663,7 @@ def _compute_B_frank_wolfe_jit(
         prev_B = B
         accepted = False
         ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
-        for _ in range(20):
+        for _ in range(line_search_max_iter):
             B = (np.float32(1.0) - mu) * prev_B
             B = _add_argmins_per_row(mtx=B, argmins=argmins, mu=mu)
             RSS = _compute_RSS_ABX(X=X, A=A, B=B, WX=WX)
@@ -689,54 +743,25 @@ def _compute_alpha(
     alpha: np.ndarray,
     delta: float | np.float32,
     derivative_max_iter: int | np.int32 = 1,
+    line_search_max_iter: int | np.int32 = 10,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
-    """Updates the A matrix given the data matrix X and the archetypes Z.
-
-    A is the matrix that provides the best convex approximation of X by Z.
-
-    Parameters
-    ----------
-    X : numpy 2d-array
-        Data matrix with shape (n_samples, n_features).
-
-    WX: numpy 2d-array
-        A matrix with shape (n_samples, n_features).
-
-    B : numpy 2d-array
-        Archetypes matrix with shape (n_archetypes, n_samples).
-
-    A : numpy 2d-array
-        A matrix with shape (n_samples, n_archetypes).
-
-    alpha : numpy 1d-array
-        A vector with shape (n_archetypes).
-
-    delta : np.float32
-        Relaxation hyperparameter
-
-    derivative_max_iter: int
-        Maximum number of steps for optimization
-
-    Returns
-    -------
-    alpha : numpy 1d-array
-        A vector with shape (n_archetypes).
-    """
+    """Updates the alpha vector given the data matrix X, B, and A."""
     # check and other things
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
 
     # ensure correct data type for parameters
     delta = np.float32(delta)
     derivative_max_iter = np.int32(derivative_max_iter)
+    line_search_max_iter = np.int32(line_search_max_iter)
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
     # checks
-    assert (WX.shape[0] == X.shape[0]) and (WX.shape[1] == X.shape[1])
+    assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
 
-    # optimize A
+    # optimize alpha
     alpha = _compute_alpha_jit(
         X=X,
         WX=WX,
@@ -745,6 +770,7 @@ def _compute_alpha(
         alpha=alpha,
         delta=delta,
         derivative_max_iter=derivative_max_iter,
+        line_search_max_iter=line_search_max_iter,
         rel_tol_ls=rel_tol_ls,
         rel_tol_conv=rel_tol_conv,
     )
@@ -760,6 +786,7 @@ def _compute_alpha_jit(
     alpha: np.ndarray,
     delta: np.float32,
     derivative_max_iter: np.int32,
+    line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
@@ -772,7 +799,7 @@ def _compute_alpha_jit(
     B_X = np.dot(B, X)
     AT_WX = np.dot(A.T, WX)
 
-    ND = np.float32(X.shape[0] * X.shape[1])
+    ND = np.float32(WX.shape[0] * WX.shape[1])
 
     for _ in range(derivative_max_iter):
         alpha_B_X = alpha[:, None] * B_X
@@ -789,7 +816,7 @@ def _compute_alpha_jit(
         prev_alpha = alpha
         accepted = False
         ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
-        for _ in range(10):
+        for _ in range(line_search_max_iter):
             alpha = prev_alpha - mu * G_alpha
             # projection step
             alpha[alpha < (1 - delta)] = 1 - delta

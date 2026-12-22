@@ -1,5 +1,6 @@
 import numpy as np
-from scipy.spatial import ConvexHull, QhullError, distance_matrix
+from scipy.spatial import ConvexHull, QhullError
+from scipy.spatial.distance import cdist
 
 from ._docs import docs
 
@@ -95,7 +96,7 @@ def _select_distant_vertices(vertices, n_select, rng):
         return vertices
 
     # Calculate pairwise distance matrix
-    dist_matrix = distance_matrix(vertices, vertices)
+    dist_matrix = cdist(vertices, vertices)
 
     # Set diagonal to infinity (distance to self)
     np.fill_diagonal(dist_matrix, np.inf)
