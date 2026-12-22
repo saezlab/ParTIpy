@@ -217,6 +217,35 @@ def _compute_A_projected_gradients(
 
 
 @jit(nopython=True, cache=True, fastmath=True)  # pragma: no cover
+def _sum_sq_f64(M: np.ndarray) -> np.float64:
+    acc = np.float64(0.0)
+    for i in range(M.shape[0]):
+        for j in range(M.shape[1]):
+            v = np.float64(M[i, j])
+            acc += v * v
+    return acc
+
+
+@jit(nopython=True, cache=True, fastmath=True)  # pragma: no cover
+def _centered_mean_sq_f64(M: np.ndarray) -> np.float64:
+    n_rows = M.shape[0]
+    n_cols = M.shape[1]
+    if n_rows == 0 or n_cols == 0:
+        return np.float64(0.0)
+    inv_n = np.float64(1.0) / np.float64(n_rows)
+    acc = np.float64(0.0)
+    for j in range(n_cols):
+        s = np.float64(0.0)
+        for i in range(n_rows):
+            s += np.float64(M[i, j])
+        mean_j = s * inv_n
+        for i in range(n_rows):
+            d = np.float64(M[i, j]) - mean_j
+            acc += d * d
+    return acc / np.float64(n_rows * n_cols)
+
+
+@jit(nopython=True, cache=True, fastmath=True)  # pragma: no cover
 def _compute_A_projected_gradients_jit(
     X: np.ndarray,
     Z: np.ndarray,
@@ -226,13 +255,23 @@ def _compute_A_projected_gradients_jit(
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
-    # initialize learning rate
-    mu = np.float32(1)
-    min_mu = np.float32(1e-6)
-
     # terms that can be pre-computed
     XZT = np.dot(X, Z.T)
     ZZT = np.dot(Z, Z.T)
+
+    k_arch = ZZT.shape[0]
+    c_trace = np.float64(0.0)
+    sum_all = np.float64(0.0)
+    for i in range(k_arch):
+        c_trace += np.float64(ZZT[i, i])
+        for j in range(k_arch):
+            sum_all += np.float64(ZZT[i, j])
+    mean_z_sq = (c_trace - sum_all / np.float64(max(k_arch, 1))) / np.float64(max(k_arch, 1))
+    mu = np.float32(1.0)
+    if mean_z_sq > 1e3 or (mean_z_sq > 1e-35 and mean_z_sq < 0.1):
+        mu = np.float32(min(max(1.0 / mean_z_sq, 1e-30), 1e30))
+    min_mu = np.float32(1e-35)
+    rss_floor = np.float32(min(max(1e-9 * _sum_sq_f64(X), 1e-35), 1e30))
 
     for _ in range(derivative_max_iter):
         # make sure to multiply things in the right order to keep matrix sizes minimal
@@ -261,15 +300,18 @@ def _compute_A_projected_gradients_jit(
 
         if not accepted:
             A = prev_A
-            break
+            if mu < min_mu:
+                break
+            continue
 
         # check for convergence (guarding against symmetric quadratic-valley overshoot)
-        if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
+        if (np.abs(prev_RSS - RSS) / denom) < rel_tol_conv:
             half_mu = np.float32(0.5) * accepted_mu
             if half_mu >= min_mu:
                 A_half = _step_and_normalize_rows(prev_M=prev_A, G=G, mu=half_mu)
                 RSS_half = _compute_RSS_AZ(X=X, A=A_half, Z=Z)
-                if RSS_half < RSS and (np.abs(prev_RSS - RSS_half) / (prev_RSS + 1e-9)) >= rel_tol_conv:
+                if RSS_half < RSS and (np.abs(prev_RSS - RSS_half) / denom) >= rel_tol_conv:
                     A = A_half
                     mu = half_mu
                     continue
@@ -368,8 +410,12 @@ def _compute_B_projected_gradients_jit(
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
     # initialize learning rates
-    mu = np.float32(1)
-    min_mu = np.float32(1e-6)
+    x_var = _centered_mean_sq_f64(X)
+    mu = np.float32(1.0)
+    if x_var > 1e2 or (x_var > 1e-35 and x_var < 0.1):
+        mu = np.float32(min(max(1.0 / x_var, 1e-30), 1e30))
+    min_mu = np.float32(1e-35)
+    rss_floor = np.float32(min(max(1e-9 * _sum_sq_f64(WX), 1e-35), 1e30))
 
     # terms that can be pre-computed
     AT_WX_XT = np.dot(np.dot(A.T, WX), X.T)
@@ -402,10 +448,13 @@ def _compute_B_projected_gradients_jit(
 
         if not accepted:
             B = prev_B
-            break
+            if mu < min_mu:
+                break
+            continue
 
         # check for convergence
-        if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
+        if (np.abs(prev_RSS - RSS) / denom) < rel_tol_conv:
             break
     return B
 
@@ -423,8 +472,12 @@ def _compute_alpha_B_projected_gradients_jit(
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
     # initialize learning rates
-    mu = np.float32(1)
-    min_mu = np.float32(1e-9)
+    x_var = _centered_mean_sq_f64(X)
+    mu = np.float32(1.0)
+    if x_var > 1e2 or (x_var > 1e-35 and x_var < 0.1):
+        mu = np.float32(min(max(1.0 / x_var, 1e-30), 1e30))
+    min_mu = np.float32(1e-35)
+    rss_floor = np.float32(min(max(1e-9 * _sum_sq_f64(WX), 1e-35), 1e30))
 
     # terms that can be pre-computed
     alpha_A = alpha[None, :] * A
@@ -458,10 +511,13 @@ def _compute_alpha_B_projected_gradients_jit(
 
         if not accepted:
             B = prev_B
-            break
+            if mu < min_mu:
+                break
+            continue
 
         # check for convergence
-        if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
+        if (np.abs(prev_RSS - RSS) / denom) < rel_tol_conv:
             break
     return B
 
@@ -800,14 +856,17 @@ def _compute_alpha_jit(
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
-    # initialize learning rate
-    mu = np.float32(1)
-    min_mu = np.float32(1e-6)
-
     # terms that can be pre-computed
     AT_A = np.dot(A.T, A)
     B_X = np.dot(B, X)
     AT_WX = np.dot(A.T, WX)
+
+    bx_var = _sum_sq_f64(B_X) / np.float64(max(B_X.size, 1))
+    mu = np.float32(1.0)
+    if bx_var > 1e2 or (bx_var > 1e-35 and bx_var < 0.1):
+        mu = np.float32(min(max(1.0 / bx_var, 1e-30), 1e30))
+    min_mu = np.float32(1e-35)
+    rss_floor = np.float32(min(max(1e-9 * _sum_sq_f64(WX), 1e-35), 1e30))
 
     ND = np.float32(WX.shape[0] * WX.shape[1])
 
@@ -843,9 +902,12 @@ def _compute_alpha_jit(
 
         if not accepted:
             alpha = prev_alpha
-            break
+            if mu < min_mu:
+                break
+            continue
 
         # check for convergence
-        if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
+        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
+        if (np.abs(prev_RSS - RSS) / denom) < rel_tol_conv:
             break
     return alpha
