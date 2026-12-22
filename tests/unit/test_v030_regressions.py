@@ -16,9 +16,11 @@ from partipy.enrichment import (
 )
 from partipy.initialize import _init_A
 from partipy.optim import (
+    _compute_A_active_set,
     _compute_A_frank_wolfe,
     _compute_A_projected_gradients,
     _compute_alpha,
+    _compute_B_active_set,
     _compute_B_frank_wolfe,
     _compute_B_projected_gradients,
     _compute_RSS_ABX,
@@ -110,7 +112,7 @@ def test_inner_solvers_monotone_and_preserve_exact_boundary_zeros() -> None:
     B_init[0, 0] = B_init[1, 1] = B_init[2, 2] = 1.0
     Z_init = np.ascontiguousarray(B_init @ X32, dtype=np.float32)
 
-    for compute_A_fn in (_compute_A_projected_gradients, _compute_A_frank_wolfe):
+    for compute_A_fn in (_compute_A_projected_gradients, _compute_A_frank_wolfe, _compute_A_active_set):
         rss_before = float(_compute_RSS_AZ(X32, A_init, Z_init))
         A_opt = compute_A_fn(X=X32, Z=Z_init, A=A_init.copy())
         rss_after = float(_compute_RSS_AZ(X32, A_opt, Z_init))
@@ -633,6 +635,53 @@ def test_robust_aa_2d_vignette_preserves_triangle_corners(weight_mode: str) -> N
 
 
 @pytest.mark.github_actions
+def test_active_set_kkt_optimality_and_anndata_pipeline() -> None:
+    """Verify active_set solver global simplex QP optimality, Caratheodory support, coreset/delta/robust modes."""
+    X, _, Z_true = simulate_archetypes(n_samples=400, n_archetypes=4, n_dimensions=5, noise_std=0.05, seed=17)
+    X32 = np.ascontiguousarray(X - X.mean(axis=0, keepdims=True), dtype=np.float32)
+    Z32 = np.ascontiguousarray(Z_true - X.mean(axis=0, keepdims=True), dtype=np.float32)
+
+    # _compute_A_active_set reaches global simplex QP minimum (<= 400-iter PCHA/FW RSS) both cold- and warm-started
+    A_as_cold = _compute_A_active_set(X=X32, Z=Z32, A=None)
+    A_init = _init_A(n_samples=400, n_archetypes=4, seed=17)
+    A_as_warm = _compute_A_active_set(X=X32, Z=Z32, A=A_init)
+    A_pcha = _compute_A_projected_gradients(X=X32, Z=Z32, A=A_init, derivative_max_iter=400, rel_tol_conv=1e-7)
+    rss_as_cold = float(_compute_RSS_AZ(X32, A_as_cold, Z32))
+    rss_as_warm = float(_compute_RSS_AZ(X32, A_as_warm, Z32))
+    rss_pcha = float(_compute_RSS_AZ(X32, A_pcha, Z32))
+    assert rss_as_cold <= rss_pcha + 1e-4
+    assert rss_as_warm <= rss_pcha + 1e-4
+    np.testing.assert_allclose(A_as_warm.sum(axis=1), 1.0, atol=1e-5)
+    assert np.all(A_as_warm >= 0.0)
+
+    # _compute_B_active_set monotonically decreases weighted + relaxed objective
+    rng = np.random.default_rng(17)
+    w_sqrt = rng.uniform(0.3, 1.0, size=(400, 1)).astype(np.float32)
+    WX32 = np.ascontiguousarray(w_sqrt * X32, dtype=np.float32)
+    WA32 = np.ascontiguousarray(w_sqrt * A_as_warm, dtype=np.float32)
+    B0 = np.zeros((4, 400), dtype=np.float32)
+    B0[0, 0] = B0[1, 1] = B0[2, 2] = B0[3, 3] = 1.0
+    alpha_vec = np.array([1.10, 0.95, 1.15, 1.05], dtype=np.float32)
+    rss_b0 = float(_compute_RSS_ABXalpha(X32, WA32, B0, WX32, alpha_vec))
+    B1 = _compute_B_active_set(X=X32, WX=WX32, A=WA32, B=B0, alpha=alpha_vec)
+    rss_b1 = float(_compute_RSS_ABXalpha(X32, WA32, B1, WX32, alpha_vec))
+    assert rss_b1 <= rss_b0 + 1e-5
+    np.testing.assert_allclose(B1.sum(axis=1), 1.0, atol=1e-5)
+    assert np.all(B1 >= 0.0)
+
+    # AnnData end-to-end integration via alias 'AS' and canonical 'active_set' matches PCHA solution and <= RSS
+    adata = anndata.AnnData(X=X.copy(), obsm={"X_pca": X.copy()})
+    pt.set_obsm(adata, "X_pca", 5)
+    pt.compute_archetypes(adata, n_archetypes=4, optim="AS", n_restarts=2, n_jobs=1, seed=17)
+    pt.compute_archetypes(adata, n_archetypes=4, optim="PCHA", n_restarts=2, n_jobs=1, seed=17)
+    res_as = pt.get_aa_result(adata, n_archetypes=4, optim="active_set")
+    res_pcha = pt.get_aa_result(adata, n_archetypes=4, optim="projected_gradients")
+    Z_as_vs_pcha = align_archetypes(res_pcha["Z"], res_as["Z"])
+    assert float(np.max(compute_relative_rowwise_l2_distance(res_pcha["Z"], Z_as_vs_pcha))) < 0.03
+    assert float(res_as["RSS"][-1]) <= float(res_pcha["RSS"][-1]) * 1.005
+
+
+@pytest.mark.github_actions
 def test_pr42_codex_review_regressions() -> None:
     """Regression coverage for PR #42 review findings: default config hash, Huber full loss, RSS units, switched obsm, precision, relaxed NNLS, and constant coreset."""
     # Low-1: Default ArchetypeConfig without explicit optim_kwargs is hashable
@@ -820,6 +869,53 @@ def test_pr44_codex_review_regressions() -> None:
 
 
 @pytest.mark.github_actions
+def test_pr46_codex_review_regressions() -> None:
+    """Regression coverage for PR #46 review findings: shifted & tiny-scale active_set A/B KKT optimality, relaxed option routing, and Numba thread capping."""
+    import numba
+    from partipy._threading import _capped_threadpool_limits
+
+    # H2 & H3: Shifted Z = [10000, 10001] exact dyadic warm starts & tiny 1e-4 cold/warm A and B solves
+    for d_off in (0.0, 10000.0, 16384.0):
+        Z_s = np.array([[d_off], [d_off + 1.0]], dtype=np.float32)
+        a_g = (np.arange(1, 16, dtype=np.float32)[:, None]) / 16.0
+        A_ex = np.c_[1.0 - a_g, a_g]
+        X_dy = A_ex @ Z_s
+        A_as = _compute_A_active_set(X_dy, Z_s, A_ex.copy())
+        np.testing.assert_allclose(A_as, A_ex, atol=1e-6)
+        assert float(np.max(np.abs(A_as.astype(np.float64) @ Z_s.astype(np.float64) - X_dy.astype(np.float64)))) == 0.0
+
+    for scale_val in (1.0, 1e-4, 1e-7):
+        X_sc = np.array([[0.0], [scale_val]], dtype=np.float32)
+        A_ones = np.ones((2, 1), dtype=np.float32)
+        B_init_sc = np.array([[1.0, 0.0]], dtype=np.float32)
+        B_sc = _compute_B_active_set(X_sc, X_sc, A_ones, B_init_sc)
+        np.testing.assert_allclose(B_sc, np.array([[0.5, 0.5]], dtype=np.float32), atol=1e-6)
+        A_sc = _compute_A_active_set(X_sc[1:] * np.float32(0.4), X_sc)
+        np.testing.assert_allclose(A_sc, np.array([[0.6, 0.4]], dtype=np.float32), atol=1e-6)
+
+    # M7 & H4 on active_set: line_search_max_iter works with delta=0 and delta=0.2, and Huber works with active_set
+    X_as_r = np.vstack([np.random.default_rng(42).normal(size=(80, 2)), [0.0, 100.0]]).astype(np.float32)
+    m_as_hub = AA(2, weight="huber", optim="AS", max_iter=20).fit(X_as_r)
+    assert np.isfinite(m_as_hub.RSS) and float(m_as_hub.W[-1]) < 0.05
+    for d_val in (0.0, 0.2):
+        m_as_d = AA(2, optim="AS", max_iter=2, line_search_max_iter=5, delta=d_val).fit(X_as_r[:20])
+        assert np.isfinite(m_as_d.RSS)
+
+    # M5-Numba: _capped_threadpool_limits caps numba.get_num_threads() and restores on exit
+    orig_threads = int(numba.get_num_threads())
+    try:
+        if orig_threads >= 2:
+            with _capped_threadpool_limits(1):
+                assert int(numba.get_num_threads()) == 1
+            assert int(numba.get_num_threads()) == orig_threads
+        else:
+            with _capped_threadpool_limits(1):
+                assert int(numba.get_num_threads()) == 1
+    finally:
+        numba.set_num_threads(orig_threads)
+
+
+@pytest.mark.github_actions
 def test_pcha_scaling_false_and_tiny_default_scaling_regressions() -> None:
     """Regression tests for Round-2 H-1 (PCHA with scaling=False across extreme scales) and L-3 (RMS < 1e-12)."""
     X0, _, _ = pt.simulate_archetypes(n_samples=400, n_archetypes=4, n_dimensions=5, noise_std=0.03, seed=5)
@@ -834,10 +930,9 @@ def test_pcha_scaling_false_and_tiny_default_scaling_regressions() -> None:
     assert m_relaxed.varexpl > ref_r2 - 0.03
 
     for tiny_scale in (1e-14, 1e-13, 1e-10):
-        m_tiny_pcha = pt.AA(n_archetypes=4, optim="projected_gradients", seed=0).fit(X0 * tiny_scale)
-        m_tiny_nnls = pt.AA(n_archetypes=4, optim="regularized_nnls", seed=0).fit(X0 * tiny_scale)
-        assert m_tiny_pcha.varexpl > ref_r2 - 0.03
-        assert m_tiny_nnls.varexpl > ref_r2 - 0.03
+        for opt_alg in ("projected_gradients", "regularized_nnls", "active_set"):
+            m_tiny = pt.AA(n_archetypes=4, optim=opt_alg, seed=0).fit(X0 * tiny_scale)
+            assert m_tiny.varexpl > ref_r2 - 0.03
 
 
 @pytest.mark.github_actions

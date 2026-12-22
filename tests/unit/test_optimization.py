@@ -381,6 +381,7 @@ def test_that_relaxation_leads_to_lower_RSS_fast_algos(
     [
         ("PCHA", "projected_gradients"),
         ("FW", "frank_wolfe"),
+        ("AS", "active_set"),
     ],
 )
 def test_optimizer_aliases_match_canonical_results(alias: str, canonical: str) -> None:

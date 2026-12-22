@@ -31,6 +31,9 @@ def _config_kwargs(**overrides):
         ("pcha", "projected_gradients"),
         ("FW", "frank_wolfe"),
         ("fw", "frank_wolfe"),
+        ("AS", "active_set"),
+        ("as", "active_set"),
+        ("active-set", "active_set"),
     ],
 )
 def test_archetype_config_normalizes_optimizer_aliases(alias: str, expected: str) -> None:
