@@ -335,12 +335,14 @@ def _compute_A_projected_gradients_jit(
         _project_grad_A_inplace(A_curr, H, XZT)
 
         accepted = False
+        accepted_mu = mu
         cand_q = prev_q
         q_bound = prev_q + rel_tol_ls64 * prev_RSS
         for _ in range(line_search_max_iter):
             _step_and_normalize_rows_into(A_curr, H, mu, A_cand)
             cand_q = _eval_quad_A(A_cand, XZT64, ZZT64)
             if cand_q <= q_bound:
+                accepted_mu = mu
                 mu *= np.float32(1.2)
                 accepted = True
                 break
@@ -352,14 +354,26 @@ def _compute_A_projected_gradients_jit(
         if not accepted:
             break
 
-        A_curr, A_cand = A_cand, A_curr
-        cand_RSS = max(norm_X_sq + cand_q, np.float64(0.0))
-        delta_RSS = abs(prev_q - cand_q)
-        prev_q = cand_q
         denom = prev_RSS + np.float64(1e-9)
-        prev_RSS = cand_RSS
+        delta_RSS = abs(prev_q - cand_q)
         if (delta_RSS / denom) < rel_tol_conv64:
+            half_mu = np.float32(0.5) * accepted_mu
+            if half_mu >= min_mu:
+                A_half = np.empty_like(A_curr)
+                _step_and_normalize_rows_into(A_curr, H, half_mu, A_half)
+                half_q = _eval_quad_A(A_half, XZT64, ZZT64)
+                if half_q < cand_q and (abs(prev_q - half_q) / denom) >= rel_tol_conv64:
+                    A_curr = A_half
+                    prev_q = half_q
+                    prev_RSS = max(norm_X_sq + half_q, np.float64(0.0))
+                    mu = half_mu
+                    continue
+            A_curr, A_cand = A_cand, A_curr
             break
+
+        A_curr, A_cand = A_cand, A_curr
+        prev_q = cand_q
+        prev_RSS = max(norm_X_sq + cand_q, np.float64(0.0))
     return A_curr
 
 
