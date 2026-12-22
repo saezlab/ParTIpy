@@ -339,13 +339,15 @@ def compute_meta_enrichment(
         raise ValueError("Metadata column does not exist")
     metadata = adata.obs[meta_col]
     _, weights = get_aa_cell_weights(adata, return_config=True, **dict(result_filters or {}))
-    weights = weights.T
+    weights = np.array(weights.T, dtype=float, copy=True)
 
     if datatype == "automatic":
-        if pd.api.types.is_numeric_dtype(metadata):
+        if pd.api.types.is_bool_dtype(metadata) or isinstance(metadata.dtype, pd.CategoricalDtype):
+            mode = "categorical"
+        elif pd.api.types.is_numeric_dtype(metadata):
             mode = "continuous"
             metadata = metadata.to_numpy(dtype="float")
-        elif pd.api.types.is_string_dtype(metadata):
+        elif pd.api.types.is_string_dtype(metadata) or pd.api.types.is_object_dtype(metadata):
             mode = "categorical"
         else:
             raise ValueError("Not a valid data type detected")
@@ -357,19 +359,25 @@ def compute_meta_enrichment(
     if mode == "categorical":
         # One-hot encoding of metadata
         df_encoded = pd.get_dummies(metadata).astype(float)
-        # Normalization
-        df_encoded = df_encoded / df_encoded.values.sum(axis=0, keepdims=True)
+        # Normalization (guard unused categories with zero count)
+        col_sums = df_encoded.values.sum(axis=0, keepdims=True)
+        col_sums = np.where(col_sums > 0.0, col_sums, 1.0)
+        df_encoded = df_encoded / col_sums
 
         # Compute weighted enrichment
         weighted_meta = np.einsum("ij,jk->ik", weights, df_encoded)
 
         # Normalization
-        weighted_meta = weighted_meta / np.sum(weighted_meta, axis=1, keepdims=True)
+        row_sums = np.sum(weighted_meta, axis=1, keepdims=True)
+        row_sums = np.where(row_sums > 0.0, row_sums, 1.0)
+        weighted_meta = weighted_meta / row_sums
         weighted_meta_df = pd.DataFrame(weighted_meta, columns=df_encoded.columns)
 
     elif mode == "continuous":
         metadata = np.asarray(metadata, dtype=float).reshape(-1, 1)
-        weights /= weights.sum(axis=1, keepdims=True)  # ensure weights sum to 1 for the archetypes
+        row_sums = weights.sum(axis=1, keepdims=True)
+        row_sums = np.where(row_sums > 0.0, row_sums, 1.0)
+        weights = weights / row_sums  # ensure weights sum to 1 for the archetypes
 
         # Compute weighted enrichment
         weighted_meta = np.einsum("ij,jk->ik", weights, metadata)
@@ -592,10 +600,10 @@ def compute_quantile_based_gene_enrichment(
         enrichment_df["signif"] = False
 
         for _arch_idx, idx in enrichment_df.groupby("arch_idx").groups.items():
-            idx = np.asarray(list(idx), dtype=int)
-            _, pval_adj, _, _ = multipletests(enrichment_df.loc[idx, "pval"].values, alpha=alpha, method="fdr_bh")
-            enrichment_df.loc[idx, "pval_adj"] = pval_adj
-            enrichment_df.loc[idx, "signif"] = enrichment_df.loc[idx, "pval_adj"] <= alpha
+            idx_arr = np.asarray(list(idx), dtype=int)
+            _, pval_adj, _, _ = multipletests(enrichment_df.loc[idx_arr, "pval"].values, alpha=alpha, method="fdr_bh")
+            enrichment_df.loc[idx_arr, "pval_adj"] = pval_adj
+            enrichment_df.loc[idx_arr, "signif"] = enrichment_df.loc[idx_arr, "pval_adj"] <= alpha
 
     else:
         raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")

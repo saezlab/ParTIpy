@@ -58,7 +58,7 @@ optional-dependencies.test = [
   "pytest-cov",
   "pytest-randomly",
   "pytest-qt",
-  "pytest-xvfb",
+  "pytest-xvfb; sys_platform == 'linux'",
   "ipytest",
   "hypothesis",
   "PyQt5", # needed for hatch test!?

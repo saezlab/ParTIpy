@@ -68,12 +68,21 @@ def set_obsm(adata: anndata.AnnData, obsm_key: str, n_dimensions: int | list[int
     available_dim = adata.obsm[obsm_key].shape[1]
 
     if isinstance(n_dimensions, int):
+        if n_dimensions < 1:
+            raise ValueError(f"Requested {n_dimensions} dimensions from '{obsm_key}', but at least 1 is required.")
+        if n_dimensions > available_dim:
+            raise ValueError(
+                f"Requested {n_dimensions} dimensions from '{obsm_key}', but only {available_dim} are available."
+            )
         n_dimensions = list(range(n_dimensions))
-
-    if max(n_dimensions) > available_dim:
-        raise ValueError(
-            f"Requested {max(n_dimensions)} dimensions from '{obsm_key}', but only {available_dim} are available."
-        )
+    else:
+        n_dimensions = [int(d) for d in n_dimensions]
+        if len(n_dimensions) == 0:
+            raise ValueError("`n_dimensions` must contain at least one dimension index.")
+        if min(n_dimensions) < 0 or max(n_dimensions) >= available_dim:
+            raise ValueError(
+                f"Requested dimension indices {n_dimensions} are out of bounds for '{obsm_key}' with {available_dim} columns."
+            )
 
     if "AA_config" in adata.uns:
         print('Warning: "AA_config" already exists in adata.uns and will be overwritten.')
@@ -149,9 +158,11 @@ def _validate_aa_config(adata: anndata.AnnData) -> None:
         raise ValueError(f"'{obsm_key}' not found in `adata.obsm`. Available keys: {list(adata.obsm.keys())}")
 
     available_dim = adata.obsm[obsm_key].shape[1]
-    if max(n_dimensions) > available_dim:
+    if len(n_dimensions) == 0:
+        raise ValueError(f"Configured `n_dimensions` for `adata.obsm['{obsm_key}']` must not be empty.")
+    if min(n_dimensions) < 0 or max(n_dimensions) >= available_dim:
         raise ValueError(
-            f"Configured number of dimensions ({max(n_dimensions)}) exceeds available dimensions ({available_dim}) in `adata.obsm['{obsm_key}']`."
+            f"Configured dimension indices ({min(n_dimensions)}..{max(n_dimensions)}) are out of bounds for available dimensions ({available_dim}) in `adata.obsm['{obsm_key}']`."
         )
 
 
@@ -227,6 +238,15 @@ def _normalize_coreset_literal(coreset_value: str | None) -> CORESET_ALGS_TYPES:
     return cast(CORESET_ALGS_TYPES, coreset_value)
 
 
+def _resolve_coreset_fraction_and_size(
+    coreset_fraction: float | None,
+    coreset_size: int | None,
+) -> tuple[float | None, int | None]:
+    if coreset_fraction is None and coreset_size is None:
+        return 0.1, None
+    return coreset_fraction, coreset_size
+
+
 def _normalize_optim_literal(optim_value: str | None) -> OPTIM_ALGS_TYPES:
     resolved = optim_value if optim_value is not None else DEFAULT_OPTIM
     return canonicalize_optim(resolved)
@@ -245,7 +265,7 @@ def compute_selection_metrics(
     early_stopping: bool = True,
     rel_tol: float | None = None,
     coreset_algorithm: None | str = None,
-    coreset_fraction: float = 0.1,
+    coreset_fraction: float | None = None,
     coreset_size: None | int = None,
     delta: float = 0.0,
     seed: int = 42,
@@ -323,6 +343,7 @@ def compute_selection_metrics(
     optim = _normalize_optim_literal(optim)
     weight = _normalize_weight_literal(weight)
     coreset_algorithm = _normalize_coreset_literal(coreset_algorithm)
+    coreset_fraction, coreset_size = _resolve_coreset_fraction_and_size(coreset_fraction, coreset_size)
     max_iter = max_iter if max_iter is not None else DEFAULT_MAX_ITER
     rel_tol = rel_tol if rel_tol is not None else DEFAULT_REL_TOL
 
@@ -537,7 +558,7 @@ def compute_bootstrap_variance(
     early_stopping: bool = True,
     rel_tol: float | None = None,
     coreset_algorithm: None | str = None,
-    coreset_fraction: float = 0.1,
+    coreset_fraction: float | None = None,
     coreset_size: None | int = None,
     delta: float = 0.0,
     seed: int = 42,
@@ -621,6 +642,7 @@ def compute_bootstrap_variance(
     max_iter = max_iter if max_iter is not None else DEFAULT_MAX_ITER
     rel_tol = rel_tol if rel_tol is not None else DEFAULT_REL_TOL
     coreset_algorithm = _normalize_coreset_literal(coreset_algorithm)
+    coreset_fraction, coreset_size = _resolve_coreset_fraction_and_size(coreset_fraction, coreset_size)
     verbose = verbose if verbose is not None else False
 
     for n_archetypes in n_archetypes_list:
@@ -696,7 +718,7 @@ def compute_bootstrap_variance(
                     early_stopping=early_stopping,
                     rel_tol=rel_tol,
                     coreset_algorithm=coreset_algorithm,
-                    coreset_fraction=coreset_fraction,
+                    coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
                     coreset_size=coreset_size,
                     delta=delta,
                     seed=seed,
@@ -968,7 +990,7 @@ def t_ratio_significance(
         "early_stopping": config.early_stopping,
         "rel_tol": config.rel_tol,
         "coreset_algorithm": config.coreset_algorithm,
-        "coreset_fraction": config.coreset_fraction,
+        "coreset_fraction": config.coreset_fraction if config.coreset_fraction is not None else 0.1,
         "coreset_size": config.coreset_size,
         "delta": config.delta,
         "seed": config.seed,
@@ -1052,7 +1074,7 @@ def compute_archetypes(
     early_stopping: bool = True,
     rel_tol: float | None = None,
     coreset_algorithm: None | str = None,
-    coreset_fraction: float = 0.1,
+    coreset_fraction: float | None = None,
     coreset_size: None | int = None,
     delta: float = 0.0,
     verbose: bool | None = None,
@@ -1146,6 +1168,7 @@ def compute_archetypes(
     max_iter = max_iter if max_iter is not None else DEFAULT_MAX_ITER
     rel_tol = rel_tol if rel_tol is not None else DEFAULT_REL_TOL
     coreset_algorithm = _normalize_coreset_literal(coreset_algorithm)
+    coreset_fraction, coreset_size = _resolve_coreset_fraction_and_size(coreset_fraction, coreset_size)
     verbose = verbose if verbose is not None else False
 
     # Extract the data matrix used to fit the archetypes
@@ -1211,7 +1234,7 @@ def compute_archetypes(
             rel_tol=rel_tol,
             early_stopping=early_stopping,
             coreset_algorithm=coreset_algorithm,
-            coreset_fraction=coreset_fraction,
+            coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
             coreset_size=coreset_size,
             delta=delta,
             verbose=verbose,

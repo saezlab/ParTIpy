@@ -68,6 +68,29 @@ def _compute_RSS_ABXalpha(X, A, B, WX, alpha):
     return np.sum(diff * diff)
 
 
+@jit(nopython=True, cache=True, fastmath=True)  # pragma: no cover
+def _step_and_normalize_rows(prev_M: np.ndarray, G: np.ndarray, mu: np.float32) -> np.ndarray:
+    n_rows, n_cols = prev_M.shape
+    out = np.empty_like(prev_M)
+    for i in range(n_rows):
+        row_sum = np.float32(0.0)
+        for j in range(n_cols):
+            val = prev_M[i, j] - mu * G[i, j]
+            if val > np.float32(0.0):
+                out[i, j] = val
+                row_sum += val
+            else:
+                out[i, j] = np.float32(0.0)
+        if row_sum > np.float32(0.0):
+            inv_sum = np.float32(1.0) / row_sum
+            for j in range(n_cols):
+                out[i, j] *= inv_sum
+        else:
+            for j in range(n_cols):
+                out[i, j] = prev_M[i, j]
+    return out
+
+
 def _compute_A_regularized_nnls(
     X: np.ndarray,
     Z: np.ndarray,
@@ -117,7 +140,7 @@ def _compute_A_projected_gradients(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: int | np.int32 = 80,
-    rel_tol_ls: float | np.float32 = 1e-3,
+    rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
     """Updates the A matrix given the data matrix X and the archetypes Z.
@@ -184,22 +207,23 @@ def _compute_A_projected_gradients_jit(
         # line search for optimal step size
         prev_RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
         prev_A = A
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(20):
-            A = (prev_A - mu * G).clip(0) + np.float32(1e-9)  # avoid division by zero
-            A = A / np.sum(A, axis=1)[:, None]
+            A = _step_and_normalize_rows(prev_M=prev_A, G=G, mu=mu)
             RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
+            if RSS <= ls_bound:
                 mu *= np.float32(1.2)
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
-
                 if mu < min_mu:
-                    # Use the current A (even if not optimal) or revert to prev_A
-                    # depending on which gives better RSS
-                    if RSS > prev_RSS:
-                        A = prev_A
                     break
+
+        if not accepted:
+            A = prev_A
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
@@ -215,7 +239,7 @@ def _compute_B_projected_gradients(
     alpha: np.ndarray = None,  # type: ignore[assignment]
     derivative_max_iter: int | np.int32 = 40,
     line_search_max_iter: int | np.int32 = 40,
-    rel_tol_ls: float | np.float32 = 1e-3,
+    rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
     """Updates the B matrix given the data matrix X and the A matrix.
@@ -313,22 +337,23 @@ def _compute_B_projected_gradients_jit(
         # line search for optimal step size
         prev_RSS = _compute_RSS_ABX(X=X, A=A, B=B, WX=WX)
         prev_B = B
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(20):
-            B = (prev_B - mu * G).clip(0) + np.float32(1e-9)  # avoid division by zero
-            B = B / np.sum(B, axis=1)[:, None]
+            B = _step_and_normalize_rows(prev_M=prev_B, G=G, mu=mu)
             RSS = _compute_RSS_ABX(X=X, A=A, B=B, WX=WX)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
+            if RSS <= ls_bound:
                 mu *= np.float32(1.2)
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
-
                 if mu < min_mu:
-                    # Use the current B (even if not optimal) or revert to prev_B
-                    # depending on which gives better RSS
-                    if RSS > prev_RSS:
-                        B = prev_B
                     break
+
+        if not accepted:
+            B = prev_B
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
@@ -368,22 +393,23 @@ def _compute_alpha_B_projected_gradients_jit(
         # line search for optimal step size
         prev_RSS = _compute_RSS_ABXalpha(X=X, A=A, B=B, WX=WX, alpha=alpha)
         prev_B = B
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(line_search_max_iter):
-            B = (prev_B - mu * G).clip(0) + np.float32(1e-9)  # avoid division by zero
-            B = B / np.sum(B, axis=1)[:, None]
+            B = _step_and_normalize_rows(prev_M=prev_B, G=G, mu=mu)
             RSS = _compute_RSS_ABXalpha(X=X, A=A, B=B, WX=WX, alpha=alpha)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
+            if RSS <= ls_bound:
                 mu *= np.float32(1.2)
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
-
                 if mu < min_mu:
-                    # Use the current B (even if not optimal) or revert to prev_B
-                    # depending on which gives better RSS
-                    if RSS > prev_RSS:
-                        B = prev_B
                     break
+
+        if not accepted:
+            B = prev_B
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
@@ -411,7 +437,7 @@ def _compute_A_frank_wolfe(
     Z: np.ndarray,
     A: np.ndarray,
     derivative_max_iter: int | np.int32 = 80,
-    rel_tol_ls: float | np.float32 = 1e-3,
+    rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
     # check and other things
@@ -455,15 +481,21 @@ def _compute_A_frank_wolfe_jit(
         # line search
         prev_RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
         prev_A = A
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(20):
             A = (np.float32(1.0) - mu) * prev_A
             A = _add_argmins_per_row(mtx=A, argmins=argmins, mu=mu)
             RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
-                mu *= np.float32(1.2) if (mu > (1.0 / 1.2)) else np.float32(1)  # ensure that mu stays in [0, 1]
+            if RSS <= ls_bound:
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
+
+        if not accepted:
+            A = prev_A
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
@@ -479,7 +511,7 @@ def _compute_B_frank_wolfe(
     alpha: np.ndarray = None,  # type: ignore[assignment]
     derivative_max_iter: int | np.int32 = 80,
     line_search_max_iter: int | np.int32 = 40,
-    rel_tol_ls: float | np.float32 = 1e-3,
+    rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
     """Updates the B matrix given the data matrix X and the A matrix.
@@ -575,15 +607,21 @@ def _compute_B_frank_wolfe_jit(
         # line search for optimal step size
         prev_RSS = _compute_RSS_ABX(X=X, A=A, B=B, WX=WX)
         prev_B = B
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(20):
             B = (np.float32(1.0) - mu) * prev_B
             B = _add_argmins_per_row(mtx=B, argmins=argmins, mu=mu)
             RSS = _compute_RSS_ABX(X=X, A=A, B=B, WX=WX)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
-                mu *= np.float32(1.2) if (mu > (1.0 / 1.2)) else np.float32(1)  # ensure that mu stays in [0, 1]
+            if RSS <= ls_bound:
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
+
+        if not accepted:
+            B = prev_B
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
@@ -621,15 +659,21 @@ def _compute_alpha_B_frank_wolfe_jit(
         # line search for optimal step size
         prev_RSS = _compute_RSS_ABXalpha(X=X, A=A, B=B, WX=WX, alpha=alpha)
         prev_B = B
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(line_search_max_iter):
             B = (np.float32(1.0) - mu) * prev_B
             B = _add_argmins_per_row(mtx=B, argmins=argmins, mu=mu)
             RSS = _compute_RSS_ABXalpha(X=X, A=A, B=B, WX=WX, alpha=alpha)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
-                mu *= np.float32(1.2)
+            if RSS <= ls_bound:
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
+
+        if not accepted:
+            B = prev_B
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:
@@ -645,7 +689,7 @@ def _compute_alpha(
     alpha: np.ndarray,
     delta: float | np.float32,
     derivative_max_iter: int | np.int32 = 1,
-    rel_tol_ls: float | np.float32 = 1e-3,
+    rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
 ) -> np.ndarray:
     """Updates the A matrix given the data matrix X and the archetypes Z.
@@ -726,12 +770,12 @@ def _compute_alpha_jit(
     # terms that can be pre-computed
     AT_A = np.dot(A.T, A)
     B_X = np.dot(B, X)
-    alpha_B_X = alpha[:, None] * B_X
     AT_WX = np.dot(A.T, WX)
 
     ND = np.float32(X.shape[0] * X.shape[1])
 
     for _ in range(derivative_max_iter):
+        alpha_B_X = alpha[:, None] * B_X
         # compute the gradient wrt alpha
         G_alpha = np.float32(2.0) * np.sum((np.dot(AT_A, alpha_B_X) - AT_WX) * B_X, axis=1)
 
@@ -743,25 +787,26 @@ def _compute_alpha_jit(
         # line search for optimal step size
         prev_RSS = _compute_RSS_ABXalpha(X=X, A=A, B=B, WX=WX, alpha=alpha)
         prev_alpha = alpha
+        accepted = False
+        ls_bound = prev_RSS * (np.float32(1.0) + rel_tol_ls)
         for _ in range(10):
             alpha = prev_alpha - mu * G_alpha
             # projection step
             alpha[alpha < (1 - delta)] = 1 - delta
             alpha[alpha > (1 + delta)] = 1 + delta
-            # TODO: Could implement cheap way to compute the updated Z (see https://github.com/ulfaslak/py_pcha/blob/f398d28c6a28c4a8121cb75443b221fc58fc10e4/py_pcha/PCHA.py#L125)
             RSS = _compute_RSS_ABXalpha(X=X, A=A, B=B, WX=WX, alpha=alpha)
-            if RSS <= (prev_RSS * (1 + rel_tol_ls)):
+            if RSS <= ls_bound:
                 mu *= np.float32(1.2)
+                accepted = True
                 break
             else:
                 mu *= np.float32(0.5)
-
                 if mu < min_mu:
-                    # Use the current A (even if not optimal) or revert to prev_A
-                    # depending on which gives better RSS
-                    if RSS > prev_RSS:
-                        alpha = prev_alpha
                     break
+
+        if not accepted:
+            alpha = prev_alpha
+            break
 
         # check for convergence
         if (np.abs(prev_RSS - RSS) / (prev_RSS + 1e-9)) < rel_tol_conv:

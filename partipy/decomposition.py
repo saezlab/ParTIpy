@@ -126,10 +126,17 @@ def plot_shuffled_pca(adata: anndata.AnnData) -> pn.ggplot:
     if "AA_pca" not in adata.uns:
         raise ValueError("No shuffled PCA results found in adata.uns['AA_pca']. Please run compute_shuffled_pca first.")
     df = adata.uns["AA_pca"]
-    max_component = df.query("included")["component"].max()
+    included_df = df.loc[df["included"]]
+    has_included = not included_df.empty
+    p = pn.ggplot(df)
+    if has_included:
+        max_component = int(included_df["component"].max())
+        p = p + pn.geom_vline(xintercept=max_component, linetype="dashed", color="grey", alpha=0.75, size=1.0)
+        title_str = f"0-{max_component} PC Components above Noise"
+    else:
+        title_str = "0 PC Components above Noise"
     p = (
-        pn.ggplot(df)
-        + pn.geom_vline(xintercept=max_component, linetype="dashed", color="grey", alpha=0.75, size=1.0)
+        p
         + pn.geom_line(pn.aes(x="component", y="variance_shuffled_mean", color='"Shuffled"'), linetype="solid")
         + pn.geom_errorbar(
             pn.aes(
@@ -140,7 +147,7 @@ def plot_shuffled_pca(adata: anndata.AnnData) -> pn.ggplot:
         + pn.geom_point(pn.aes(x="component", y="variance_unshuffled", color='"Unshuffled"'), size=1.5)
         + pn.geom_line(pn.aes(x="component", y="variance_unshuffled", color='"Unshuffled"'), size=0.5)
         + pn.scale_color_manual(values={"Unshuffled": "black", "Shuffled": "grey"}, name="Data Type")
-        + pn.labs(x="PC Component", y="Variance Explained", title=f"0-{max_component} PC Components above Noise")
+        + pn.labs(x="PC Component", y="Variance Explained", title=title_str)
         + pn.theme(legend_position="right", figure_size=(6, 3))
     )
     return p

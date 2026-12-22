@@ -30,6 +30,32 @@ from .schema import (
 from .weights import compute_bisquare_weights, compute_huber_weights
 
 
+def _compute_robust_inlier_indices(X: np.ndarray, n_archetypes: int, seed: int) -> np.ndarray:
+    """Identify high-support candidate inliers via local kNN density to prevent outlier seeding."""
+    n_samples = X.shape[0]
+    if n_samples <= max(2 * n_archetypes, 10):
+        return np.arange(n_samples, dtype=int)
+    rng = np.random.default_rng(seed)
+    ref_size = min(n_samples, 2048)
+    ref = X if ref_size == n_samples else X[rng.choice(n_samples, size=ref_size, replace=False)]
+    k_nn = min(max(5, int(0.05 * ref_size)), ref_size - 1)
+    ref_sq = np.sum(ref.astype(np.float64) ** 2, axis=1)[None, :]
+    knn_dists = np.empty(n_samples, dtype=np.float64)
+    for start in range(0, n_samples, 512):
+        chunk = X[start : start + 512].astype(np.float64)
+        d2 = np.maximum(np.sum(chunk * chunk, axis=1, keepdims=True) + ref_sq - 2.0 * (chunk @ ref.T), 0.0)
+        knn_dists[start : start + 512] = np.sqrt(np.partition(d2, kth=k_nn, axis=1)[:, k_nn])
+    med = float(np.median(knn_dists))
+    mad = float(np.median(np.abs(knn_dists - med)))
+    threshold = med + 4.0 * max(1.4826 * mad, 0.25 * med, 1e-6)
+    mask = knn_dists <= threshold
+    min_keep = max(2 * n_archetypes, min(n_samples, max(10, n_samples // 2)))
+    if int(np.sum(mask)) < min_keep:
+        order = np.argsort(knn_dists)
+        return np.sort(order[:min_keep])
+    return np.where(mask)[0]
+
+
 @docs.dedent
 class AA:
     r"""
@@ -139,12 +165,6 @@ class AA:
         if self.max_iter < 0:
             raise ValueError(f"max_iter must be non-negative, got {self.max_iter}.")
 
-        if self.weight is not None and early_stopping is not False:
-            raise ValueError(
-                "Early stopping must be disabled (early_stopping=False) when using weighted/robust"
-                "archetypal analysis. This is because optimization with weights does not lead to RSS reduction"
-            )
-
         if self.coreset_algorithm and self.weight:
             raise ValueError(
                 "It is not yet implemented to use robust archetypal analysis and coresets at the same time"
@@ -207,16 +227,29 @@ class AA:
         X = np.ascontiguousarray(
             X, dtype=np.float32
         ).copy()  # if we don't explicitly copy here, multiprocessing can fail
+        self.RSS_trace = np.zeros(self.max_iter, dtype=np.float32)
 
-        # center X by substracting the feature means
+        # center X by subtracting feature center (robust median when weighting is enabled)
         if self.centering:
-            feature_means = X.mean(axis=0, keepdims=True)
+            if self.weight:
+                feature_means = np.median(X, axis=0, keepdims=True).astype(np.float32)
+            else:
+                feature_means = X.mean(axis=0, keepdims=True)
             X -= feature_means
 
-        # scale X globally (needs to happen before we compute weights, otherwise the weights are off)
-        # TODO: Test whether we can also just apply the same scaling to the weights
+        # scale X globally (robust median row-norm scale when weighting is enabled)
         if self.scaling:
-            global_scale = np.linalg.norm(X) / np.sqrt(np.prod(X.shape))
+            if self.weight:
+                row_norms = np.linalg.norm(X, axis=1)
+                robust_scale = float(np.median(row_norms)) / np.sqrt(float(X.shape[1]))
+                if robust_scale > 1e-12:
+                    global_scale = np.float32(robust_scale)
+                else:
+                    raw_norm = float(np.linalg.norm(X)) / np.sqrt(float(np.prod(X.shape)))
+                    global_scale = np.float32(raw_norm if raw_norm > 1e-12 else 1.0)
+            else:
+                raw_norm = float(np.linalg.norm(X)) / np.sqrt(float(np.prod(X.shape)))
+                global_scale = np.float32(raw_norm if raw_norm > 1e-12 else 1.0)
             X /= global_scale
 
         # keep the raw X
@@ -224,30 +257,44 @@ class AA:
 
         # construct the coreset and initialize A
         if self.coreset_algorithm:
-            if self.coreset_size is None:
-                self.coreset_size = int(self.n_samples * self.coreset_fraction)
+            coreset_size = (
+                max(int(self.n_samples * self.coreset_fraction), self.n_archetypes)
+                if self.coreset_size is None
+                else int(self.coreset_size)
+            )
 
             if self.coreset_algorithm == "standard":
-                coreset_indices, W = construct_standard_coreset(X=X, coreset_size=self.coreset_size, seed=self.seed)
+                coreset_indices, W = construct_standard_coreset(X=X, coreset_size=coreset_size, seed=self.seed)
             elif self.coreset_algorithm == "lightweight_kmeans":
-                coreset_indices, W = construct_lightweight_coreset(X=X, coreset_size=self.coreset_size, seed=self.seed)
+                coreset_indices, W = construct_lightweight_coreset(X=X, coreset_size=coreset_size, seed=self.seed)
             elif self.coreset_algorithm == "uniform":
-                coreset_indices, W = construct_uniform_coreset(X=X, coreset_size=self.coreset_size, seed=self.seed)
+                coreset_indices, W = construct_uniform_coreset(X=X, coreset_size=coreset_size, seed=self.seed)
             else:
                 raise NotImplementedError()
 
             if self.verbose:
-                print(f"coreset size = {self.coreset_size} | coreset flavor = {self.coreset_algorithm}")
+                print(f"coreset size = {coreset_size} | coreset flavor = {self.coreset_algorithm}")
 
-            X = X[coreset_indices, :].copy()  # TODO: probably no copy needed here!
-            A = _init_A(n_samples=self.coreset_size, n_archetypes=self.n_archetypes, seed=self.seed)
+            X = X[coreset_indices, :].copy()
+            A = _init_A(n_samples=coreset_size, n_archetypes=self.n_archetypes, seed=self.seed)
 
         else:
             A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
 
         # initialize B and the archetypes Z
-        B, inital_indices = initialize_B(X=X, n_archetypes=self.n_archetypes, seed=self.seed, return_indices=True)
-        Z = B @ X
+        if self.weight:
+            inlier_indices = _compute_robust_inlier_indices(X=X, n_archetypes=self.n_archetypes, seed=self.seed)
+            X_inliers = np.ascontiguousarray(X[inlier_indices, :], dtype=np.float32)
+            B_sub, sub_initial_indices = initialize_B(
+                X=X_inliers, n_archetypes=self.n_archetypes, seed=self.seed, return_indices=True
+            )
+            inital_indices = [int(inlier_indices[i]) for i in sub_initial_indices]
+            B = np.zeros((self.n_archetypes, X.shape[0]), dtype=np.float32)
+            B[:, inlier_indices] = B_sub
+            Z = np.ascontiguousarray(B_sub @ X_inliers, dtype=np.float32)
+        else:
+            B, inital_indices = initialize_B(X=X, n_archetypes=self.n_archetypes, seed=self.seed, return_indices=True)
+            Z = np.ascontiguousarray(B @ X, dtype=np.float32)
 
         # initialize alpha if delta is non-zero
         if self.use_delta:
@@ -255,27 +302,60 @@ class AA:
 
         # initialize weights
         if self.weight:
-            W = np.ones(X.shape[0], dtype=np.float32)
+            W = np.zeros(X.shape[0], dtype=np.float32)
+            W[inlier_indices] = np.float32(1.0)
         elif self.coreset_algorithm:
             # if we use coreset we only have to weight X a single time
             WX = W[:, None] * X  # same as np.diag(W) @ X
 
-        TSS = RSS = np.sum(X * X)
+        RSS = float(np.sum(X * X))
+
+        def _update_A_robust(
+            X_all: np.ndarray, Z_curr: np.ndarray, A_curr: np.ndarray, W_curr: np.ndarray
+        ) -> np.ndarray:
+            active_mask = W_curr >= np.float32(0.1)
+            if bool(np.all(active_mask)) or not bool(np.any(active_mask)):
+                return compute_A(X=X_all, Z=Z_curr, A=A_curr, **self.optim_kwargs)
+            A_next = A_curr.copy()
+            A_next[active_mask] = compute_A(
+                X=np.ascontiguousarray(X_all[active_mask], dtype=np.float32),
+                Z=Z_curr,
+                A=np.ascontiguousarray(A_curr[active_mask], dtype=np.float32),
+                **self.optim_kwargs,
+            )
+            inactive_mask = ~active_mask
+            A_next[inactive_mask] = compute_A(
+                X=np.ascontiguousarray(X_all[inactive_mask], dtype=np.float32),
+                Z=Z_curr,
+                A=np.ascontiguousarray(A_curr[inactive_mask], dtype=np.float32),
+                **self.optim_kwargs,
+            )
+            return A_next
 
         convergence_flag = False
+        n_steps_run = 0
+        last_iter: int | None = None
         for n_iter in range(self.max_iter):
+            n_steps_run = n_iter + 1
+            last_iter = n_iter
             if self.weight:
-                WX = W[:, None] * X
-                A = compute_A(X=WX, Z=Z, A=A, **self.optim_kwargs)
-                B = compute_B(X=WX, WX=X, A=A, B=B, **self.optim_kwargs)
-                Z = np.dot(B, WX)
-
-                # recompute weights based on the original, which are computed using the original data
-                A_0 = compute_A(X, Z, A, **self.optim_kwargs)
-                R = X - np.dot(A_0, Z)
-                W = compute_weights(R)
-                # TODO: Check if we should compute RSS like this
-                RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
+                A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
+                R = X - np.dot(A, Z)
+                W_new, robust_loss = compute_weights(R, return_loss=True)
+                W = np.asarray(W_new, dtype=np.float32)
+                sqrt_w_inl = np.sqrt(W[inlier_indices])[:, None].astype(np.float32)
+                WX_inl = np.ascontiguousarray(sqrt_w_inl * X_inliers, dtype=np.float32)
+                WA_inl = np.ascontiguousarray(sqrt_w_inl * A[inlier_indices, :], dtype=np.float32)
+                if self.use_delta:
+                    B_sub = compute_B(X=X_inliers, WX=WX_inl, A=WA_inl, B=B_sub, alpha=alpha, **self.optim_kwargs)
+                    alpha = _compute_alpha(
+                        X=X_inliers, WX=WX_inl, B=B_sub, A=WA_inl, alpha=alpha, delta=self.delta, **self.optim_kwargs
+                    )
+                    Z = np.ascontiguousarray(np.dot(alpha[:, None] * B_sub, X_inliers), dtype=np.float32)
+                else:
+                    B_sub = compute_B(X=X_inliers, WX=WX_inl, A=WA_inl, B=B_sub, **self.optim_kwargs)
+                    Z = np.ascontiguousarray(np.dot(B_sub, X_inliers), dtype=np.float32)
+                RSS = float(robust_loss)
 
             elif self.coreset_algorithm:
                 # compute A using the unweighted data X, because optimal A is the same if we consider the weights or not
@@ -305,17 +385,13 @@ class AA:
             # Check for convergence
             self.RSS_trace[n_iter] = float(RSS)
             max_window = min(n_iter, 20)
-            rel_delta_RSS_mean_last_n = (
-                np.mean(
-                    (
-                        self.RSS_trace[(n_iter - max_window + 1) : (n_iter + 1)]
-                        - self.RSS_trace[(n_iter - max_window) : (n_iter)]
-                    )
-                    / self.RSS_trace[(n_iter - max_window) : (n_iter)]
-                )
-                if n_iter > 0
-                else np.nan
-            )
+            if n_iter > 0:
+                prev_slice = self.RSS_trace[(n_iter - max_window) : n_iter]
+                curr_slice = self.RSS_trace[(n_iter - max_window + 1) : (n_iter + 1)]
+                denom = np.where(prev_slice > 0.0, prev_slice, 1.0)
+                rel_delta_RSS_mean_last_n = float(np.mean((curr_slice - prev_slice) / denom))
+            else:
+                rel_delta_RSS_mean_last_n = np.nan
             if self.verbose:
                 print(
                     f"\riter: {n_iter} | RSS: {RSS:.3f} | rel_delta_RSS: {rel_delta_RSS_mean_last_n:.6f}",
@@ -327,19 +403,23 @@ class AA:
                 break
 
             if (n_iter >= MIN_ITERATIONS) and self.early_stopping:
-                if (rel_delta_RSS_mean_last_n >= 0.0) or (np.abs(rel_delta_RSS_mean_last_n) < self.rel_tol):
+                if (
+                    (RSS == 0.0)
+                    or (rel_delta_RSS_mean_last_n >= 0.0)
+                    or (np.abs(rel_delta_RSS_mean_last_n) < self.rel_tol)
+                ):
                     convergence_flag = True
                     break
-        if self.verbose:
+        if self.verbose and last_iter is not None:
             message = (
-                f"\nAlgorithm converged after {n_iter} iterations."
+                f"\nAlgorithm converged after {last_iter} iterations."
                 if convergence_flag
-                else f"\nAlgorithm did not converge after {n_iter} iterations."
+                else f"\nAlgorithm did not converge after {last_iter} iterations."
             )
             print(message)
 
         if self.coreset_algorithm:
-            B_full = np.zeros((self.n_archetypes, self.n_samples))
+            B_full = np.zeros((self.n_archetypes, self.n_samples), dtype=np.float32)
             for B_col_idx, coreset_idx in enumerate(coreset_indices):
                 B_full[:, coreset_idx] += B[:, B_col_idx]
             B = B_full
@@ -355,11 +435,12 @@ class AA:
                 derivative_max_iter=200,  # put this sufficiently high
             )
 
-        # If using weights, we need to recalculate A and B using the unweighted data
+        # Finalize robust convex projections A and expand B without overwriting robust archetypes Z
         if self.weight:
-            A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
-            B = compute_B(X=X, WX=X, A=A, B=B, **self.optim_kwargs)
-            Z = B @ X
+            B = np.zeros((self.n_archetypes, self.n_samples), dtype=np.float32)
+            B[:, inlier_indices] = B_sub
+            A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
+            W = np.asarray(compute_weights(X - np.dot(A, Z)), dtype=np.float32)
 
         if self.scaling:
             X *= global_scale
@@ -371,11 +452,13 @@ class AA:
             X_raw += feature_means
             Z += feature_means
 
-        # save the output
-        TSS = np.sum(X_raw * X_raw)
-        RSS = np.linalg.norm(X_raw - A @ Z) ** 2  # RSS on full TS
+        # save the output (centered TSS per methods Eq. 39)
+        X_centered = X_raw - X_raw.mean(axis=0, keepdims=True)
+        TSS = float(np.sum(X_centered * X_centered, dtype=np.float64))
+        diff_full = X_raw - A @ Z
+        RSS = float(np.sum(diff_full * diff_full, dtype=np.float64))
         self.RSS = RSS
-        self.varexpl = (TSS - RSS) / TSS
+        self.varexpl = (TSS - RSS) / TSS if TSS > 0.0 else (1.0 if RSS == 0.0 else 0.0)
         self.Z = Z
         self.A = A
         self.B = B
@@ -383,10 +466,10 @@ class AA:
             self.alpha = alpha
         if self.weight or self.coreset_algorithm:
             self.W = W
-        self.RSS_trace = self.RSS_trace[self.RSS_trace > 0.0]
+        self.RSS_trace = self.RSS_trace[:n_steps_run]
         self.fitting_info = {
             "conv": convergence_flag if self.max_iter > 0 else None,
-            "n_iter": n_iter if self.max_iter > 0 else None,
+            "n_iter": last_iter if self.max_iter > 0 else None,
             "coreset_indices": coreset_indices if self.coreset_algorithm else None,
             "weights": W if (self.coreset_algorithm or self.weight) else None,
             "inital_indices": inital_indices,
@@ -407,13 +490,31 @@ class AA:
         np.ndarray
             The matrix A with shape (n_samples, n_archetypes).
         """
+        if self.Z is None:
+            raise ValueError("AA model has not been fitted yet. Call `fit` before `transform`.")
+        X64 = np.asarray(X, dtype=np.float64)
+        Z64 = np.asarray(self.Z, dtype=np.float64)
+        if X64.ndim != 2 or X64.shape[1] != Z64.shape[1]:
+            raise ValueError(
+                f"Expected 2D input X with {Z64.shape[1]} features matching fitted archetypes, got shape {X64.shape}."
+            )
+        # Center and scale relative to Z in float64 before float32 solver dispatch for translation/scale invariance
+        z_mean = Z64.mean(axis=0, keepdims=True)
+        Z_centered = Z64 - z_mean
+        X_centered = X64 - z_mean
+        z_scale = float(np.linalg.norm(Z_centered)) / np.sqrt(float(Z_centered.size))
+        if z_scale > 1e-12:
+            Z_centered /= z_scale
+            X_centered /= z_scale
+        X_arr = np.ascontiguousarray(X_centered, dtype=np.float32)
+        Z_arr = np.ascontiguousarray(Z_centered, dtype=np.float32)
+        n_query = X_arr.shape[0]
+        A = _init_A(n_samples=n_query, n_archetypes=self.n_archetypes, seed=self.seed)
         if self.optim == "regularized_nnls":
-            return _compute_A_regularized_nnls(X, self.Z)
+            return _compute_A_regularized_nnls(X=X_arr, Z=Z_arr, A=A)
         elif self.optim == "projected_gradients":
-            A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
-            return _compute_A_projected_gradients(X=X, Z=self.Z, A=A)
+            return _compute_A_projected_gradients(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
         elif self.optim == "frank_wolfe":
-            A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
-            return _compute_A_frank_wolfe(X=X, Z=self.Z, A=A)
+            return _compute_A_frank_wolfe(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
         else:
             raise NotImplementedError()
