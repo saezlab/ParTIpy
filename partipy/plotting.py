@@ -288,6 +288,8 @@ def plot_bootstrap_2D(
     alpha: float = 1.0,
     size: float | None = None,
     result_filters: Mapping[str, Any] | None = None,
+    *,
+    n_archetypes: int | None = None,
 ) -> pn.ggplot:
     """
     Visualize the distribution and stability of archetypes across bootstrap samples in 2D PCA space.
@@ -323,6 +325,8 @@ def plot_bootstrap_2D(
     bootstrap_store = _ensure_bootstrap_dict(adata)
 
     filters = dict(result_filters or {})
+    if n_archetypes is not None:
+        filters.setdefault("n_archetypes", n_archetypes)
 
     candidate_configs = [cfg for cfg in bootstrap_store.keys() if isinstance(cfg, ArchetypeConfig)]
     if not candidate_configs:
@@ -434,6 +438,8 @@ def plot_bootstrap_3D(
     size: float = 6,
     alpha: float = 0.5,
     result_filters: Mapping[str, Any] | None = None,
+    *,
+    n_archetypes: int | None = None,
 ) -> go.Figure:
     """
     Interactive 3D visualization of archetypes from bootstrap samples to assess their variability.
@@ -469,6 +475,8 @@ def plot_bootstrap_3D(
     bootstrap_store = _ensure_bootstrap_dict(adata)
 
     filters = dict(result_filters or {})
+    if n_archetypes is not None:
+        filters.setdefault("n_archetypes", n_archetypes)
 
     candidate_configs = [cfg for cfg in bootstrap_store.keys() if isinstance(cfg, ArchetypeConfig)]
     if not candidate_configs:
@@ -798,6 +806,8 @@ def plot_archetypes_2D(
     alpha: float = 0.5,
     size: float | None = None,
     result_filters: Mapping[str, Any] | None = None,
+    *,
+    n_archetypes: int | None = None,
 ) -> pn.ggplot:
     """
     Generate a static 2D scatter plot showing data points, archetypes and the polytope they span.
@@ -836,6 +846,8 @@ def plot_archetypes_2D(
         raise ValueError("contours_confidence_level must be in the interval (0, 1)")
 
     filters = dict(result_filters or {})
+    if n_archetypes is not None:
+        filters.setdefault("n_archetypes", n_archetypes)
     cfg, payload = _resolve_aa_result(adata, result_filters=filters)
 
     obsm_key = cfg.obsm_key
@@ -1023,6 +1035,8 @@ def plot_archetypes_3D(
     alpha: float = 0.2,
     alpha_hull: float = 0.2,
     result_filters: Mapping[str, Any] | None = None,
+    *,
+    n_archetypes: int | None = None,
 ) -> go.Figure:
     """
     Create an interactive 3D scatter plot showing data points, archetypes and the polytope they span.
@@ -1041,6 +1055,8 @@ def plot_archetypes_3D(
         raise ValueError("contours_confidence_level must be in the interval (0, 1)")
 
     filters = dict(result_filters or {})
+    if n_archetypes is not None:
+        filters.setdefault("n_archetypes", n_archetypes)
     cfg, payload = _resolve_aa_result(adata, result_filters=filters)
 
     obsm_key = cfg.obsm_key

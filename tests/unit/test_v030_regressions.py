@@ -389,8 +389,12 @@ def test_schema_default_coreset_none_and_plotting_draw_regressions() -> None:
     pt.compute_bootstrap_variance(adata8, n_bootstrap=3, n_archetypes_list=[8], n_jobs=1)
     fig_a = plot_archetypes_2D(adata8, result_filters={"n_archetypes": 8}).draw()
     plt.close(fig_a)
+    fig_a2 = plot_archetypes_2D(adata8, n_archetypes=8).draw()
+    plt.close(fig_a2)
     fig_b = plot_bootstrap_2D(adata8, result_filters={"n_archetypes": 8}).draw()
     plt.close(fig_b)
+    fig_b2 = plot_bootstrap_2D(adata8, n_archetypes=8).draw()
+    plt.close(fig_b2)
 
 
 @pytest.mark.github_actions
