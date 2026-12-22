@@ -628,7 +628,14 @@ def compute_quantile_based_gene_enrichment(
     use_wilcox = test == "wilcox"
     use_median_bin_stat = max_in_bin0_stat == "median"
     is_sparse_expr = sp.issparse(expr)
-    expr_csc = expr.tocsc() if is_sparse_expr else None
+    if is_sparse_expr:
+        expr_csc = expr.tocsc()
+        if not expr_csc.has_canonical_format:
+            expr_csc = expr_csc.copy()
+            expr_csc.sum_duplicates()
+            expr_csc.sort_indices()
+    else:
+        expr_csc = None
 
     can_use_fast_jit = (not use_wilcox) or (min_group_size > 8 and n_cells > 16)
 

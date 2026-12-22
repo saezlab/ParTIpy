@@ -674,3 +674,237 @@ def test_active_set_kkt_optimality_and_anndata_pipeline() -> None:
     Z_as_vs_pcha = align_archetypes(res_pcha["Z"], res_as["Z"])
     assert float(np.max(compute_relative_rowwise_l2_distance(res_pcha["Z"], Z_as_vs_pcha))) < 0.03
     assert float(res_as["RSS"][-1]) <= float(res_pcha["RSS"][-1]) * 1.005
+
+
+@pytest.mark.github_actions
+def test_pr42_codex_review_regressions() -> None:
+    """Regression coverage for PR #42 review findings: default config hash, Huber full loss, RSS units, switched obsm, precision, relaxed NNLS, and constant coreset."""
+    # Low-1: Default ArchetypeConfig without explicit optim_kwargs is hashable
+    cfg_default = ArchetypeConfig(n_dimensions=(0, 1), n_archetypes=3)
+    assert isinstance(hash(cfg_default), int)
+
+    # Low-3a: Constant zero-variance matrices do not divide by zero in coreset construction
+    X_const = np.ones((40, 3), dtype=np.float64)
+    for coreset_alg in ("standard", "lightweight", "uniform"):
+        m_const_cs = AA(n_archetypes=3, coreset_algorithm=coreset_alg, coreset_size=12, max_iter=5).fit(X_const)
+        assert np.isfinite(m_const_cs.RSS)
+        assert m_const_cs.varexpl == 1.0
+
+    # M1: Large offset + unit Gaussian variation preserves float64 variance before float32 solver cast
+    rng = np.random.default_rng(42)
+    X_offset = 1e9 + rng.standard_normal((100, 3))
+    for opt in ("PCHA", "FW"):
+        m_off = AA(n_archetypes=3, optim=opt, max_iter=20).fit(X_offset)
+        raw_rss = float(np.sum((X_offset - m_off.A.astype(np.float64) @ m_off.Z.astype(np.float64)) ** 2))
+        assert m_off.RSS == pytest.approx(raw_rss, rel=1e-9, abs=1e-9)
+        assert 0.0 < m_off.varexpl < 1.0
+
+    # M3: Relaxed regularized_nnls scales only X.T by alpha_k (does not cancel alpha)
+    from partipy.optim import _compute_B_regularized_nnls
+
+    X_rel = np.array([[-1.0], [1.0]], dtype=np.float32)
+    A_rel = np.eye(2, dtype=np.float32)
+    alpha_rel = np.full(2, 1.2, dtype=np.float32)
+    B_star = np.array([[11.0, 1.0], [1.0, 11.0]], dtype=np.float32) / 12.0
+    B_nnls = _compute_B_regularized_nnls(X=X_rel, WX=X_rel, A=A_rel, B=B_star, alpha=alpha_rel)
+    np.testing.assert_allclose(B_nnls, B_star, atol=1e-4)
+    assert float(np.sum(np.square(X_rel - A_rel @ (alpha_rel[:, None] * B_nnls) @ X_rel))) < 1e-7
+
+    # M7: Unknown optim_kwargs raise upfront; valid line_search_max_iter works with delta=0 and delta>0
+    with pytest.raises(TypeError, match="Unexpected optimizer keyword"):
+        AA(n_archetypes=2, unknown_option=1)
+    for d_val in (0.0, 0.2):
+        m_ls = AA(n_archetypes=2, optim="PCHA", max_iter=2, line_search_max_iter=5, delta=d_val).fit(
+            rng.standard_normal((30, 2))
+        )
+        assert np.isfinite(m_ls.RSS)
+
+    # H2 (PR #42 solvers): Shifted Z = [10000, 10001] exact dyadic warm starts stay accurate
+    Z_shift = np.array([[10000.0], [10001.0]], dtype=np.float32)
+    a_grid = (np.arange(1, 16, dtype=np.float32)[:, None]) / 16.0
+    A_exact = np.c_[1.0 - a_grid, a_grid]
+    X_dyadic = A_exact @ Z_shift
+    for fn in (_compute_A_projected_gradients, _compute_A_frank_wolfe):
+        A_upd = fn(X_dyadic, Z_shift, A_exact.copy())
+        err = np.max(np.abs(A_upd.astype(np.float64) @ Z_shift.astype(np.float64) - X_dyadic.astype(np.float64)))
+        assert float(err) < 1e-4
+
+    # H4: Huber keeps all N observations in weighted loss while restricting dictionary to candidates, and RSS_trace[-1] matches post-update loss
+    X_base = np.random.default_rng(42).normal(size=(100, 2)).astype(np.float32)
+    Z_pos = AA(2, weight="huber", max_iter=30, centering=False, scaling=False, early_stopping=False, optim="PCHA").fit(
+        np.vstack([X_base, np.array([[0.0, 100.0]], dtype=np.float32)])
+    )
+    Z_neg = AA(2, weight="huber", max_iter=30, centering=False, scaling=False, early_stopping=False, optim="PCHA").fit(
+        np.vstack([X_base, np.array([[0.0, -100.0]], dtype=np.float32)])
+    )
+    assert not np.allclose(Z_pos.Z, Z_neg.Z)
+    X_pos = np.vstack([X_base, np.array([[0.0, 100.0]], dtype=np.float32)])
+    final_loss = compute_huber_weights(X_pos - Z_pos.A @ Z_pos.Z.astype(np.float32), return_loss=True)[1]
+    assert float(Z_pos.RSS_trace[-1]) == pytest.approx(float(final_loss), rel=1e-5)
+
+    # H5 & H8: Selection metrics and permutation p-values use raw full-data RSS_full, and compute_t_ratio uses resolved config's obsm_key
+    X_perm_base = np.random.default_rng(42).standard_normal((80, 2))
+    p_vals = []
+    for s_factor in (0.125, 8.0):
+        X_s = X_perm_base * s_factor
+        ad_s = anndata.AnnData(X=X_s, obsm={"first": X_s.copy(), "second": X_s * 0.1})
+        pt.set_obsm(ad_s, "first", 2)
+        sel_df = pt.compute_selection_metrics(
+            ad_s, n_archetypes_list=[3], n_restarts=1, n_jobs=1, max_iter=20, weight="huber", return_result=True
+        )
+        assert sel_df is not None
+        res_s = pt.get_aa_result(ad_s)
+        raw_full_rss = float(np.sum((X_s - res_s["A"] @ res_s["Z"]) ** 2))
+        assert float(sel_df["RSS"].iloc[0]) == pytest.approx(raw_full_rss, rel=1e-5)
+        perm_res = pt.t_ratio_significance(ad_s, n_iter=10, n_jobs=1, seed=7)
+        p_vals.append(perm_res["rss_p_value"])
+        t_before = pt.compute_t_ratio(ad_s, result_filters={"obsm_key": "first"}, return_result=True)
+        pt.set_obsm(ad_s, "second", 2)
+        t_after = pt.compute_t_ratio(ad_s, result_filters={"obsm_key": "first"}, return_result=True)
+        assert t_before == pytest.approx(t_after, rel=1e-12)
+    assert p_vals[0] == pytest.approx(p_vals[1], abs=1e-12)
+
+
+@pytest.mark.github_actions
+def test_pr43_codex_review_regressions() -> None:
+    """Regression coverage for PR #43 review findings: Away-Step FW simplex invariant, legacy positional compute_selection_metrics, and AA++ duplicate-index prevention."""
+    from partipy.initialize import _init_plus_plus
+
+    # H1: Uncentered bisquare Away-Step Frank-Wolfe preserves exact simplex row sums on embedded triangle
+    X_fw = np.zeros((100, 5), dtype=np.float32)
+    X_fw[:, :2] = np.random.default_rng(42).dirichlet(np.ones(3), 100)[:, :2].astype(np.float32)
+    m_fw = AA(3, weight="bisquare", optim="frank_wolfe", centering=False, max_iter=45).fit(X_fw)
+    assert np.all(m_fw.A >= 0.0)
+    np.testing.assert_allclose(m_fw.A.sum(axis=1), 1.0, atol=1e-6)
+    assert np.all(m_fw.B >= 0.0)
+    np.testing.assert_allclose(m_fw.B.sum(axis=1), 1.0, atol=1e-6)
+
+    # M4: Legacy v0.2.0 18-argument positional call to compute_selection_metrics works (save_to_anndata=False, return_result=True)
+    X_pos = np.random.default_rng(0).normal(size=(30, 2))
+    ad_pos = anndata.AnnData(X=X_pos, obsm={"X_pca": X_pos.copy()})
+    pt.set_obsm(ad_pos, "X_pca", 2)
+    df_pos = pt.compute_selection_metrics(
+        ad_pos, None, None, [3], 1, None, None, None, 20, True, 1e-4, None, 0.1, None, 0.0, 42, False, True, n_jobs=1
+    )
+    assert isinstance(df_pos, pd.DataFrame) and len(df_pos) == 1
+    assert "AA_selection_metrics" not in ad_pos.uns
+
+    # Low-3c: AA++ never selects duplicate indices on tiny-scale distinct points (1e-6 << epsilon=1e-9)
+    X_tiny = (np.random.default_rng(7).normal(size=(15, 3)) * 1e-6).astype(np.float32)
+    for seed_val in range(10):
+        _, idx_pp = _init_plus_plus(X_tiny, n_archetypes=5, seed=seed_val, return_indices=True)
+        assert len(set(idx_pp)) == 5
+
+
+@pytest.mark.github_actions
+def test_pr44_codex_review_regressions() -> None:
+    """Regression coverage for PR #44 review findings: non-canonical CSC/CSR duplicate coordinates, 1e9-shifted Welch t-test & +Inf background isolation, and thin-simplex hull pruning."""
+    import scipy.sparse as sp
+    from partipy.enrichment import compute_quantile_based_gene_enrichment
+    from partipy.paretoti import _prune_interior_points_exact
+    from scipy.stats import ttest_ind
+
+    def _make_1d_aa_adata(expr_mtx: np.ndarray | sp.spmatrix) -> anndata.AnnData:
+        ad_tmp = anndata.AnnData(expr_mtx)
+        ad_tmp.obsm["X_pca"] = np.arange(ad_tmp.n_obs, dtype=float)[:, None]
+        ad_tmp.uns["AA_config"] = {"obsm_key": "X_pca", "n_dimensions": [0]}
+        cfg_tmp = ArchetypeConfig(n_dimensions=(0,), n_archetypes=2, optim_kwargs={})
+        ad_tmp.uns["AA_results"] = {cfg_tmp: {"Z": ad_tmp.obsm["X_pca"][[0, -1]]}}
+        return ad_tmp
+
+    # C1: Non-canonical CSC and CSR matrices with 2 and 21 duplicate entries on a 20x1 matrix match summed dense without mutating input
+    for dup_nnz in (2, 21):
+        X_dup_csc = sp.csc_matrix(
+            (np.ones(dup_nnz, dtype=np.float64), np.zeros(dup_nnz, dtype=np.int32), np.array([0, dup_nnz])),
+            shape=(20, 1),
+        )
+        X_dup_csr = sp.csr_matrix(
+            (
+                np.ones(dup_nnz, dtype=np.float64),
+                (np.zeros(dup_nnz, dtype=np.int32), np.zeros(dup_nnz, dtype=np.int32)),
+            ),
+            shape=(20, 1),
+        )
+        assert not X_dup_csc.has_canonical_format
+        orig_csc_nnz = X_dup_csc.nnz
+        res_dense = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(X_dup_csc.toarray()), n_bins=2)
+        res_csc = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(X_dup_csc), n_bins=2)
+        res_csr = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(X_dup_csr), n_bins=2)
+        assert X_dup_csc.nnz == orig_csc_nnz and not X_dup_csc.has_canonical_format
+        pd.testing.assert_frame_equal(res_csc, res_dense, rtol=1e-12, atol=1e-12)
+        pd.testing.assert_frame_equal(res_csr, res_dense, rtol=1e-12, atol=1e-12)
+
+    # H7a: 1e9-shifted Welch t-test matches scipy.stats.ttest_ind in both dense and CSC sparse paths
+    x_idx = np.arange(20, dtype=np.float64)
+    y_shift = 1e9 + (x_idx % 3) + 0.5 * (x_idx < 10)
+    ref_t, ref_p = ttest_ind(y_shift[:10], y_shift[10:], equal_var=False)
+    for mtx in (y_shift[:, None], sp.csc_matrix(y_shift[:, None])):
+        row = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(mtx), n_bins=2, test="ttest").iloc[0]
+        assert float(row["stat"]) == pytest.approx(float(ref_t), rel=1e-6)
+        assert float(row["pval"]) == pytest.approx(float(ref_p), rel=1e-6)
+        assert not bool(row["enriched"])
+
+    # H7b: +Inf in foreground bin 0 does not poison finite background mean_rest (expected 14.5)
+    y_inf = np.arange(20, dtype=np.float64)
+    y_inf[0] = np.inf
+    for mtx_inf in (np.asfortranarray(y_inf[:, None]), sp.csc_matrix(y_inf[:, None])):
+        row_inf = compute_quantile_based_gene_enrichment(_make_1d_aa_adata(mtx_inf), n_bins=2, test="ttest").iloc[0]
+        assert float(row_inf["mean_rest"]) == pytest.approx(14.5, rel=1e-12)
+
+    # M6: Near-collinear thin triangle retains opposite-side extreme vertex under conditioned solve guard
+    rng64 = np.random.default_rng(64)
+    P_thin = (
+        np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1e-10], [rng64.uniform(0.1, 0.9), -1e-17]], dtype=np.float64)
+        @ np.linalg.qr(rng64.normal(size=(2, 2)))[0]
+        * 100.0
+    )
+    X_thin = np.vstack([P_thin, np.tile(P_thin[:3].mean(axis=0), (508, 1))])
+    R_thin = _prune_interior_points_exact(X_thin)
+    assert bool((R_thin == P_thin[3]).all(axis=1).any())
+
+
+@pytest.mark.github_actions
+def test_pr46_codex_review_regressions() -> None:
+    """Regression coverage for PR #46 review findings: shifted & tiny-scale active_set A/B KKT optimality, relaxed option routing, and Numba thread capping."""
+    import numba
+    from partipy._threading import _capped_threadpool_limits
+
+    # H2 & H3: Shifted Z = [10000, 10001] exact dyadic warm starts & tiny 1e-4 cold/warm A and B solves
+    for d_off in (0.0, 10000.0, 16384.0):
+        Z_s = np.array([[d_off], [d_off + 1.0]], dtype=np.float32)
+        a_g = (np.arange(1, 16, dtype=np.float32)[:, None]) / 16.0
+        A_ex = np.c_[1.0 - a_g, a_g]
+        X_dy = A_ex @ Z_s
+        A_as = _compute_A_active_set(X_dy, Z_s, A_ex.copy())
+        np.testing.assert_allclose(A_as, A_ex, atol=1e-6)
+        assert float(np.max(np.abs(A_as.astype(np.float64) @ Z_s.astype(np.float64) - X_dy.astype(np.float64)))) == 0.0
+
+    for scale_val in (1.0, 1e-4, 1e-7):
+        X_sc = np.array([[0.0], [scale_val]], dtype=np.float32)
+        A_ones = np.ones((2, 1), dtype=np.float32)
+        B_init_sc = np.array([[1.0, 0.0]], dtype=np.float32)
+        B_sc = _compute_B_active_set(X_sc, X_sc, A_ones, B_init_sc)
+        np.testing.assert_allclose(B_sc, np.array([[0.5, 0.5]], dtype=np.float32), atol=1e-6)
+        A_sc = _compute_A_active_set(X_sc[1:] * np.float32(0.4), X_sc)
+        np.testing.assert_allclose(A_sc, np.array([[0.6, 0.4]], dtype=np.float32), atol=1e-6)
+
+    # M7 & H4 on active_set: line_search_max_iter works with delta=0 and delta=0.2, and Huber works with active_set
+    X_as_r = np.vstack([np.random.default_rng(42).normal(size=(80, 2)), [0.0, 100.0]]).astype(np.float32)
+    m_as_hub = AA(2, weight="huber", optim="AS", max_iter=20).fit(X_as_r)
+    assert np.isfinite(m_as_hub.RSS) and float(m_as_hub.W[-1]) < 0.05
+    for d_val in (0.0, 0.2):
+        m_as_d = AA(2, optim="AS", max_iter=2, line_search_max_iter=5, delta=d_val).fit(X_as_r[:20])
+        assert np.isfinite(m_as_d.RSS)
+
+    # M5-Numba: _capped_threadpool_limits caps numba.get_num_threads() and restores on exit
+    orig_threads = int(numba.get_num_threads())
+    try:
+        if orig_threads >= 2:
+            with _capped_threadpool_limits(1):
+                assert int(numba.get_num_threads()) == 1
+            assert int(numba.get_num_threads()) == orig_threads
+        else:
+            with _capped_threadpool_limits(1):
+                assert int(numba.get_num_threads()) == 1
+    finally:
+        numba.set_num_threads(orig_threads)

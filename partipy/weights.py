@@ -23,6 +23,7 @@ def compute_bisquare_weights(
     epsilon: float = ...,
     *,
     return_loss: Literal[False] = ...,
+    scale: float | None = ...,
 ) -> np.ndarray: ...
 
 
@@ -32,6 +33,7 @@ def compute_bisquare_weights(
     epsilon: float = ...,
     *,
     return_loss: Literal[True],
+    scale: float | None = ...,
 ) -> tuple[np.ndarray, float]: ...
 
 
@@ -40,6 +42,7 @@ def compute_bisquare_weights(
     epsilon: float = 1e-6,
     *,
     return_loss: bool = False,
+    scale: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, float]:
     """
     Compute Tukey's bisquare (biweight) weights for robust estimation based on Euclidean residual magnitudes.
@@ -77,8 +80,12 @@ def compute_bisquare_weights(
         the scalar M-estimator loss when ``return_loss=True``.
     """
     l2_norm = np.sqrt(np.sum(np.square(R), axis=1))
-    scale = _estimate_residual_scale(l2_norm, epsilon=epsilon)
-    c = 6.0 * scale
+    s = (
+        _estimate_residual_scale(l2_norm, epsilon=epsilon)
+        if scale is None
+        else max(float(scale), float(epsilon), 1e-12)
+    )
+    c = 6.0 * s
     scaled = l2_norm / c
     W = np.zeros_like(l2_norm)
     inlier_mask = scaled < 1.0
@@ -98,6 +105,7 @@ def compute_huber_weights(
     epsilon: float = ...,
     *,
     return_loss: Literal[False] = ...,
+    scale: float | None = ...,
 ) -> np.ndarray: ...
 
 
@@ -107,6 +115,7 @@ def compute_huber_weights(
     epsilon: float = ...,
     *,
     return_loss: Literal[True],
+    scale: float | None = ...,
 ) -> tuple[np.ndarray, float]: ...
 
 
@@ -115,6 +124,7 @@ def compute_huber_weights(
     epsilon: float = 1e-6,
     *,
     return_loss: bool = False,
+    scale: float | None = None,
 ) -> np.ndarray | tuple[np.ndarray, float]:
     """
     Compute Huber weights for robust estimation based on Euclidean residual magnitudes.
@@ -153,8 +163,12 @@ def compute_huber_weights(
         the scalar M-estimator loss when ``return_loss=True``.
     """
     l2_norm = np.sqrt(np.sum(np.square(R), axis=1))
-    scale = _estimate_residual_scale(l2_norm, epsilon=epsilon)
-    sigma_hat = scale / 0.6745
+    s = (
+        _estimate_residual_scale(l2_norm, epsilon=epsilon)
+        if scale is None
+        else max(float(scale), float(epsilon), 1e-12)
+    )
+    sigma_hat = s / 0.6745
     delta = 1.345 * sigma_hat
     W = np.ones_like(l2_norm)
     outlier_mask = l2_norm > delta

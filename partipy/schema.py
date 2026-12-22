@@ -118,7 +118,7 @@ class ArchetypeConfig(BaseModel):
     seed: int = DEFAULT_SEED
 
     # free-form optimizer kwargs (validated + frozen)
-    optim_kwargs: Mapping[str, Any] = Field(default_factory=dict)
+    optim_kwargs: Mapping[str, Any] = Field(default_factory=dict, validate_default=True)
 
     @field_validator("optim", mode="before")
     @classmethod

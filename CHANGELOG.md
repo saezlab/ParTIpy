@@ -18,13 +18,13 @@ and this project adheres to [Semantic Versioning][].
 ### Changed
 - **Performance (AA core & initialization)**:
   - Rewrote PCHA (`projected_gradients`), Frank-Wolfe (`frank_wolfe`, now using zero-allocation per-row Away-Step Frank-Wolfe for `A` and incremental $O(K^2 D)$ exact-line-search updates for `B`), and relaxed `alpha` inner updates around precomputed sufficient statistics and `@njit(nogil=True, cache=True)` fused kernels, yielding 7×–55× speedups on large single-cell embeddings (`10k`–`250k` cells).
-  - Replaced repeated $O(K N D)$ `cdist` calls in `_init_furthest_sum` with incremental $O(N D)$ distance updates (preserving identical selected indices) and accelerated `_init_plus_plus` with exact closed-form $k = 2$ segment projection and warm-started convex weights (6×–7× faster).
+  - Replaced repeated $O(K N D)$ `cdist` calls in `_init_furthest_sum` with incremental $O(N D)$ distance updates (preserving identical selected indices up to floating-point distance ties) and accelerated `_init_plus_plus` with exact closed-form $k = 2$ segment projection and warm-started convex weights (6×–7× faster).
   - Capped inner BLAS/OpenMP threads via `threadpoolctl` inside `AA.fit` and `joblib.Parallel` workers to eliminate multi-core / dual-socket thread oversubscription.
 - **Performance (Quantile gene enrichment)**:
   - Replaced the pure-Python per-gene CSR slicing loop in `compute_quantile_based_gene_enrichment` with compiled `@njit(nogil=True, cache=True)` CSC-sparse and Fortran-dense kernels matching `scipy.stats.mannwhitneyu` (with exact tie and continuity corrections) and Welch's $t$-test (`scipy.stats.ttest_ind`), accelerating 12k–20k-gene sparse single-cell runs by >1,000×.
 - **Numerical & mathematical definitions** (note: outputs may differ slightly from `v0.2.0`; paper reproducibility remains pinned to `v0.2.0` and `saezlab/ParTIpy_paper`):
   - `AA.varexpl` now computes centered total sum of squares $\text{TSS} = \|\mathbf{X} - \mathbf{1}\bar{\mathbf{x}}^T\|_F^2$ per Eq. (39) of the published Methods (`10.1038/s44320-026-00209-6`), ensuring translation invariance.
-  - `compute_IC` now divides the complexity penalty $(K_\mu + K_\beta + 1)$ by `n_samples` instead of `n_features` per Suleman (2017) Eq. (12).
+  - `compute_IC` now divides the complexity penalty $(K_\mu + K_\beta + 1)$ by `n_samples` instead of `n_features` per Suleman (2017) Eq. (12). Pre-`v0.3.0` `.h5ad` files containing cached `adata.uns["AA_selection_metrics"]` entries should pass `force_recompute=True` to `compute_selection_metrics` (and `compute_archetypes` when changing `n_restarts`) to recompute cached metrics under `v0.3.0`.
   - Redesigned robust archetypal analysis (`weight="huber"` and `weight="bisquare"`) via Majorization-Minimization / $\sqrt{w}$-IRLS (Chen, Mairal & Harchaoui, CVPR 2014) with robust median/row-norm centering & scaling, kNN-density outlier-safe initialization, isotropic $\ell_2$ bisquare weights, M-estimator loss tracking (enabling `early_stopping=True` by default in robust mode), and removal of the post-loop unweighted `B` overwrite.
 
 ### Fixed
