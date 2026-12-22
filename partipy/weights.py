@@ -1,19 +1,56 @@
+from typing import Literal, overload
+
 import numpy as np
 
 
-def compute_bisquare_weights(R: np.ndarray, epsilon: float = 0.1) -> np.ndarray:
+def _estimate_residual_scale(l2_norm: np.ndarray, epsilon: float = 1e-6) -> float:
+    """Estimate a high-breakdown, scale-equivariant residual scale for polytope residuals."""
+    if l2_norm.size == 0:
+        return max(float(epsilon), 1e-12)
+    q85 = float(np.quantile(l2_norm, 0.85))
+    floor = max(float(epsilon), 0.1 * q85)
+    ext_mask = (l2_norm > floor) & (l2_norm <= max(q85, floor))
+    if bool(np.any(ext_mask)):
+        scale = float(np.median(l2_norm[ext_mask]))
+    else:
+        scale = q85
+    return max(scale, float(epsilon), 1e-12)
+
+
+@overload
+def compute_bisquare_weights(
+    R: np.ndarray,
+    epsilon: float = ...,
+    *,
+    return_loss: Literal[False] = ...,
+    scale: float | None = ...,
+) -> np.ndarray: ...
+
+
+@overload
+def compute_bisquare_weights(
+    R: np.ndarray,
+    epsilon: float = ...,
+    *,
+    return_loss: Literal[True],
+    scale: float | None = ...,
+) -> tuple[np.ndarray, float]: ...
+
+
+def compute_bisquare_weights(
+    R: np.ndarray,
+    epsilon: float = 1e-6,
+    *,
+    return_loss: bool = False,
+    scale: float | None = None,
+) -> np.ndarray | tuple[np.ndarray, float]:
     """
-    Compute Tukey's bisquare (biweight) weights for robust estimation based on residual magnitudes.
+    Compute Tukey's bisquare (biweight) weights for robust estimation based on Euclidean residual magnitudes.
 
-    For each data point, the ℓ₁ norm of the residual vector is computed. A robust
-    scale parameter is estimated using the median absolute deviation (MAD), and a
-    cutoff threshold c is defined as c = 6 * median(||r_i||₁) + ε, where ε is a small
-    constant to prevent division by zero. Residual norms are scaled by c, and weights
-    are assigned using Tukey's bisquare function: points with scaled residuals < 1
-    receive smoothly decreasing weights; those ≥ 1 receive weight 0.
-
-    This redescending M-estimator effectively suppresses the influence of extreme
-    outliers while preserving the influence of inliers.
+    For each data point, the Euclidean (l2) norm of the residual vector is computed.
+    A robust scale parameter is estimated from the residual distribution, and the
+    cutoff threshold is set to ``c = 6 * scale``. Points with ``||r_i||_2 < c`` receive
+    weights ``(1 - (||r_i||_2 / c)^2)^2``; points with ``||r_i||_2 >= c`` receive weight 0.
 
     References
     ----------
@@ -23,7 +60,7 @@ def compute_bisquare_weights(R: np.ndarray, epsilon: float = 0.1) -> np.ndarray:
     https://doi.org/10.1016/j.csda.2010.10.017
 
     Fox, J., Weisberg, 2013.
-    Robust Regrssion.
+    Robust Regression.
     http://users.stat.umn.edu/~sandy/courses/8053/handouts/robust.pdf
 
     Parameters
@@ -31,72 +68,113 @@ def compute_bisquare_weights(R: np.ndarray, epsilon: float = 0.1) -> np.ndarray:
     R : np.ndarray
         Residual matrix of shape (n_samples, n_features), where each row corresponds
         to the residual vector of a data point.
+    epsilon : float, default ``1e-6``
+        Minimum scale floor to prevent division by zero on exact zero-residual fits.
+    return_loss : bool, default ``False``
+        If ``True``, also return the associated Tukey bisquare M-estimator objective value.
 
     Returns
     -------
-    W : np.ndarray
-        Weight vector of shape (n_samples,), with values in [0, 1].
-        Points with residual norms well below the threshold receive weight near 1;
-        points beyond the cutoff are fully downweighted to 0.
+    W : np.ndarray or tuple[np.ndarray, float]
+        Weight vector of shape (n_samples,) with values in [0, 1], and optionally
+        the scalar M-estimator loss when ``return_loss=True``.
     """
-    l1_norm = np.abs(R).sum(axis=1)
-    selection_vec = l1_norm > epsilon
-    if np.sum(selection_vec) > 0:
-        c = 6 * np.median(l1_norm[selection_vec])
-    else:
-        c = 6 * np.median(l1_norm)
-    l1_norm /= c
-    W = np.zeros_like(l1_norm)
-    W[l1_norm < 1] = np.square(1 - np.square(l1_norm[l1_norm < 1]))
-    return W
+    l2_norm = np.sqrt(np.sum(np.square(R), axis=1))
+    s = (
+        _estimate_residual_scale(l2_norm, epsilon=epsilon)
+        if scale is None
+        else max(float(scale), float(epsilon), 1e-12)
+    )
+    c = 6.0 * s
+    scaled = l2_norm / c
+    W = np.zeros_like(l2_norm)
+    inlier_mask = scaled < 1.0
+    one_minus_u = 1.0 - np.square(scaled[inlier_mask])
+    W[inlier_mask] = np.square(one_minus_u)
+    if not return_loss:
+        return W
+    c_sq_third = (c * c) / 3.0
+    loss_vec = np.full(l2_norm.shape, c_sq_third, dtype=np.float64)
+    loss_vec[inlier_mask] = c_sq_third * (1.0 - np.power(one_minus_u.astype(np.float64), 3))
+    return W, float(np.sum(loss_vec))
 
 
-def compute_huber_weights(R: np.ndarray, epsilon: float = 0.1) -> np.ndarray:
+@overload
+def compute_huber_weights(
+    R: np.ndarray,
+    epsilon: float = ...,
+    *,
+    return_loss: Literal[False] = ...,
+    scale: float | None = ...,
+) -> np.ndarray: ...
+
+
+@overload
+def compute_huber_weights(
+    R: np.ndarray,
+    epsilon: float = ...,
+    *,
+    return_loss: Literal[True],
+    scale: float | None = ...,
+) -> tuple[np.ndarray, float]: ...
+
+
+def compute_huber_weights(
+    R: np.ndarray,
+    epsilon: float = 1e-6,
+    *,
+    return_loss: bool = False,
+    scale: float | None = None,
+) -> np.ndarray | tuple[np.ndarray, float]:
     """
-    Compute Huber weights for robust estimation based on residual magnitudes.
+    Compute Huber weights for robust estimation based on Euclidean residual magnitudes.
 
-    For each data point, the Euclidean norm (l2 norm) of the residual vector
-    is computed. A robust scale parameter is estimated using the median absolute
-    deviation (MAD), and the threshold parameter δ is set according to the
-    standard Huber rule: δ = 1.345 * σ̂. Weights are then assigned using the
-    Huber function: points with residual norms below δ receive full weight (1),
-    while those above δ are downweighted proportionally to δ / ||r_i||.
+    For each data point, the Euclidean (l2) norm of the residual vector is computed.
+    A robust scale parameter ``sigma_hat`` is estimated from the residual distribution,
+    and the threshold parameter is set to ``delta = 1.345 * sigma_hat``. Points with
+    ``||r_i||_2 <= delta`` receive weight 1, while those above ``delta`` receive weight
+    ``delta / ||r_i||_2``.
 
-    This weighting scheme achieves high statistical efficiency under Gaussian noise
-    while maintaining robustness to outliers.
-
-    Reference
-    ---------
+    References
+    ----------
     Huber, P.J. (1964). Robust Estimation of a Location Parameter.
     The Annals of Mathematical Statistics, 35(1), 73-101.
     https://doi.org/10.1214/aoms/1177703732
 
-    Fox, J., Weisberg, 2013.
-    Robust Regrssion.
-    http://users.stat.umn.edu/~sandy/courses/8053/handouts/robust.pdf
+    Chen, Y., Mairal, J., Harchaoui, Z. (2014).
+    Fast and Robust Archetypal Analysis for Representation Learning.
+    IEEE Conference on Computer Vision and Pattern Recognition (CVPR), 1478-1485.
+    https://doi.org/10.1109/CVPR.2014.192
 
     Parameters
     ----------
     R : np.ndarray
         Residual matrix of shape (n_samples, n_features), where each row corresponds
         to the residual vector of a data point.
+    epsilon : float, default ``1e-6``
+        Minimum scale floor to prevent division by zero on exact zero-residual fits.
+    return_loss : bool, default ``False``
+        If ``True``, also return the associated Huber M-estimator objective value.
 
     Returns
     -------
-    W : np.ndarray
-        Weight vector of shape (n_samples,), with values in (0, 1].
-        Weights decrease with increasing residual magnitude beyond the threshold δ.
+    W : np.ndarray or tuple[np.ndarray, float]
+        Weight vector of shape (n_samples,) with values in (0, 1], and optionally
+        the scalar M-estimator loss when ``return_loss=True``.
     """
-    epsilon = 0.1
-
     l2_norm = np.sqrt(np.sum(np.square(R), axis=1))
-    selection_vec = l2_norm > epsilon
-    if np.sum(selection_vec) > 0:
-        sigma_hat = np.median(l2_norm[l2_norm > epsilon]) / 0.6745  # Consistent estimator for Gaussian noise
-    else:
-        sigma_hat = np.median(l2_norm) / 0.6745  # Consistent estimator for Gaussian noise
+    s = (
+        _estimate_residual_scale(l2_norm, epsilon=epsilon)
+        if scale is None
+        else max(float(scale), float(epsilon), 1e-12)
+    )
+    sigma_hat = s / 0.6745
     delta = 1.345 * sigma_hat
     W = np.ones_like(l2_norm)
-    mask = l2_norm > delta
-    W[mask] = delta / l2_norm[mask]
-    return W
+    outlier_mask = l2_norm > delta
+    W[outlier_mask] = delta / l2_norm[outlier_mask]
+    if not return_loss:
+        return W
+    r64 = l2_norm.astype(np.float64)
+    loss_vec = np.where(outlier_mask, 2.0 * delta * r64 - delta * delta, r64 * r64)
+    return W, float(np.sum(loss_vec))

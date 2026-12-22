@@ -418,7 +418,7 @@ def plot_bootstrap_2D(
             alpha=contours_alpha,
         )
 
-    if cfg.n_archetypes < len(DEFAULT_ARCHETYPE_COLORS):
+    if cfg.n_archetypes <= len(DEFAULT_ARCHETYPE_COLORS):
         p += pn.scale_color_manual(values=DEFAULT_ARCHETYPE_COLORS)
 
     return p
@@ -848,7 +848,7 @@ def plot_archetypes_2D(
 
     if dimensions is None:
         if len(cfg_dims) < 2:
-            raise ValueError("Need at least three dimensions available to plot in 2D.")
+            raise ValueError("Need at least two dimensions available to plot in 2D.")
         plot_dims = list(cfg_dims[:2])
     else:
         if len(dimensions) != 2:
@@ -1004,7 +1004,7 @@ def plot_archetypes_2D(
             size=12,
         )
 
-        if Z_full.shape[0] < len(DEFAULT_ARCHETYPE_COLORS):
+        if Z_full.shape[0] <= len(DEFAULT_ARCHETYPE_COLORS):
             p += pn.scale_color_manual(values=DEFAULT_ARCHETYPE_COLORS)
 
         p += pn.guides(color=False)
@@ -1305,16 +1305,27 @@ def barplot_functional_enrichment(top_features: dict, show: bool = True):
         A list of `plotnine.ggplot` objects, one for each archetype.
     """
     plots = []
-    # Loop through archetypes
-    for key in range(len(top_features)):
-        data = top_features[key]
+    # Loop through archetypes without mutating caller DataFrames
+    for key, raw_df in top_features.items():
+        data = raw_df.copy()
+        if key in data.columns:
+            score_col = key
+        elif str(key) in data.columns:
+            score_col = str(key)
+        elif f"act_{key}" in data.columns:
+            score_col = f"act_{key}"
+        else:
+            raise KeyError(
+                f"Could not locate enrichment score column for archetype '{key}' in columns {list(data.columns)}."
+            )
 
         # Order column
         data["Process"] = pd.Categorical(data["Process"], categories=data["Process"].tolist(), ordered=True)
+        data["_enrichment_score"] = pd.to_numeric(data[score_col], errors="raise")
 
         # Create plot
         plot = (
-            pn.ggplot(data, pn.aes(x="Process", y=str(key), fill=str(key)))
+            pn.ggplot(data, pn.aes(x="Process", y="_enrichment_score", fill="_enrichment_score"))
             + pn.geom_bar(stat="identity")
             + pn.labs(
                 title=f"Enrichment at archetype {key}",
@@ -1355,16 +1366,26 @@ def barplot_enrichment_comparison(specific_processes_arch: pd.DataFrame):
     plotnine.ggplot.ggplot
         A grouped bar plot visualizing the enrichment scores for the specified features across archetypes."
     """
-    # Subset the DataFrame to include only the specified features
+    # Subset the DataFrame to include only the archetype score columns (excluding act_* and pval_* metadata)
     process_order = specific_processes_arch.sort_values("specificity", ascending=False)["Process"].to_list()
-    arch_columns = specific_processes_arch.drop(columns=["Process", "specificity"]).columns.to_list()
-    plot_df = specific_processes_arch.drop(columns="specificity").melt(
+    arch_columns = [
+        col
+        for col in specific_processes_arch.columns
+        if col not in {"Process", "specificity"}
+        and not (isinstance(col, str) and (col.startswith("act_") or col.startswith("pval_")))
+    ]
+    plot_df = specific_processes_arch.melt(
         id_vars=["Process"], value_vars=arch_columns, var_name="Archetype", value_name="Enrichment"
     )
-    plot_df["Process"] = pd.Categorical(plot_df["Process"], categories=process_order)
+    plot_df["Archetype"] = pd.Categorical(
+        [str(a) for a in plot_df["Archetype"]],
+        categories=[str(c) for c in arch_columns],
+        ordered=True,
+    )
+    plot_df["Process"] = pd.Categorical(plot_df["Process"], categories=process_order, ordered=True)
 
     plot = (
-        pn.ggplot(plot_df, pn.aes(x="Process", y="Enrichment", fill="factor(Archetype)"))
+        pn.ggplot(plot_df, pn.aes(x="Process", y="Enrichment", fill="Archetype"))
         + pn.geom_bar(stat="identity", position=pn.position_dodge())
         + pn.theme_matplotlib()
         + pn.scale_fill_brewer(type="qual", palette="Dark2")

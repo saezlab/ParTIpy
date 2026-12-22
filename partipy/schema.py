@@ -100,8 +100,8 @@ class ArchetypeConfig(BaseModel):
     weight: WEIGHT_ALGS_TYPES = DEFAULT_WEIGHT
 
     # early stopping
-    max_iter: int = Field(DEFAULT_MAX_ITER, ge=MIN_ITERATIONS)
-    rel_tol: float = Field(DEFAULT_REL_TOL, gt=0.0, lt=1.0)
+    max_iter: int = Field(default=DEFAULT_MAX_ITER, ge=MIN_ITERATIONS)
+    rel_tol: float = Field(default=DEFAULT_REL_TOL, gt=0.0, lt=1.0)
     early_stopping: bool = True
 
     # coreset control
@@ -110,13 +110,13 @@ class ArchetypeConfig(BaseModel):
     coreset_size: int | None = Field(default=None, ge=1)
 
     # objective relaxation
-    delta: float = Field(0.0, ge=0.0)
+    delta: float = Field(default=0.0, ge=0.0)
 
     # misc
     seed: int = DEFAULT_SEED
 
     # free-form optimizer kwargs (validated + frozen)
-    optim_kwargs: Mapping[str, Any] = Field(default_factory=dict)
+    optim_kwargs: Mapping[str, Any] = Field(default_factory=dict, validate_default=True)
 
     @field_validator("optim", mode="before")
     @classmethod
@@ -133,10 +133,8 @@ class ArchetypeConfig(BaseModel):
         # Exclusivity: at most one of fraction/size
         if self.coreset_fraction is not None and self.coreset_size is not None:
             raise ValueError("Set either `coreset_fraction` or `coreset_size` (not both).")
-        else:
-            # If algorithm is set, require exactly one of fraction/size
-            if (self.coreset_fraction is None) == (self.coreset_size is None):
-                raise ValueError("With a coreset algorithm, set exactly one of fraction or size.")
+        if self.coreset_algorithm is not None and (self.coreset_fraction is None) == (self.coreset_size is None):
+            raise ValueError("With a coreset algorithm, set exactly one of fraction or size.")
         return self
 
     def _signature(self, *, ignore_fields: Iterable[str] = ("n_archetypes",)) -> tuple[tuple[str, Any], ...]:
