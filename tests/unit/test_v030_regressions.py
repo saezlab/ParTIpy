@@ -1105,3 +1105,251 @@ def test_v031_zero_alloc_sufficient_stats_parity() -> None:
     X_ex = A_ex @ Z_ex
     b_st_ex = _compute_B_sufficient_stats_f64(A_ex, X_ex)
     assert _eval_rss_from_b_stats(Z_ex, X_ex, A_ex, b_st_ex) == 0.0
+
+
+@pytest.mark.github_actions
+def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> None:
+    """Verify parallel PCHA A & B kernels match serial kernels closely, deterministic across thread counts, and safe across Python threads."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    import numba
+    from partipy._threading import _can_use_numba_parallel, _capped_threadpool_limits
+    from partipy.optim import (
+        _center_XZ_stats_for_simplex_A,
+        _centered_mean_sq_f64,
+        _compute_A_projected_gradients_jit,
+        _compute_A_projected_gradients_parallel_jit,
+        _compute_B_projected_gradients_core_jit,
+        _compute_B_projected_gradients_parallel_jit,
+        _compute_B_sufficient_stats_f64,
+    )
+
+    X, _, _ = pt.simulate_archetypes(n_samples=9_000, n_archetypes=5, n_dimensions=8, noise_std=0.05, seed=21)
+    X32 = np.ascontiguousarray(X, dtype=np.float32)
+    A0 = _init_A(9_000, 5, seed=21)
+    Z0 = np.ascontiguousarray(X32[:5], dtype=np.float32)
+    B0 = np.zeros((5, 9_000), dtype=np.float32)
+    for k in range(5):
+        B0[k, k] = 1.0
+
+    XZT64, ZZT64, norm_X_sq = _center_XZ_stats_for_simplex_A(X32, Z0)
+    with _capped_threadpool_limits(2):
+        A_ser = _compute_A_projected_gradients_jit(
+            XZT64, ZZT64, norm_X_sq, A0, np.int32(30), np.int32(20), np.float32(0.0), np.float32(1e-4)
+        )
+        A_par2 = _compute_A_projected_gradients_parallel_jit(
+            XZT64, ZZT64, norm_X_sq, A0, np.int32(30), np.int32(20), np.float32(0.0), np.float32(1e-4)
+        )
+    with _capped_threadpool_limits(4):
+        A_par4 = _compute_A_projected_gradients_parallel_jit(
+            XZT64, ZZT64, norm_X_sq, A0, np.int32(30), np.int32(20), np.float32(0.0), np.float32(1e-4)
+        )
+    np.testing.assert_allclose(A_par2, A_par4, rtol=1e-6, atol=1e-6)
+    rss_a_ser = float(_compute_RSS_AZ(X32, A_ser, Z0))
+    rss_a_par = float(_compute_RSS_AZ(X32, A_par4, Z0))
+    assert rss_a_par == pytest.approx(rss_a_ser, rel=1e-5)
+
+    AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A_ser, X32)
+    x_var = _centered_mean_sq_f64(X32)
+    obs_nd = np.float32(X32.size)
+    with _capped_threadpool_limits(4):
+        B_ser = _compute_B_projected_gradients_core_jit(
+            X32,
+            x_var,
+            AT_A64,
+            AT_WX64,
+            norm_WX_sq,
+            obs_nd,
+            B0,
+            np.int32(25),
+            np.int32(20),
+            np.float32(1e-35),
+            np.float32(0.0),
+            np.float32(1e-4),
+        )
+        B_par = _compute_B_projected_gradients_parallel_jit(
+            X32,
+            x_var,
+            AT_A64,
+            AT_WX64,
+            norm_WX_sq,
+            obs_nd,
+            B0,
+            np.int32(25),
+            np.int32(20),
+            np.float32(1e-35),
+            np.float32(0.0),
+            np.float32(1e-4),
+        )
+    np.testing.assert_allclose(B_par.sum(axis=1), 1.0, atol=1e-5)
+    assert float(B_par.min()) >= 0.0
+    rss_b_ser = float(_compute_RSS_AZ(X32, A_ser, B_ser @ X32))
+    rss_b_par = float(_compute_RSS_AZ(X32, A_ser, B_par @ X32))
+    assert rss_b_par == pytest.approx(rss_b_ser, rel=1e-4)
+
+    # Gate checks: below threshold or 1 thread -> False
+    with _capped_threadpool_limits(1):
+        assert not _can_use_numba_parallel(20_000, min_work=8192)
+    with _capped_threadpool_limits(4):
+        assert not _can_use_numba_parallel(4_000, min_work=8192)
+        if int(numba.get_num_threads()) > 1:
+            assert _can_use_numba_parallel(9_000, min_work=8192)
+
+    # Medium #4: Exact thread-count (1 vs 2 vs 4) and n_jobs (1 vs 2) determinism for PCHA at N >= 8,192
+    with _capped_threadpool_limits(1):
+        m_t1 = pt.AA(n_archetypes=4, optim="projected_gradients", max_iter=35, seed=0).fit(X32)
+    with _capped_threadpool_limits(2):
+        m_t2 = pt.AA(n_archetypes=4, optim="projected_gradients", max_iter=35, seed=0).fit(X32)
+    with _capped_threadpool_limits(4):
+        m_t4 = pt.AA(n_archetypes=4, optim="projected_gradients", max_iter=35, seed=0).fit(X32)
+    np.testing.assert_array_equal(m_t1.Z, m_t2.Z)
+    np.testing.assert_array_equal(m_t1.Z, m_t4.Z)
+    assert m_t1.varexpl == m_t4.varexpl
+
+    ad_9k = anndata.AnnData(X=X32)
+    ad_9k.obsm["X_pca"] = X32
+    pt.set_obsm(ad_9k, obsm_key="X_pca", n_dimensions=8)
+    pt.compute_archetypes(ad_9k, n_archetypes=4, n_restarts=2, max_iter=25, seed=42, n_jobs=1)
+    z_nj1 = pt.get_aa_result(ad_9k, n_archetypes=4)["Z"].copy()
+    pt.compute_archetypes(
+        ad_9k,
+        n_archetypes=4,
+        n_restarts=2,
+        max_iter=25,
+        seed=42,
+        n_jobs=2,
+        force_recompute=True,
+    )
+    z_nj2 = pt.get_aa_result(ad_9k, n_archetypes=4)["Z"].copy()
+    np.testing.assert_array_equal(z_nj1, z_nj2)
+
+    # Concurrent multi-thread AA.fit & AA.transform across Python ThreadPoolExecutor workers
+    def _worker_fit_transform(seed_i: int) -> float:
+        m = pt.AA(n_archetypes=4, optim="projected_gradients", max_iter=25, seed=seed_i).fit(X32)
+        A_q = m.transform(X32[:500])
+        np.testing.assert_allclose(A_q.sum(axis=1), 1.0, atol=1e-5)
+        return float(m.varexpl)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        ves = list(pool.map(_worker_fit_transform, [0, 1, 2]))
+    assert all(ve > 0.85 for ve in ves)
+
+    # Ensure serial and parallel @jit(cache=True) dispatchers never share the same .nbi disk cache index
+    from partipy.optim import (
+        _compute_A_active_set_jit,
+        _compute_A_active_set_serial_jit,
+        _project_grad_A_inplace,
+        _project_grad_A_inplace_parallel,
+        _step_and_normalize_rows_into,
+        _step_and_normalize_rows_into_parallel,
+    )
+
+    for ser_fn, par_fn in (
+        (_step_and_normalize_rows_into, _step_and_normalize_rows_into_parallel),
+        (_project_grad_A_inplace, _project_grad_A_inplace_parallel),
+        (_compute_A_active_set_serial_jit, _compute_A_active_set_jit),
+    ):
+        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name
+        assert not ser_fn.targetoptions.get("parallel", False)
+        assert par_fn.targetoptions.get("parallel", False)
+
+    # M1: Outer user threadpool_limits(limits=1) is honored, AND fresh-process small fit never leaks lowered OpenMP limits
+    import os
+    import subprocess
+    import sys
+
+    from threadpoolctl import threadpool_info, threadpool_limits
+
+    if threadpool_info():
+        with threadpool_limits(limits=1):
+            with _capped_threadpool_limits(4):
+                assert int(numba.get_num_threads()) == 1
+                assert not _can_use_numba_parallel(20_000, min_work=8192)
+
+    fresh_m1_probe = (
+        "import numba, numpy as np, partipy as pt\n"
+        "from threadpoolctl import threadpool_info\n"
+        "nb0 = int(numba.get_num_threads())\n"
+        "blas0 = [(i.get('filepath'), int(i.get('num_threads', 1))) for i in threadpool_info()]\n"
+        "X = np.random.default_rng(0).normal(size=(9000, 5)).astype('f4')\n"
+        "pt.AA(3, max_iter=20).fit(X)\n"
+        "nb1 = int(numba.get_num_threads())\n"
+        "blas1 = [(i.get('filepath'), int(i.get('num_threads', 1))) for i in threadpool_info()]\n"
+        "assert nb1 == nb0, f'Numba leaked: {nb0} -> {nb1}'\n"
+        "assert blas1 == blas0, f'BLAS/OpenMP leaked: {blas0} -> {blas1}'\n"
+    )
+    assert subprocess.run([sys.executable, "-c", fresh_m1_probe], timeout=30, check=False).returncode == 0
+
+    # M2: Overlapping concurrent _capped_threadpool_limits never skip per-thread Numba caps or leak on either thread
+    import threading
+    import time
+
+    base_nb = int(numba.get_num_threads())
+    base_blas = [int(info.get("num_threads", 1)) for info in threadpool_info()]
+    for c_pair in ((2, 2), (2, 4)):
+        for _ in range(5):
+            b_enter = threading.Barrier(2)
+            b_stagger = threading.Event()
+
+            def _cap_worker(
+                idx: int,
+                c_lim: int,
+                be: threading.Barrier = b_enter,
+                ev: threading.Event = b_stagger,
+            ) -> tuple[int, int, int]:
+                w_base = int(numba.get_num_threads())
+                expected_in = min(w_base, c_lim)
+                with _capped_threadpool_limits(c_lim):
+                    w_inside = int(numba.get_num_threads())
+                    be.wait(timeout=5.0)
+                    if idx == 1:
+                        ev.wait(timeout=5.0)
+                w_after = int(numba.get_num_threads())
+                if idx == 0:
+                    ev.set()
+                assert w_inside == expected_in
+                assert w_after == w_base
+                return w_base, w_inside, w_after
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(_cap_worker, 0, c_pair[0])
+                f2 = pool.submit(_cap_worker, 1, c_pair[1])
+                f1.result()
+                f2.result()
+            assert int(numba.get_num_threads()) == base_nb
+            assert [int(info.get("num_threads", 1)) for info in threadpool_info()] == base_blas
+
+    # M3: Small-query AA.transform skips threadpool_info() overhead (< 1.0 ms median on N=1)
+    m_fast_t = pt.AA(n_archetypes=4, optim="projected_gradients", max_iter=20, seed=0).fit(X32[:500])
+    _ = m_fast_t.transform(X32[:1])
+    t_samples = []
+    for _ in range(15):
+        t0 = time.perf_counter()
+        _ = m_fast_t.transform(X32[:1])
+        t_samples.append(time.perf_counter() - t0)
+    assert float(np.median(t_samples)) < 1.0e-3
+
+    # H1 & H2: POSIX os.fork() child after parallel parent AA.fit does not hang or crash (including D=1 at N=60,000 and hull pruning)
+    if hasattr(os, "fork"):
+        fork_probe = (
+            "import os, numpy as np, partipy as pt\n"
+            "from partipy.paretoti import _prune_interior_points_exact\n"
+            "X = np.random.default_rng(0).normal(size=(9000, 6)).astype('f4')\n"
+            "X1d = np.random.default_rng(0).normal(size=(60000, 1)).astype('f4')\n"
+            "pt.AA(3, optim='projected_gradients', max_iter=20).fit(X)\n"
+            "pt.AA(3, optim='active_set', max_iter=20).fit(X)\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    m1 = pt.AA(3, optim='projected_gradients', max_iter=20).fit(X)\n"
+            "    m2 = pt.AA(3, optim='active_set', max_iter=20).fit(X)\n"
+            "    m1d_p = pt.AA(2, optim='projected_gradients', max_iter=3).fit(X1d)\n"
+            "    m1d_f = pt.AA(2, optim='frank_wolfe', max_iter=3).fit(X1d)\n"
+            "    m1d_a = pt.AA(2, optim='active_set', max_iter=3).fit(X1d)\n"
+            "    pr = _prune_interior_points_exact(X[:1000, :3].astype('f8'))\n"
+            "    ok = all(np.isfinite(m.RSS) for m in (m1, m2, m1d_p, m1d_f, m1d_a)) and pr.shape[0] > 0\n"
+            "    os._exit(0 if ok else 2)\n"
+            "_, st = os.waitpid(pid, 0)\n"
+            "raise SystemExit(0 if (os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0) else 1)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", fork_probe], timeout=45, check=False)
+        assert proc.returncode == 0
