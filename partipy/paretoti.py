@@ -270,11 +270,12 @@ def compute_selection_metrics(
     coreset_size: None | int = None,
     delta: float = 0.0,
     seed: int = 42,
-    n_jobs: int = -1,
     save_to_anndata: bool = True,
     return_result: bool = False,
     verbose: bool = False,
     force_recompute: bool = False,
+    *,
+    n_jobs: int = -1,
     **optim_kwargs,
 ) -> None | pd.DataFrame:
     """
@@ -443,10 +444,10 @@ def compute_selection_metrics(
                 cached_df = candidate
 
         if cached_df is None:
-            A, _B, Z, rss_trace, varexpl = _compute_best_result(n_archetypes=n_archetypes)
-            rss_arr = np.asarray(rss_trace, dtype=np.float64).reshape(-1)
-            rss_full = float(rss_arr[-1])
-            X_tilde = A @ Z
+            A, _B, Z, _rss_trace, varexpl = _compute_best_result(n_archetypes=n_archetypes)
+            X_tilde = np.asarray(A, dtype=np.float64) @ np.asarray(Z, dtype=np.float64)
+            diff_raw = np.asarray(X, dtype=np.float64) - X_tilde
+            rss_full = float(np.sum(diff_raw * diff_raw))
             ic = float(compute_IC(X=X, X_tilde=X_tilde, n_archetypes=n_archetypes))
 
             record = {
@@ -884,19 +885,20 @@ def _prune_interior_points_exact(points: np.ndarray, *, min_points_for_pruning: 
         if len(v_indices) != dim + 1:
             continue
 
-        # Edge matrix T has columns (v_j - v_0); solve barycentric coordinates for currently kept points
+        # Edge matrix T has columns (v_j - v_0); solve barycentric coordinates only when well-conditioned
         T = (pts64[v_indices[1:]] - v0).T  # (dim, dim)
-        if abs(float(np.linalg.det(T))) <= 1e-12:
+        cond_T = float(np.linalg.cond(T))
+        if not np.isfinite(cond_T) or cond_T >= 1e8:
             continue
         try:
-            inv_T_T = np.linalg.inv(T).T
+            rel_pts = pts64[active_indices] - v0
+            bary_rest = np.linalg.solve(T, rel_pts.T).T
         except np.linalg.LinAlgError:
             continue
 
-        rel_pts = pts64[active_indices] - v0
-        bary_rest = rel_pts @ inv_T_T
+        margin = max(1e-6, 64.0 * float(np.finfo(np.float64).eps) * cond_T * float(dim))
         bary_0 = 1.0 - np.sum(bary_rest, axis=1)
-        strictly_interior = (bary_0 > 1e-7) & np.all(bary_rest > 1e-7, axis=1)
+        strictly_interior = (bary_0 > margin) & np.all(bary_rest > margin, axis=1)
         # Never drop the anchor vertices themselves
         keep_mask[active_indices[strictly_interior]] = False
         keep_mask[v_indices] = True
@@ -1007,8 +1009,10 @@ def compute_t_ratio(
 
     config, payload = _resolve_aa_result(adata, result_filters=result_filters)
 
-    obsm_key = adata.uns["AA_config"]["obsm_key"]
-    n_dimensions = adata.uns["AA_config"]["n_dimensions"]
+    obsm_key = config.obsm_key
+    n_dimensions = list(config.n_dimensions)
+    if obsm_key not in adata.obsm:
+        raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
     X = adata.obsm[obsm_key][:, n_dimensions]
 
     Z = payload["Z"]
@@ -1076,15 +1080,25 @@ def t_ratio_significance(
     assert t_ratio is not None
 
     config, payload = _resolve_aa_result(adata, result_filters=result_filters)
-    obsm_key = adata.uns["AA_config"]["obsm_key"]
-    n_dimensions = adata.uns["AA_config"]["n_dimensions"]
+    obsm_key = config.obsm_key
+    n_dimensions = list(config.n_dimensions)
+    if obsm_key not in adata.obsm:
+        raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
     X = adata.obsm[obsm_key][:, n_dimensions]
 
-    rss_trace = payload.get("RSS")
-    if rss_trace is None:
-        raise ValueError("Selected AA result does not contain 'RSS' trace.")
-    rss_arr = np.asarray(rss_trace, dtype=np.float64).reshape(-1)
-    rss = float(rss_arr[-1])
+    rss_full_val = payload.get("RSS_full")
+    if rss_full_val is not None:
+        rss = float(rss_full_val)
+    elif payload.get("A") is not None and payload.get("Z") is not None:
+        diff_obs = np.asarray(X, dtype=np.float64) - (
+            np.asarray(payload["A"], dtype=np.float64) @ np.asarray(payload["Z"], dtype=np.float64)
+        )
+        rss = float(np.sum(diff_obs * diff_obs))
+    else:
+        rss_trace = payload.get("RSS")
+        if rss_trace is None:
+            raise ValueError("Selected AA result does not contain 'RSS_full', ('A', 'Z'), or 'RSS'.")
+        rss = float(np.asarray(rss_trace, dtype=np.float64).reshape(-1)[-1])
 
     _n_samples, n_features = X.shape
 

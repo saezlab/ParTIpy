@@ -57,21 +57,18 @@ def _mwu_asymptotic_stat_pval(
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _welch_t_stat_df(
-    sum0: float,
-    sum_sq0: float,
+    mean0: float,
+    ssd0: float,
     n0: int,
-    sum1: float,
-    sum_sq1: float,
+    mean1: float,
+    ssd1: float,
     n1: int,
 ) -> tuple[float, float]:
-    """Match scipy.stats.ttest_ind(..., equal_var=False) statistic and Welch-Satterthwaite df."""
+    """Match scipy.stats.ttest_ind(..., equal_var=False) using centered sums of squared deviations."""
     n0_f = float(n0)
     n1_f = float(n1)
-    mean0 = sum0 / n0_f
-    mean1 = sum1 / n1_f
-
-    v0 = (sum_sq0 - n0_f * mean0 * mean0) / (n0_f - 1.0)
-    v1 = (sum_sq1 - n1_f * mean1 * mean1) / (n1_f - 1.0)
+    v0 = ssd0 / (n0_f - 1.0)
+    v1 = ssd1 / (n1_f - 1.0)
     if v0 < 0.0:
         v0 = 0.0
     if v1 < 0.0:
@@ -203,6 +200,7 @@ def _compute_gene_enrichment_csc_jit(
     bin_pos_cnt = np.empty(n_bins, dtype=np.int64)
     bin_sums = np.empty(n_bins, dtype=np.float64)
     binned_stats = np.empty(n_bins, dtype=np.float64)
+    seen_col = np.full(n_cells, -1, dtype=np.int32)
 
     for g in range(n_genes):
         start = int(indptr[g])
@@ -233,28 +231,33 @@ def _compute_gene_enrichment_csc_jit(
                     out_pval_or_df[out_idx] = 1.0
             continue
 
-        col_slice = data[start:end]
-        has_nan = False
-        for p in range(nnz):
-            if math.isnan(float(col_slice[p])):
-                has_nan = True
-                break
-        if has_nan:
+        # Guard buffer capacity, row bounds, duplicate row entries, and any non-finite values (NaN / +-Inf)
+        needs_fallback = nnz < 0 or nnz > n_cells
+        if not needs_fallback:
+            for p in range(nnz):
+                v_chk = float(data[start + p])
+                r_chk = int(indices[start + p])
+                if (not math.isfinite(v_chk)) or r_chk < 0 or r_chk >= n_cells or seen_col[r_chk] == g:
+                    needs_fallback = True
+                    break
+                seen_col[r_chk] = g
+        if needs_fallback:
             nan_genes[g] = 1
+            for k in range(n_archetypes):
+                out_idx = k * n_genes + g
+                out_stat[out_idx] = 0.0
+                out_pval_or_df[out_idx] = 1.0
             continue
 
+        col_slice = data[start:end]
         order = np.argsort(col_slice)
         n_neg_tot = 0
         n_exp0_tot = 0
-        total_sum = 0.0
-        total_sum_sq = 0.0
         for t in range(nnz):
             p = start + int(order[t])
             v = float(data[p])
             sorted_vals[t] = v
             sorted_rows[t] = int(indices[p])
-            total_sum += v
-            total_sum_sq += v * v
             if v < 0.0:
                 n_neg_tot += 1
             elif v == 0.0:
@@ -318,7 +321,7 @@ def _compute_gene_enrichment_csc_jit(
 
             neg1_cnt = 0
             pos1_cnt = 0
-            sum_sq0 = 0.0
+            sum1 = 0.0
             delta_r0 = 0.0
 
             for t in range(nnz):
@@ -329,7 +332,6 @@ def _compute_gene_enrichment_csc_jit(
                 b = int(bin_ids[k, row])
                 bin_sums[b] += v
                 if b == 0:
-                    sum_sq0 += v * v
                     if use_wilcox:
                         delta_r0 += delta_ranks[t]
                     if v < 0.0:
@@ -339,6 +341,7 @@ def _compute_gene_enrichment_csc_jit(
                         bin_pos_buf[bin_pos_cnt[0]] = v
                         bin_pos_cnt[0] += 1
                 else:
+                    sum1 += v
                     if v < 0.0:
                         neg1_buf[neg1_cnt] = v
                         neg1_cnt += 1
@@ -355,10 +358,11 @@ def _compute_gene_enrichment_csc_jit(
                             bin_pos_cnt[b] += 1
 
             sum0 = bin_sums[0]
-            sum1 = total_sum - sum0
+            neg0_cnt = int(bin_neg_cnt[0])
+            pos0_cnt = int(bin_pos_cnt[0])
             mean0 = sum0 / float(n0)
             mean1 = sum1 / float(n1)
-            med0 = _sparse_median_slice(bin_neg_buf, 0, int(bin_neg_cnt[0]), bin_pos_buf, 0, int(bin_pos_cnt[0]), n0)
+            med0 = _sparse_median_slice(bin_neg_buf, 0, neg0_cnt, bin_pos_buf, 0, pos0_cnt, n0)
             med1 = _sparse_median_slice(neg1_buf, 0, neg1_cnt, pos1_buf, 0, pos1_cnt, n1)
 
             out_mean0[out_idx] = mean0
@@ -399,8 +403,23 @@ def _compute_gene_enrichment_csc_jit(
                 out_stat[out_idx] = st
                 out_pval_or_df[out_idx] = pv
             else:
-                sum_sq1 = total_sum_sq - sum_sq0
-                t_stat, df_val = _welch_t_stat_df(sum0, sum_sq0, n0, sum1, sum_sq1, n1)
+                ssd0 = float(n0 - neg0_cnt - pos0_cnt) * (mean0 * mean0)
+                for q in range(neg0_cnt):
+                    d0 = bin_neg_buf[q] - mean0
+                    ssd0 += d0 * d0
+                for q in range(pos0_cnt):
+                    d0 = bin_pos_buf[q] - mean0
+                    ssd0 += d0 * d0
+
+                ssd1 = float(n1 - neg1_cnt - pos1_cnt) * (mean1 * mean1)
+                for q in range(neg1_cnt):
+                    d1 = neg1_buf[q] - mean1
+                    ssd1 += d1 * d1
+                for q in range(pos1_cnt):
+                    d1 = pos1_buf[q] - mean1
+                    ssd1 += d1 * d1
+
+                t_stat, df_val = _welch_t_stat_df(mean0, ssd0, n0, mean1, ssd1, n1)
                 out_stat[out_idx] = t_stat
                 out_pval_or_df[out_idx] = df_val
 
@@ -484,18 +503,17 @@ def _compute_gene_enrichment_dense_jit(
 
     for g in range(n_genes):
         col = expr_f[:, g]
-        has_nan = False
-        total_sum = 0.0
-        total_sum_sq = 0.0
+        has_nonfinite = False
         for i in range(n_cells):
-            v = float(col[i])
-            if math.isnan(v):
-                has_nan = True
+            if not math.isfinite(float(col[i])):
+                has_nonfinite = True
                 break
-            total_sum += v
-            total_sum_sq += v * v
-        if has_nan:
+        if has_nonfinite:
             nan_genes[g] = 1
+            for k in range(n_archetypes):
+                out_idx = k * n_genes + g
+                out_stat[out_idx] = 0.0
+                out_pval_or_df[out_idx] = 1.0
             continue
 
         order = np.argsort(col)
@@ -531,7 +549,7 @@ def _compute_gene_enrichment_dense_jit(
                 bin_fill[b] = 0
 
             rest_cnt = 0
-            sum_sq0 = 0.0
+            sum1 = 0.0
             r0_sum = 0.0
 
             for t in range(n_cells):
@@ -540,12 +558,12 @@ def _compute_gene_enrichment_dense_jit(
                 b = int(bin_ids[k, row])
                 bin_sums[b] += v
                 if b == 0:
-                    sum_sq0 += v * v
                     if use_wilcox:
                         r0_sum += sorted_ranks[t]
                     bin_buf[bin_fill[0]] = v
                     bin_fill[0] += 1
                 else:
+                    sum1 += v
                     rest_buf[rest_cnt] = v
                     rest_cnt += 1
                     if need_all_bin_medians:
@@ -553,7 +571,6 @@ def _compute_gene_enrichment_dense_jit(
                         bin_fill[b] += 1
 
             sum0 = bin_sums[0]
-            sum1 = total_sum - sum0
             mean0 = sum0 / float(n0)
             mean1 = sum1 / float(n1)
             med0 = _sorted_median_slice(bin_buf, 0, n0)
@@ -587,8 +604,15 @@ def _compute_gene_enrichment_dense_jit(
                 out_stat[out_idx] = st
                 out_pval_or_df[out_idx] = pv
             else:
-                sum_sq1 = total_sum_sq - sum_sq0
-                t_stat, df_val = _welch_t_stat_df(sum0, sum_sq0, n0, sum1, sum_sq1, n1)
+                ssd0 = 0.0
+                for q in range(n0):
+                    d0 = bin_buf[q] - mean0
+                    ssd0 += d0 * d0
+                ssd1 = 0.0
+                for q in range(n1):
+                    d1 = rest_buf[q] - mean1
+                    ssd1 += d1 * d1
+                t_stat, df_val = _welch_t_stat_df(mean0, ssd0, n0, mean1, ssd1, n1)
                 out_stat[out_idx] = t_stat
                 out_pval_or_df[out_idx] = df_val
 
