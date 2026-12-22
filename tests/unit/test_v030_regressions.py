@@ -664,10 +664,13 @@ def test_active_set_kkt_optimality_and_anndata_pipeline() -> None:
     np.testing.assert_allclose(B1.sum(axis=1), 1.0, atol=1e-5)
     assert np.all(B1 >= 0.0)
 
-    # AnnData end-to-end integration via alias 'AS' and canonical 'active_set'
+    # AnnData end-to-end integration via alias 'AS' and canonical 'active_set' matches PCHA solution and <= RSS
     adata = anndata.AnnData(X=X.copy(), obsm={"X_pca": X.copy()})
     pt.set_obsm(adata, "X_pca", 5)
     pt.compute_archetypes(adata, n_archetypes=4, optim="AS", n_restarts=2, n_jobs=1, seed=17)
-    res = pt.get_aa_result(adata, n_archetypes=4, optim="active_set")
-    Z_fit = align_archetypes(Z_true, res["Z"])
-    assert float(np.max(compute_relative_rowwise_l2_distance(Z_true, Z_fit))) < 0.08
+    pt.compute_archetypes(adata, n_archetypes=4, optim="PCHA", n_restarts=2, n_jobs=1, seed=17)
+    res_as = pt.get_aa_result(adata, n_archetypes=4, optim="active_set")
+    res_pcha = pt.get_aa_result(adata, n_archetypes=4, optim="projected_gradients")
+    Z_as_vs_pcha = align_archetypes(res_pcha["Z"], res_as["Z"])
+    assert float(np.max(compute_relative_rowwise_l2_distance(res_pcha["Z"], Z_as_vs_pcha))) < 0.03
+    assert float(res_as["RSS"][-1]) <= float(res_pcha["RSS"][-1]) * 1.005
