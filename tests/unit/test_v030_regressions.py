@@ -448,3 +448,152 @@ def test_shuffled_pca_parallel_parity_and_capped_threadpool_limits() -> None:
         with _capped_threadpool_limits(4):
             for info in threadpool_info():
                 assert int(info["num_threads"]) <= 1
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize("test_kind", ["wilcox", "ttest"])
+@pytest.mark.parametrize("alternative", ["two-sided", "greater", "less"])
+@pytest.mark.parametrize("bin_stat", ["mean", "median"])
+def test_fast_jit_gene_enrichment_exact_scipy_parity_sparse_and_dense(
+    test_kind: str,
+    alternative: str,
+    bin_stat: str,
+) -> None:
+    from partipy.enrichment import (
+        _eval_single_gene_fallback,
+        compute_quantile_based_gene_enrichment,
+    )
+    from scipy import sparse as sp
+    from scipy.spatial.distance import cdist
+
+    rng = np.random.default_rng(2026)
+    n_cells, n_genes, n_pcs, k = 180, 24, 3, 3
+    X_pca, _, _ = simulate_archetypes(n_samples=n_cells, n_archetypes=k, n_dimensions=n_pcs, noise_std=0.05, seed=10)
+    # Build matrix with dense ties, negative values, explicit zeros, all-zero gene, and constant gene
+    expr_dense = rng.choice([-1.5, 0.0, 0.0, 0.0, 1.0, 2.5, 4.0], size=(n_cells, n_genes)).astype(np.float64)
+    expr_dense[:, 0] = 0.0  # all-zero gene
+    expr_dense[:, 1] = 2.0  # constant non-zero gene
+    expr_dense[0, 2] = 0.0
+    if test_kind == "ttest":
+        expr_dense[3, 4] = np.nan  # NaN fallback column
+    # Build CSR and explicitly retain a stored 0.0 at (0, 2) without changing matrix values
+    coo = sp.coo_matrix(expr_dense)
+    expr_csr = sp.csr_matrix(
+        (
+            np.append(coo.data, 0.0),
+            (np.append(coo.row, 0), np.append(coo.col, 2)),
+        ),
+        shape=expr_dense.shape,
+    )
+    expr_csr.sum_duplicates()
+    # Explicitly keep a stored zero in column 2 by setting first nonzero of col 2 (and matching dense) to 0.0
+    col2_rows = np.where(expr_dense[:, 2] != 0.0)[0]
+    if col2_rows.size > 0:
+        r_exp0 = int(col2_rows[0])
+        expr_dense[r_exp0, 2] = 0.0
+        expr_csr = sp.csr_matrix(expr_dense)
+        # Re-add explicit stored zero directly in CSR data array
+        r_other_nz = int(col2_rows[1]) if col2_rows.size > 1 else 0
+        expr_dense[r_other_nz, 2] = 0.0
+        for p in range(expr_csr.indptr[r_other_nz], expr_csr.indptr[r_other_nz + 1]):
+            if expr_csr.indices[p] == 2:
+                expr_csr.data[p] = 0.0
+    assert int(np.sum(expr_csr.data == 0.0)) >= 1
+
+    adata_dense = anndata.AnnData(X=expr_dense.copy(), obsm={"X_pca": X_pca.copy()})
+    adata_dense.var_names = [f"g_{i}" for i in range(n_genes)]
+    pt.set_obsm(adata_dense, "X_pca", n_pcs)
+    pt.compute_archetypes(adata_dense, n_archetypes=k, n_restarts=1, n_jobs=1, seed=10)
+
+    adata_sparse = adata_dense.copy()
+    adata_sparse.X = expr_csr
+
+    df_dense = compute_quantile_based_gene_enrichment(
+        adata_dense,
+        test=test_kind,  # type: ignore[arg-type]
+        alternative=alternative,  # type: ignore[arg-type]
+        max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
+    )
+    df_sparse = compute_quantile_based_gene_enrichment(
+        adata_sparse,
+        test=test_kind,  # type: ignore[arg-type]
+        alternative=alternative,  # type: ignore[arg-type]
+        max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
+    )
+    pd.testing.assert_frame_equal(df_dense, df_sparse, rtol=1e-11, atol=1e-12)
+
+    # Verify exact row-by-row parity against direct SciPy reference calls
+    Z = pt.get_aa_result(adata_dense, n_archetypes=k)["Z"]
+    dists = cdist(X_pca, Z)
+    for arch_idx in range(k):
+        r_vec = np.argsort(np.argsort(dists[:, arch_idx]))
+        bin_id = np.minimum((r_vec * 10) // n_cells, 9)
+        sub_df = df_dense[df_dense["arch_idx"] == arch_idx].reset_index(drop=True)
+        for g_idx in range(n_genes):
+            ref = _eval_single_gene_fallback(
+                gene_vec=expr_dense[:, g_idx],
+                bin_id=bin_id,
+                n_bins=10,
+                test=test_kind,  # type: ignore[arg-type]
+                alternative=alternative,  # type: ignore[arg-type]
+                require_max_in_bin0=True,
+                max_in_bin0_stat=bin_stat,  # type: ignore[arg-type]
+            )
+            row = sub_df.iloc[g_idx]
+            assert row["stat"] == pytest.approx(ref[0], rel=1e-11, abs=1e-11, nan_ok=True)
+            assert row["pval"] == pytest.approx(ref[1], rel=1e-10, abs=1e-11, nan_ok=True)
+            assert row["mean_diff"] == pytest.approx(ref[2], rel=1e-11, abs=1e-12, nan_ok=True)
+            assert row["median_diff"] == pytest.approx(ref[3], rel=1e-11, abs=1e-12, nan_ok=True)
+            assert bool(row["max_in_bin0"]) is bool(ref[8])
+
+
+@pytest.mark.github_actions
+def test_obs_enrichment_fdr_and_t_ratio_pruning_and_guardrail() -> None:
+    from partipy.enrichment import (
+        compute_quantile_based_categorical_enrichment,
+        compute_quantile_based_continuous_enrichment,
+    )
+    from partipy.paretoti import _prune_interior_points_exact
+    from scipy.spatial import ConvexHull
+
+    X_4d, _, _ = simulate_archetypes(n_samples=2500, n_archetypes=5, n_dimensions=4, noise_std=0.05, seed=44)
+    pruned_4d = _prune_interior_points_exact(X_4d)
+    assert pruned_4d.shape[0] < X_4d.shape[0]
+    assert ConvexHull(pruned_4d).volume == pytest.approx(ConvexHull(X_4d).volume, rel=1e-12)
+
+    adata = anndata.AnnData(X=np.zeros((250, 4)), obsm={"X_pca": X_4d[:250].copy()})
+    rng = np.random.default_rng(44)
+    adata.obs["s1"] = X_4d[:250, 0]
+    adata.obs["s2"] = rng.normal(size=250)
+    adata.obs["cat"] = pd.Categorical(np.where(X_4d[:250, 0] > 0.0, "hi", "lo"))
+    pt.set_obsm(adata, "X_pca", 4)
+    pt.compute_archetypes(adata, n_archetypes=4, n_restarts=1, n_jobs=1, seed=44)
+
+    for scope in ("per_archetype", "global", "none"):
+        cont_df = compute_quantile_based_continuous_enrichment(
+            adata,
+            colnames=["s1", "s2"],
+            p_adjust_scope=scope,  # type: ignore[arg-type]
+        )
+        cat_df = compute_quantile_based_categorical_enrichment(
+            adata,
+            colnames="cat",
+            min_category_count=10,
+            p_adjust_scope=scope,  # type: ignore[arg-type]
+        )
+        assert "pval_adj" in cont_df.columns
+        assert "pval_adj" in cat_df.columns
+        if scope == "none":
+            np.testing.assert_allclose(cont_df["pval_adj"], cont_df["pval"])
+            np.testing.assert_allclose(cat_df["pval_adj"], cat_df["pval"])
+
+    # High-dimensional t-ratio guardrail
+    X_10d, _, _ = simulate_archetypes(n_samples=160, n_archetypes=10, n_dimensions=10, noise_std=0.05, seed=10)
+    adata_hi = anndata.AnnData(X=np.zeros((160, 2)), obsm={"X_pca": X_10d})
+    pt.set_obsm(adata_hi, "X_pca", 10)
+    pt.compute_archetypes(adata_hi, n_archetypes=10, n_restarts=1, n_jobs=1, seed=10)
+    with pytest.raises(ValueError, match="max_hull_dim"):
+        pt.compute_t_ratio(adata_hi, return_result=True)
+    # Can override with max_hull_dim=10 or None on a smaller 4D case
+    tr_ok = pt.compute_t_ratio(adata, max_hull_dim=4, return_result=True)
+    assert tr_ok is not None and tr_ok > 0.0

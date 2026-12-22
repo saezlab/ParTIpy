@@ -1,5 +1,6 @@
 """Functions to calculate which features (e.g. genes or covariates) are enriched at each archetype."""
 
+import warnings
 from collections.abc import Mapping
 from typing import Any, Literal
 
@@ -8,9 +9,11 @@ import numpy as np
 import pandas as pd
 from scipy import sparse as sp
 from scipy.spatial.distance import cdist
+from scipy.special import stdtr
 from scipy.stats import hypergeom, mannwhitneyu, ttest_ind
 from statsmodels.stats.multitest import multipletests
 
+from ._enrichment_jit import _compute_gene_enrichment_csc_jit, _compute_gene_enrichment_dense_jit
 from .io import ensure_archetype_config_keys
 from .paretoti import _resolve_aa_result, _validate_aa_config, _validate_aa_results, get_aa_cell_weights
 
@@ -387,6 +390,108 @@ def compute_meta_enrichment(
     return weighted_meta_df
 
 
+def _apply_multiple_testing_correction(
+    enrichment_df: pd.DataFrame,
+    *,
+    alpha: float,
+    p_adjust_scope: Literal["global", "per_archetype", "none"],
+) -> None:
+    if enrichment_df.empty:
+        enrichment_df["pval_adj"] = pd.Series(dtype=float)
+        enrichment_df["signif"] = pd.Series(dtype=bool)
+        return
+
+    if p_adjust_scope == "global":
+        _, pval_adj, _, _ = multipletests(enrichment_df["pval"].to_numpy(dtype=float), alpha=alpha, method="fdr_bh")
+        enrichment_df["pval_adj"] = pval_adj
+        enrichment_df["signif"] = enrichment_df["pval_adj"] <= alpha
+    elif p_adjust_scope == "per_archetype":
+        pval_vals = enrichment_df["pval"].to_numpy(dtype=float)
+        pval_adj_all = np.full(len(enrichment_df), np.nan, dtype=float)
+        for _arch_idx, idx in enrichment_df.groupby("arch_idx").groups.items():
+            idx_arr = np.asarray(list(idx), dtype=int)
+            _, pval_adj_grp, _, _ = multipletests(pval_vals[idx_arr], alpha=alpha, method="fdr_bh")
+            pval_adj_all[idx_arr] = pval_adj_grp
+        enrichment_df["pval_adj"] = pval_adj_all
+        enrichment_df["signif"] = enrichment_df["pval_adj"] <= alpha
+    elif p_adjust_scope == "none":
+        enrichment_df["pval_adj"] = enrichment_df["pval"].to_numpy(dtype=float)
+        enrichment_df["signif"] = enrichment_df["pval"] <= alpha
+    else:
+        raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
+
+
+def _welch_pvalues_from_t_and_df(
+    t_stats: np.ndarray,
+    dfs: np.ndarray,
+    alternative: Literal["two-sided", "greater", "less"],
+) -> np.ndarray:
+    pvals = np.full(t_stats.shape, np.nan, dtype=np.float64)
+    valid = ~np.isnan(t_stats)
+    if not np.any(valid):
+        return pvals
+    t_v = t_stats[valid]
+    df_v = dfs[valid]
+    if alternative == "two-sided":
+        pv = np.minimum(2.0 * stdtr(df_v, -np.abs(t_v)), 1.0)
+    elif alternative == "greater":
+        pv = stdtr(df_v, -t_v)
+    else:
+        pv = stdtr(df_v, t_v)
+    pvals[valid] = np.clip(pv, 0.0, 1.0)
+    return pvals
+
+
+def _eval_single_gene_fallback(
+    gene_vec: np.ndarray,
+    bin_id: np.ndarray,
+    n_bins: int,
+    test: Literal["ttest", "wilcox"],
+    alternative: Literal["two-sided", "greater", "less"],
+    require_max_in_bin0: bool,
+    max_in_bin0_stat: Literal["mean", "median"],
+) -> tuple[float, float, float, float, float, float, float, float, bool]:
+    mask0 = bin_id == 0
+    x0, x1 = gene_vec[mask0], gene_vec[~mask0]
+    mean0, mean1 = float(np.mean(x0)), float(np.mean(x1))
+    median0, median1 = float(np.median(x0)), float(np.median(x1))
+    mean_diff = mean0 - mean1
+    median_diff = median0 - median1
+
+    max_in_bin0 = True
+    if require_max_in_bin0:
+        binned_stats = np.empty(n_bins, dtype=float)
+        for b in range(n_bins):
+            xb = gene_vec[bin_id == b]
+            if xb.size:
+                binned_stats[b] = float(np.mean(xb)) if max_in_bin0_stat == "mean" else float(np.median(xb))
+            else:
+                binned_stats[b] = -np.inf
+        max_val = np.nanmax(binned_stats)
+        is_max = binned_stats == max_val
+        max_in_bin0 = bool(is_max[0] and np.sum(is_max) == 1)
+
+    if test == "ttest":
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            stat_res, pval_res = ttest_ind(a=x0, b=x1, equal_var=False, alternative=alternative, nan_policy="omit")
+    elif test == "wilcox":
+        stat_res, pval_res = mannwhitneyu(x=x0, y=x1, alternative=alternative, method="auto")
+    else:
+        raise ValueError(f"{test} not supported")
+    return (
+        float(stat_res),
+        float(pval_res),
+        mean_diff,
+        median_diff,
+        mean0,
+        mean1,
+        median0,
+        median1,
+        max_in_bin0,
+    )
+
+
 def compute_quantile_based_gene_enrichment(
     adata: anndata.AnnData,
     result_filters: Mapping[str, Any] | None = None,
@@ -395,7 +500,7 @@ def compute_quantile_based_gene_enrichment(
     test: Literal["ttest", "wilcox"] = "wilcox",
     *,
     alpha: float = 0.10,
-    p_adjust_scope: Literal["global", "per_archetype"] = "per_archetype",
+    p_adjust_scope: Literal["global", "per_archetype", "none"] = "per_archetype",
     alternative: Literal["two-sided", "greater", "less"] = "two-sided",
     require_max_in_bin0: bool = True,
     max_in_bin0_stat: Literal["mean", "median"] = "mean",
@@ -448,6 +553,12 @@ def compute_quantile_based_gene_enrichment(
     if max_in_bin0_stat not in ("mean", "median"):
         raise ValueError(f"Unsupported max_in_bin0_stat: {max_in_bin0_stat}")
 
+    if test not in ("ttest", "wilcox"):
+        raise ValueError(f"{test} not supported")
+
+    if p_adjust_scope not in ("global", "per_archetype", "none"):
+        raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
+
     config, payload = _resolve_aa_result(adata, result_filters=result_filters)
 
     obsm_key = config.obsm_key
@@ -468,145 +579,193 @@ def compute_quantile_based_gene_enrichment(
     # distances: (n_cells, n_archetypes)
     euclidean_dist = cdist(X, Z)
 
-    enrichment_rows: list[dict[str, Any]] = []
-
     n_cells = adata.n_obs
-    gene_names = list(adata.var.index)
+    gene_names = np.asarray(adata.var.index)
+    n_genes = len(gene_names)
     n_archetypes = Z.shape[0]
 
     if verbose:
         print(
             "Running quantile-based gene enrichment with "
-            f"n_cells={n_cells}, n_genes={len(gene_names)}, n_archetypes={n_archetypes}, "
+            f"n_cells={n_cells}, n_genes={n_genes}, n_archetypes={n_archetypes}, "
             f"n_bins={n_bins}, test='{test}', p_adjust_scope='{p_adjust_scope}', layer='{layer}'."
         )
 
+    bin_ids = np.empty((n_archetypes, n_cells), dtype=np.int32)
+    bin_counts = np.empty((n_archetypes, n_bins), dtype=np.int64)
+    min_group_size = n_cells
     for archetype_index in range(n_archetypes):
         if verbose:
             print(f"Processing archetype {archetype_index + 1}/{n_archetypes}.")
-
         d_vec = euclidean_dist[:, archetype_index]
-
-        # ranks 0..n_cells-1 (ties broken by sort order)
         r_vec = np.argsort(np.argsort(d_vec))
-
-        # equal-size bins in {0,...,n_bins-1}
-        bin_id = (r_vec * n_bins) // n_cells
-        bin_id = np.minimum(bin_id, n_bins - 1)  # defensive
-
-        mask0 = bin_id == 0
-        mask_rest = ~mask0
-
-        # guard: if something pathological happens (shouldn't for n_bins<=n_cells)
-        if mask0.sum() < 2 or mask_rest.sum() < 2:
+        bin_id = np.minimum((r_vec * n_bins) // n_cells, n_bins - 1).astype(np.int32)
+        counts = np.bincount(bin_id, minlength=n_bins)[:n_bins]
+        n0 = int(counts[0])
+        n1 = n_cells - n0
+        if n0 < 2 or n1 < 2:
             raise ValueError(
-                f"Too few cells in foreground/background for archetype {archetype_index}: "
-                f"n0={mask0.sum()}, n1={mask_rest.sum()}."
+                f"Too few cells in foreground/background for archetype {archetype_index}: n0={n0}, n1={n1}."
+            )
+        bin_ids[archetype_index, :] = bin_id
+        bin_counts[archetype_index, :] = counts
+        min_group_size = min(min_group_size, n0, n1)
+
+    alt_code = 0 if alternative == "two-sided" else (1 if alternative == "greater" else 2)
+    use_wilcox = test == "wilcox"
+    use_median_bin_stat = max_in_bin0_stat == "median"
+    is_sparse_expr = sp.issparse(expr)
+    expr_csc = expr.tocsc() if is_sparse_expr else None
+
+    can_use_fast_jit = (not use_wilcox) or (min_group_size > 8 and n_cells > 16)
+
+    if can_use_fast_jit and n_genes > 0:
+        if is_sparse_expr:
+            assert expr_csc is not None
+            csc_data = np.ascontiguousarray(expr_csc.data, dtype=np.float64)
+            csc_indices = np.ascontiguousarray(expr_csc.indices, dtype=np.int32)
+            csc_indptr = np.ascontiguousarray(expr_csc.indptr, dtype=np.int64)
+            (
+                stat_arr,
+                pval_or_df,
+                mean_diff_arr,
+                median_diff_arr,
+                mean0_arr,
+                mean1_arr,
+                median0_arr,
+                median1_arr,
+                max_bin0_arr,
+                nan_genes,
+            ) = _compute_gene_enrichment_csc_jit(
+                data=csc_data,
+                indices=csc_indices,
+                indptr=csc_indptr,
+                n_cells=n_cells,
+                bin_ids=bin_ids,
+                bin_counts=bin_counts,
+                use_wilcox=use_wilcox,
+                alt_code=alt_code,
+                require_max_in_bin0=require_max_in_bin0,
+                use_median_bin_stat=use_median_bin_stat,
+            )
+        else:
+            expr_f = np.asfortranarray(expr, dtype=np.float64)
+            (
+                stat_arr,
+                pval_or_df,
+                mean_diff_arr,
+                median_diff_arr,
+                mean0_arr,
+                mean1_arr,
+                median0_arr,
+                median1_arr,
+                max_bin0_arr,
+                nan_genes,
+            ) = _compute_gene_enrichment_dense_jit(
+                expr_f=expr_f,
+                bin_ids=bin_ids,
+                bin_counts=bin_counts,
+                use_wilcox=use_wilcox,
+                alt_code=alt_code,
+                require_max_in_bin0=require_max_in_bin0,
+                use_median_bin_stat=use_median_bin_stat,
             )
 
-        for gene_idx, gene in enumerate(gene_names):
-            # extract gene vector (n_cells,)
-            if sp.issparse(expr):
-                gene_vec = np.asarray(expr[:, gene_idx].todense()).ravel()
+        pval_arr = pval_or_df if use_wilcox else _welch_pvalues_from_t_and_df(stat_arr, pval_or_df, alternative)
+
+        nan_gene_indices = np.where(nan_genes != 0)[0]
+        for g_idx in nan_gene_indices:
+            if is_sparse_expr:
+                assert expr_csc is not None
+                gene_vec = np.asarray(expr_csc[:, g_idx].todense()).ravel()
             else:
-                gene_vec = np.asarray(expr[:, gene_idx]).ravel()
+                gene_vec = np.asarray(expr[:, g_idx]).ravel()
+            for arch_idx in range(n_archetypes):
+                out_pos = arch_idx * n_genes + int(g_idx)
+                (
+                    stat_arr[out_pos],
+                    pval_arr[out_pos],
+                    mean_diff_arr[out_pos],
+                    median_diff_arr[out_pos],
+                    mean0_arr[out_pos],
+                    mean1_arr[out_pos],
+                    median0_arr[out_pos],
+                    median1_arr[out_pos],
+                    max_bin0_arr[out_pos],
+                ) = _eval_single_gene_fallback(
+                    gene_vec=gene_vec,
+                    bin_id=bin_ids[arch_idx],
+                    n_bins=n_bins,
+                    test=test,
+                    alternative=alternative,
+                    require_max_in_bin0=require_max_in_bin0,
+                    max_in_bin0_stat=max_in_bin0_stat,
+                )
+    else:
+        n_total = n_archetypes * n_genes
+        stat_arr = np.empty(n_total, dtype=np.float64)
+        pval_arr = np.empty(n_total, dtype=np.float64)
+        mean_diff_arr = np.empty(n_total, dtype=np.float64)
+        median_diff_arr = np.empty(n_total, dtype=np.float64)
+        mean0_arr = np.empty(n_total, dtype=np.float64)
+        mean1_arr = np.empty(n_total, dtype=np.float64)
+        median0_arr = np.empty(n_total, dtype=np.float64)
+        median1_arr = np.empty(n_total, dtype=np.float64)
+        max_bin0_arr = np.ones(n_total, dtype=bool)
+        for g_idx in range(n_genes):
+            if is_sparse_expr:
+                assert expr_csc is not None
+                gene_vec = np.asarray(expr_csc[:, g_idx].todense()).ravel()
+            else:
+                gene_vec = np.asarray(expr[:, g_idx]).ravel()
+            for arch_idx in range(n_archetypes):
+                out_pos = arch_idx * n_genes + g_idx
+                (
+                    stat_arr[out_pos],
+                    pval_arr[out_pos],
+                    mean_diff_arr[out_pos],
+                    median_diff_arr[out_pos],
+                    mean0_arr[out_pos],
+                    mean1_arr[out_pos],
+                    median0_arr[out_pos],
+                    median1_arr[out_pos],
+                    max_bin0_arr[out_pos],
+                ) = _eval_single_gene_fallback(
+                    gene_vec=gene_vec,
+                    bin_id=bin_ids[arch_idx],
+                    n_bins=n_bins,
+                    test=test,
+                    alternative=alternative,
+                    require_max_in_bin0=require_max_in_bin0,
+                    max_in_bin0_stat=max_in_bin0_stat,
+                )
 
-            x0, x1 = gene_vec[mask0], gene_vec[mask_rest]
-
-            mean0, mean1 = float(np.mean(x0)), float(np.mean(x1))
-            median0, median1 = float(np.median(x0)), float(np.median(x1))
-
-            mean_diff = mean0 - mean1
-            median_diff = median0 - median1
-
-            # ParTI-like "maximal in closest bin" criterion based on binned stats
-            # (matches the spirit of ContinuousEnrichment.m)
-            max_in_bin0 = True
-            if require_max_in_bin0:
-                binned_stats = np.empty(n_bins, dtype=float)
-                for b in range(n_bins):
-                    xb = gene_vec[bin_id == b]
-                    # with equal-size bins, xb should be non-empty; still be robust:
-                    if xb.size:
-                        binned_stats[b] = float(np.mean(xb)) if max_in_bin0_stat == "mean" else float(np.median(xb))
-                    else:
-                        binned_stats[b] = -np.inf
-                # True iff bin 0 is the unique maximum
-                max_val = np.nanmax(binned_stats)
-                is_max = binned_stats == max_val
-                max_in_bin0 = bool(is_max[0] and np.sum(is_max) == 1)
-
-            # optional positive-effect constraint
-            pos_effect = True
-            if require_positive_effect:
-                # use median as primary effect direction (consistent with max criterion)
-                pos_effect = bool(median_diff > 0)
-
-            # significance test (default: closest bin vs rest)
-            match test:
-                case "ttest":
-                    stat, pval = ttest_ind(
-                        a=x0,
-                        b=x1,
-                        equal_var=False,
-                        alternative=alternative,
-                        nan_policy="omit",
-                    )
-                case "wilcox":
-                    # Mann–Whitney U; use asymptotic/auto method (SciPy >= 1.7)
-                    stat, pval = mannwhitneyu(
-                        x=x0,
-                        y=x1,
-                        alternative=alternative,
-                        method="auto",
-                    )
-                case _:
-                    raise ValueError(f"{test} not supported")
-
-            enrichment_rows.append(
-                {
-                    "arch_idx": int(archetype_index),
-                    "gene": gene,
-                    "stat": float(stat),
-                    "pval": float(pval),
-                    "mean_diff": float(mean_diff),
-                    "median_diff": float(median_diff),
-                    "mean_bin0": mean0,
-                    "mean_rest": mean1,
-                    "median_bin0": median0,
-                    "median_rest": median1,
-                    "max_in_bin0": bool(max_in_bin0),
-                    "pos_effect": bool(pos_effect),
-                    # filled later:
-                    "pval_adj": np.nan,
-                    "signif": False,
-                    "enriched": False,
-                }
-            )
-
-    enrichment_df = pd.DataFrame(enrichment_rows)
+    pos_effect_arr = (median_diff_arr > 0.0) if require_positive_effect else np.ones(n_archetypes * n_genes, dtype=bool)
+    enrichment_df = pd.DataFrame(
+        {
+            "arch_idx": np.repeat(np.arange(n_archetypes, dtype=int), n_genes),
+            "gene": np.tile(gene_names, n_archetypes),
+            "stat": stat_arr,
+            "pval": pval_arr,
+            "mean_diff": mean_diff_arr,
+            "median_diff": median_diff_arr,
+            "mean_bin0": mean0_arr,
+            "mean_rest": mean1_arr,
+            "median_bin0": median0_arr,
+            "median_rest": median1_arr,
+            "max_in_bin0": max_bin0_arr,
+            "pos_effect": pos_effect_arr,
+            "pval_adj": np.nan,
+            "signif": False,
+            "enriched": False,
+        }
+    )
 
     # --- multiple testing correction ---
     if verbose:
         print(f"Applying BH-FDR correction with scope '{p_adjust_scope}'.")
 
-    if p_adjust_scope == "global":
-        _, pval_adj, _, _ = multipletests(enrichment_df["pval"].values, alpha=alpha, method="fdr_bh")
-        enrichment_df["pval_adj"] = pval_adj
-        enrichment_df["signif"] = enrichment_df["pval_adj"] <= alpha
-
-    elif p_adjust_scope == "per_archetype":
-        enrichment_df["pval_adj"] = np.nan
-        enrichment_df["signif"] = False
-
-        for _arch_idx, idx in enrichment_df.groupby("arch_idx").groups.items():
-            idx_arr = np.asarray(list(idx), dtype=int)
-            _, pval_adj, _, _ = multipletests(enrichment_df.loc[idx_arr, "pval"].values, alpha=alpha, method="fdr_bh")
-            enrichment_df.loc[idx_arr, "pval_adj"] = pval_adj
-            enrichment_df.loc[idx_arr, "signif"] = enrichment_df.loc[idx_arr, "pval_adj"] <= alpha
-
-    else:
-        raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
+    _apply_multiple_testing_correction(enrichment_df, alpha=alpha, p_adjust_scope=p_adjust_scope)
 
     # final "enriched" call: significance + (optional) ParTI-like maximality + (optional) positive effect
     if require_max_in_bin0 and require_positive_effect:
@@ -635,6 +794,7 @@ def compute_quantile_based_continuous_enrichment(
     result_filters: Mapping[str, Any] | None = None,
     *,
     alpha: float = 0.10,
+    p_adjust_scope: Literal["global", "per_archetype", "none"] = "per_archetype",
     alternative: Literal["two-sided", "greater", "less"] = "two-sided",
     require_max_in_bin0: bool = True,
     max_in_bin0_stat: Literal["mean", "median"] = "mean",
@@ -696,6 +856,9 @@ def compute_quantile_based_continuous_enrichment(
 
     if max_in_bin0_stat not in ("mean", "median"):
         raise ValueError(f"Unsupported max_in_bin0_stat: {max_in_bin0_stat}")
+
+    if p_adjust_scope not in ("global", "per_archetype", "none"):
+        raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
 
     if isinstance(colnames, str):
         col_list = [colnames]
@@ -826,22 +989,13 @@ def compute_quantile_based_continuous_enrichment(
                 case _:
                     raise ValueError(f"{test} not supported")
 
-            signif = pval <= alpha
-
-            enriched = signif
-            if require_max_in_bin0 and require_positive_effect:
-                enriched = signif and max_in_bin0 and pos_effect
-            elif require_max_in_bin0:
-                enriched = signif and max_in_bin0
-            elif require_positive_effect:
-                enriched = signif and pos_effect
-
             enrichment_rows.append(
                 {
                     "arch_idx": int(archetype_index),
                     "colname": col,
                     "stat": float(stat),
                     "pval": float(pval),
+                    "pval_adj": np.nan,
                     "mean_diff": float(mean_diff),
                     "median_diff": float(median_diff),
                     "mean_bin0": mean0,
@@ -850,12 +1004,21 @@ def compute_quantile_based_continuous_enrichment(
                     "median_rest": median1,
                     "max_in_bin0": bool(max_in_bin0),
                     "pos_effect": bool(pos_effect),
-                    "signif": bool(signif),
-                    "enriched": bool(enriched),
+                    "signif": False,
+                    "enriched": False,
                 }
             )
 
     enrichment_df = pd.DataFrame(enrichment_rows)
+    _apply_multiple_testing_correction(enrichment_df, alpha=alpha, p_adjust_scope=p_adjust_scope)
+    if require_max_in_bin0 and require_positive_effect:
+        enrichment_df["enriched"] = enrichment_df["signif"] & enrichment_df["max_in_bin0"] & enrichment_df["pos_effect"]
+    elif require_max_in_bin0:
+        enrichment_df["enriched"] = enrichment_df["signif"] & enrichment_df["max_in_bin0"]
+    elif require_positive_effect:
+        enrichment_df["enriched"] = enrichment_df["signif"] & enrichment_df["pos_effect"]
+    else:
+        enrichment_df["enriched"] = enrichment_df["signif"]
 
     if verbose:
         n_tests = len(enrichment_df)
@@ -874,6 +1037,7 @@ def compute_quantile_based_categorical_enrichment(
     result_filters: Mapping[str, Any] | None = None,
     *,
     alpha: float = 0.10,
+    p_adjust_scope: Literal["global", "per_archetype", "none"] = "per_archetype",
     contrast: Literal["rest", "furthest"] = "rest",
     require_max_in_bin0: bool = True,
     min_category_count: int = 100,
@@ -938,6 +1102,9 @@ def compute_quantile_based_categorical_enrichment(
 
     if min_category_count < 1:
         raise ValueError("min_category_count must be >= 1.")
+
+    if p_adjust_scope not in ("global", "per_archetype", "none"):
+        raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
 
     if isinstance(colnames, str):
         col_list = [colnames]
@@ -1077,11 +1244,6 @@ def compute_quantile_based_categorical_enrichment(
 
                 # one-sided over-representation
                 pval = float(hypergeom.sf(k_bin0 - 1, M, K, n_bin0))
-                signif = pval <= alpha
-
-                enriched = signif
-                if require_max_in_bin0:
-                    enriched = signif and max_in_bin0
 
                 enrichment_rows.append(
                     {
@@ -1090,8 +1252,9 @@ def compute_quantile_based_categorical_enrichment(
                         "category": cat,
                         "stat": float(k_bin0),
                         "pval": pval,
-                        "signif": bool(signif),
-                        "enriched": bool(enriched),
+                        "pval_adj": np.nan,
+                        "signif": False,
+                        "enriched": False,
                         "max_in_bin0": bool(max_in_bin0),
                         "n_bin0": n_bin0,
                         "n_rest": n_bg,
@@ -1101,6 +1264,11 @@ def compute_quantile_based_categorical_enrichment(
                 )
 
     enrichment_df = pd.DataFrame(enrichment_rows)
+    _apply_multiple_testing_correction(enrichment_df, alpha=alpha, p_adjust_scope=p_adjust_scope)
+    if require_max_in_bin0:
+        enrichment_df["enriched"] = enrichment_df["signif"] & enrichment_df["max_in_bin0"]
+    else:
+        enrichment_df["enriched"] = enrichment_df["signif"]
 
     if verbose:
         n_tests = len(enrichment_df)
