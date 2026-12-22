@@ -1039,3 +1039,69 @@ def test_v031_audit_regressions_distant_cell_int_pca_nnls_scale_and_tiny_varexpl
             assert np.all(np.isfinite(A_far)) and float(A_far.min()) >= 0.0
             np.testing.assert_allclose(A_far.sum(axis=1), 1.0, atol=1e-6)
             assert float(A_far[0, k_idx]) > 0.99
+
+
+@pytest.mark.github_actions
+def test_v031_zero_alloc_sufficient_stats_parity() -> None:
+    """Verify L2-blocked float64 sufficient statistics, row-major x_var, sparse BX, and O(K^2 D) RSS match dense float64 references."""
+    from partipy.optim import (
+        _center_XZ_stats_for_simplex_A,
+        _centered_mean_sq_f64,
+        _compute_B_sufficient_stats_f64,
+        _eval_rss_from_b_stats,
+        _matmul_BX_f32,
+    )
+
+    rng = np.random.default_rng(2026)
+    for n_rows in (17, 4096, 9001):
+        X_base = rng.standard_normal((n_rows, 11)).astype(np.float32)
+        # Include large 1e6 coordinate offset to verify zero catastrophic cancellation in L2-blocked centering
+        offset = np.linspace(1e6, -1e6, 11, dtype=np.float64)
+        X64_off = X_base.astype(np.float64) + offset[None, :]
+        Z64_off = rng.standard_normal((5, 11)) + offset[None, :]
+
+        xzt, zzt, nx_sq = _center_XZ_stats_for_simplex_A(X64_off, Z64_off)
+        zm = Z64_off.mean(axis=0, keepdims=True)
+        xc_ref = X64_off - zm
+        zc_ref = Z64_off - zm
+        np.testing.assert_allclose(xzt, xc_ref @ zc_ref.T, rtol=1e-9, atol=1e-8)
+        np.testing.assert_allclose(zzt, zc_ref @ zc_ref.T, rtol=1e-9, atol=1e-8)
+        assert float(nx_sq) == pytest.approx(float(np.sum(xc_ref * xc_ref)), rel=1e-11)
+
+        A = rng.dirichlet(np.ones(5), size=n_rows).astype(np.float32)
+        alpha = np.linspace(0.85, 1.15, 5, dtype=np.float32)
+        ata, atx, nwx = _compute_B_sufficient_stats_f64(A, X_base, alpha=alpha)
+        eff_a64 = A.astype(np.float64) * alpha.astype(np.float64)[None, :]
+        x64 = X_base.astype(np.float64)
+        np.testing.assert_allclose(ata, eff_a64.T @ eff_a64, rtol=1e-13, atol=1e-11)
+        np.testing.assert_allclose(atx, eff_a64.T @ x64, rtol=1e-12, atol=1e-10)
+        assert float(nwx) == pytest.approx(float(np.sum(x64 * x64)), rel=1e-13)
+
+        # Cached norm_wx_sq path
+        ata2, atx2, nwx2 = _compute_B_sufficient_stats_f64(A, X_base, precomputed_norm_wx_sq=nwx)
+        assert float(nwx2) == float(nwx)
+        np.testing.assert_allclose(ata2, A.astype(np.float64).T @ A.astype(np.float64), rtol=1e-13, atol=1e-11)
+
+        # Row-major _centered_mean_sq_f64
+        ref_var = float(np.mean((x64 - x64.mean(axis=0, keepdims=True)) ** 2))
+        assert float(_centered_mean_sq_f64(X_base)) == pytest.approx(ref_var, rel=1e-13)
+
+        # Sparse/dense _matmul_BX_f32 and _eval_rss_from_b_stats
+        B = np.zeros((5, n_rows), dtype=np.float32)
+        for k in range(5):
+            idx = rng.choice(n_rows, size=min(8, n_rows), replace=False)
+            B[k, idx] = rng.dirichlet(np.ones(len(idx))).astype(np.float32)
+        Z32 = _matmul_BX_f32(B, X_base, alpha=alpha)
+        Z_ref = ((alpha[:, None].astype(np.float64) * B.astype(np.float64)) @ x64).astype(np.float32)
+        np.testing.assert_allclose(Z32, Z_ref, rtol=1e-6, atol=1e-6)
+
+        rss_fast = _eval_rss_from_b_stats(Z32, X_base, A, (ata2, atx2, nwx2))
+        rss_ref = float(_compute_RSS_AZ(X_base, A, Z32))
+        assert rss_fast == pytest.approx(rss_ref, rel=1e-5)
+
+    # Exact zero-RSS fallback on noiseless simplex
+    Z_ex = np.eye(3, dtype=np.float32)
+    A_ex = np.array([[1.0, 0.0, 0.0], [0.25, 0.75, 0.0], [0.0, 0.5, 0.5]], dtype=np.float32)
+    X_ex = A_ex @ Z_ex
+    b_st_ex = _compute_B_sufficient_stats_f64(A_ex, X_ex)
+    assert _eval_rss_from_b_stats(Z_ex, X_ex, A_ex, b_st_ex) == 0.0

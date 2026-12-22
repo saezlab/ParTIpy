@@ -7,6 +7,7 @@ from ._threading import _capped_threadpool_limits
 from .coreset import construct_lightweight_coreset, construct_standard_coreset, construct_uniform_coreset
 from .initialize import _init_A, _init_furthest_sum, _init_plus_plus, _init_uniform
 from .optim import (
+    _centered_mean_sq_f64,
     _compute_A_active_set,
     _compute_A_frank_wolfe,
     _compute_A_projected_gradients,
@@ -16,7 +17,12 @@ from .optim import (
     _compute_B_frank_wolfe,
     _compute_B_projected_gradients,
     _compute_B_regularized_nnls,
+    _compute_B_sufficient_stats_f64,
     _compute_RSS_AZ,
+    _eval_rss_from_b_stats,
+    _matmul_BX_f32,
+    _prepare_active_set_B_dict_jit,
+    _sum_sq_f64,
 )
 from .schema import (
     DEFAULT_INIT,
@@ -319,13 +325,27 @@ class AA:
         if self.use_delta:
             alpha = np.ones(self.n_archetypes, dtype=np.float32)
 
-        # initialize weights
+        # initialize weights and invariant outer-loop sufficient-statistic scalars
+        fixed_x_var: np.float64 | None = None
+        fixed_norm_wx_sq: np.float64 | None = None
+        as_dict_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
         if self.weight:
             W = np.zeros(X.shape[0], dtype=np.float32)
             W[inlier_indices] = np.float32(1.0)
         elif self.coreset_algorithm:
             # if we use coreset we only have to weight X a single time
-            WX = W[:, None] * X  # same as np.diag(W) @ X
+            WX = np.ascontiguousarray(W[:, None] * X, dtype=np.float32)  # same as np.diag(W) @ X
+            fixed_x_var = _centered_mean_sq_f64(X)
+            fixed_norm_wx_sq = _sum_sq_f64(WX)
+            if self.optim == "active_set":
+                Xc64, x_mean64, Xc_norms_sq, x_scale = _prepare_active_set_B_dict_jit(X)
+                as_dict_cache = (X, Xc64, x_mean64, Xc_norms_sq, x_scale)
+        else:
+            fixed_x_var = _centered_mean_sq_f64(X)
+            fixed_norm_wx_sq = _sum_sq_f64(X)
+            if self.optim == "active_set":
+                Xc64, x_mean64, Xc_norms_sq, x_scale = _prepare_active_set_B_dict_jit(X)
+                as_dict_cache = (X, Xc64, x_mean64, Xc_norms_sq, x_scale)
 
         RSS = float(np.sum(X * X))
 
@@ -431,27 +451,101 @@ class AA:
             elif self.coreset_algorithm:
                 # compute A using the unweighted data X, because optimal A is the same if we consider the weights or not
                 A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
-                WA = W[:, None] * A
-                if self.use_delta:
-                    B = compute_B(X=X, WX=WX, A=WA, B=B, alpha=alpha, **self.optim_kwargs)
-                    alpha = _compute_alpha(X=X, WX=WX, B=B, A=WA, alpha=alpha, delta=self.delta, **self.optim_kwargs)
-                    Z = np.dot(alpha[:, None] * B, X)
+                WA = np.ascontiguousarray(W[:, None] * A, dtype=np.float32)
+                if self.optim == "regularized_nnls":
+                    if self.use_delta:
+                        B = compute_B(X=X, WX=WX, A=WA, B=B, alpha=alpha, **self.optim_kwargs)
+                        alpha = _compute_alpha(
+                            X=X, WX=WX, B=B, A=WA, alpha=alpha, delta=self.delta, **self.optim_kwargs
+                        )
+                        Z = _matmul_BX_f32(B, X, alpha=alpha)
+                    else:
+                        B = compute_B(X=X, WX=WX, A=WA, B=B, **self.optim_kwargs)
+                        Z = _matmul_BX_f32(B, X)
+                    RSS = float(_compute_RSS_AZ(X=WX, A=WA, Z=Z))
                 else:
-                    B = compute_B(X=X, WX=WX, A=WA, B=B, **self.optim_kwargs)
-                    Z = np.dot(B, X)
-                RSS = _compute_RSS_AZ(X=WX, A=WA, Z=Z)
+                    b_extra: dict = {}
+                    if self.optim == "projected_gradients":
+                        b_extra["x_var"] = fixed_x_var
+                    elif self.optim == "active_set":
+                        b_extra["dict_cache"] = as_dict_cache
+                    b_stats_unscaled = _compute_B_sufficient_stats_f64(WA, WX, precomputed_norm_wx_sq=fixed_norm_wx_sq)
+                    if self.use_delta:
+                        if self.optim == "active_set":
+                            b_stats_for_B = b_stats_unscaled
+                        else:
+                            a64 = np.asarray(alpha, dtype=np.float64)
+                            b_stats_for_B = (
+                                np.ascontiguousarray((a64[:, None] * a64[None, :]) * b_stats_unscaled[0]),
+                                np.ascontiguousarray(a64[:, None] * b_stats_unscaled[1]),
+                                b_stats_unscaled[2],
+                            )
+                        B = compute_B(
+                            X=X, WX=WX, A=WA, B=B, alpha=alpha, b_stats=b_stats_for_B, **b_extra, **self.optim_kwargs
+                        )
+                        alpha = _compute_alpha(
+                            X=X,
+                            WX=WX,
+                            B=B,
+                            A=WA,
+                            alpha=alpha,
+                            delta=self.delta,
+                            b_stats=b_stats_unscaled,
+                            **self.optim_kwargs,
+                        )
+                        Z = _matmul_BX_f32(B, X, alpha=alpha)
+                    else:
+                        B = compute_B(X=X, WX=WX, A=WA, B=B, b_stats=b_stats_unscaled, **b_extra, **self.optim_kwargs)
+                        Z = _matmul_BX_f32(B, X)
+                    RSS = _eval_rss_from_b_stats(Z=Z, WX=WX, A_target=WA, b_stats=b_stats_unscaled)
 
             else:
                 # NOTE: For the optimization of alpha nothing changes if we use delta, except that Z = diag(a) B X
                 A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
-                if self.use_delta:
-                    B = compute_B(X=X, WX=X, A=A, B=B, alpha=alpha, **self.optim_kwargs)
-                    alpha = _compute_alpha(X=X, WX=X, B=B, A=A, alpha=alpha, delta=self.delta, **self.optim_kwargs)
-                    Z = np.dot(alpha[:, None] * B, X)
+                if self.optim == "regularized_nnls":
+                    if self.use_delta:
+                        B = compute_B(X=X, WX=X, A=A, B=B, alpha=alpha, **self.optim_kwargs)
+                        alpha = _compute_alpha(X=X, WX=X, B=B, A=A, alpha=alpha, delta=self.delta, **self.optim_kwargs)
+                        Z = _matmul_BX_f32(B, X, alpha=alpha)
+                    else:
+                        B = compute_B(X=X, WX=X, A=A, B=B, **self.optim_kwargs)
+                        Z = _matmul_BX_f32(B, X)
+                    RSS = float(_compute_RSS_AZ(X=X, A=A, Z=Z))
                 else:
-                    B = compute_B(X=X, WX=X, A=A, B=B, **self.optim_kwargs)
-                    Z = np.dot(B, X)
-                RSS = _compute_RSS_AZ(X=X, A=A, Z=Z)
+                    b_extra = {}
+                    if self.optim == "projected_gradients":
+                        b_extra["x_var"] = fixed_x_var
+                    elif self.optim == "active_set":
+                        b_extra["dict_cache"] = as_dict_cache
+                    b_stats_unscaled = _compute_B_sufficient_stats_f64(A, X, precomputed_norm_wx_sq=fixed_norm_wx_sq)
+                    if self.use_delta:
+                        if self.optim == "active_set":
+                            b_stats_for_B = b_stats_unscaled
+                        else:
+                            a64 = np.asarray(alpha, dtype=np.float64)
+                            b_stats_for_B = (
+                                np.ascontiguousarray((a64[:, None] * a64[None, :]) * b_stats_unscaled[0]),
+                                np.ascontiguousarray(a64[:, None] * b_stats_unscaled[1]),
+                                b_stats_unscaled[2],
+                            )
+                        B = compute_B(
+                            X=X, WX=X, A=A, B=B, alpha=alpha, b_stats=b_stats_for_B, **b_extra, **self.optim_kwargs
+                        )
+                        alpha = _compute_alpha(
+                            X=X,
+                            WX=X,
+                            B=B,
+                            A=A,
+                            alpha=alpha,
+                            delta=self.delta,
+                            b_stats=b_stats_unscaled,
+                            **self.optim_kwargs,
+                        )
+                        Z = _matmul_BX_f32(B, X, alpha=alpha)
+                    else:
+                        B = compute_B(X=X, WX=X, A=A, B=B, b_stats=b_stats_unscaled, **b_extra, **self.optim_kwargs)
+                        Z = _matmul_BX_f32(B, X)
+                    RSS = _eval_rss_from_b_stats(Z=Z, WX=X, A_target=A, b_stats=b_stats_unscaled)
 
             # Check for convergence
             self.RSS_trace[n_iter] = float(RSS)
