@@ -480,7 +480,7 @@ def test_pr42_codex_review_regressions() -> None:
 
     # Low-3a: Constant zero-variance matrices do not divide by zero in coreset construction
     X_const = np.ones((40, 3), dtype=np.float64)
-    for coreset_alg in ("standard", "lightweight", "uniform"):
+    for coreset_alg in ("standard", "lightweight_kmeans", "uniform"):
         m_const_cs = AA(n_archetypes=3, coreset_algorithm=coreset_alg, coreset_size=12, max_iter=5).fit(X_const)
         assert np.isfinite(m_const_cs.RSS)
         assert m_const_cs.varexpl == 1.0
