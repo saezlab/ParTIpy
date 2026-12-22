@@ -1292,9 +1292,14 @@ def compute_archetypes(
     else:
         results_list = Parallel(n_jobs=n_jobs)(delayed(_compute_archetypes_single)(seed_val=s) for s in seeds)
 
-    # Select the run with maximal variance explained
-    argmax = int(np.argmax([r["varexpl"] for r in results_list]))
-    best = results_list[argmax]
+    # Select the best restart (lowest final robust M-estimator loss when weighted, highest R^2 otherwise)
+    if weight is not None:
+        best_idx = int(
+            np.argmin([float(r["RSS"][-1]) if len(r["RSS"]) > 0 else float(r["RSS_full"]) for r in results_list])
+        )
+    else:
+        best_idx = int(np.argmax([r["varexpl"] for r in results_list]))
+    best = results_list[best_idx]
 
     # ------------------ persist or return ------------------
     if save_to_anndata:

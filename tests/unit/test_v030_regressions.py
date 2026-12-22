@@ -594,3 +594,48 @@ def test_pr43_codex_review_regressions() -> None:
     for seed_val in range(10):
         _, idx_pp = _init_plus_plus(X_tiny, n_archetypes=5, seed=seed_val, return_indices=True)
         assert len(set(idx_pp)) == 5
+
+
+@pytest.mark.github_actions
+def test_pcha_scaling_false_and_tiny_default_scaling_regressions() -> None:
+    """Regression tests for Round-2 H-1 (PCHA with scaling=False across extreme scales) and L-3 (RMS < 1e-12)."""
+    X0, _, _ = pt.simulate_archetypes(n_samples=400, n_archetypes=4, n_dimensions=5, noise_std=0.03, seed=5)
+    ref_r2 = pt.AA(n_archetypes=4, optim="projected_gradients", scaling=False, seed=0).fit(X0).varexpl
+    assert ref_r2 > 0.95
+
+    for scale in (1e-6, 1e-3, 1e-2, 100.0, 300.0, 1000.0, 1e4):
+        m_unscaled = pt.AA(n_archetypes=4, optim="projected_gradients", scaling=False, seed=0).fit(X0 * scale)
+        assert m_unscaled.varexpl > ref_r2 - 0.03, f"scaling=False failed at scale={scale}: R2={m_unscaled.varexpl}"
+
+    m_relaxed = pt.AA(n_archetypes=4, optim="projected_gradients", delta=0.1, scaling=False, seed=0).fit(X0 * 1000.0)
+    assert m_relaxed.varexpl > ref_r2 - 0.03
+
+    for tiny_scale in (1e-14, 1e-13, 1e-10):
+        m_tiny_pcha = pt.AA(n_archetypes=4, optim="projected_gradients", seed=0).fit(X0 * tiny_scale)
+        m_tiny_nnls = pt.AA(n_archetypes=4, optim="regularized_nnls", seed=0).fit(X0 * tiny_scale)
+        assert m_tiny_pcha.varexpl > ref_r2 - 0.03
+        assert m_tiny_nnls.varexpl > ref_r2 - 0.03
+
+
+@pytest.mark.github_actions
+def test_compute_archetypes_ranks_robust_restarts_by_robust_loss() -> None:
+    """Regression test for Round-2 L-2: robust multi-restart selection uses final M-estimator loss, not raw varexpl."""
+    rng = np.random.default_rng(12)
+    X_clean, _, _ = pt.simulate_archetypes(n_samples=240, n_archetypes=4, n_dimensions=3, noise_std=0.03, seed=12)
+    outliers = rng.normal(size=(24, 3))
+    outliers = outliers / np.linalg.norm(outliers, axis=1, keepdims=True) * rng.uniform(8.0, 35.0, size=(24, 1))
+    X = np.vstack([X_clean, outliers]).astype(np.float32)
+
+    adata = anndata.AnnData(X=np.zeros((X.shape[0], 3), dtype=np.float32))
+    adata.obsm["X_pca"] = X
+    pt.set_obsm(adata, "X_pca", 3)
+
+    pt.compute_archetypes(adata, n_archetypes=4, weight="bisquare", init="uniform", n_restarts=5, seed=12, n_jobs=1)
+    chosen = pt.get_aa_result(adata, n_archetypes=4)
+
+    ss = np.random.SeedSequence(12)
+    seeds = [int(s.generate_state(1)[0]) for s in ss.spawn(5)]
+    losses = [
+        float(pt.AA(n_archetypes=4, weight="bisquare", init="uniform", seed=s).fit(X).RSS_trace[-1]) for s in seeds
+    ]
+    assert float(chosen["RSS"][-1]) == pytest.approx(min(losses), rel=1e-6)
