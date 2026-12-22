@@ -92,7 +92,7 @@
 
 \title{ParTIpy - Methods}
 \author{Philipp Sven Lars Schäfer}
-\date{February 2026}
+\date{December 2026}
 
 \begin{document}
 
@@ -115,14 +115,17 @@
     \item $\mathcal{Z} = \{\mathbf{z}_1, \ldots, \mathbf{z}_K\}$ with $\mathbf{z}_k \in \mathbb{R}^D$ — coordinates of the $K$ archetypes
     \item $\mathbf{Z} \in \mathbb{R}^{K \times D}$ — archetype matrix whose $k$'th row is $\mathbf{z}_k^T$
 
-    \item $\mathbf{A} \in \mathbb{R}^{N \times K}$ — coefficients that define each sample as convex combinaton of archetypes
-    \item $\mathbf{B} \in \mathbb{R}^{K \times N}$ — coefficients that define each archetype as convex combination of samples
+    \item $\mathbf{A} \in \mathbb{R}^{N \times K}$ — coefficients that define each sample as a convex combination of archetypes, with $n$'th row $\mathbf{a}_n^T$ ($\mathbf{a}_n \in \mathbb{R}^K$)
+    \item $\mathbf{B} \in \mathbb{R}^{K \times N}$ — coefficients that define each archetype as a convex combination of samples, with $k$'th row $\mathbf{b}_k^T$ ($\mathbf{b}_k \in \mathbb{R}^N$)
 
     \item $\mathbf{Y}^{(\mathbf{X})} \in \mathbb{R}^{N \times G}$ — observed gene expression matrix; row $n$ corresponds to cell $n$
     \item $\mathbf{Y}^{(\mathbf{Z})} \in \mathbb{R}^{K \times G}$ — inferred archetype gene expression matrix; row $k$ corresponds to archetype $k$
 
+    \item $\Delta_{M-1} := \{\mathbf{u} \in \mathbb{R}^M \mid \mathbf{u} \geq \mathbf{0} \land \mathbf{1}_M^T \mathbf{u} = 1\}$ — standard $(M-1)$-simplex in $\mathbb{R}^M$
     \item $\mathbf{1}_K \in \mathbb{R}^K$ — column vector of ones
     \item $\mathbf{I}_K \in \mathbb{R}^{K \times K}$ — $K \times K$ identity matrix
+    \item $\operatorname{diag}(\mathbf{u}) \in \mathbb{R}^{M \times M}$ — diagonal matrix with $\mathbf{u} \in \mathbb{R}^M$ on its main diagonal
+    \item $\operatorname{diag}_{\mathrm{vec}}(\mathbf{M}) := [M_{11}, \dots, M_{MM}]^T \in \mathbb{R}^M$ — vector of diagonal entries of $\mathbf{M} \in \mathbb{R}^{M \times M}$
     \item $\mathds{1}[]$ — indicator function
 \end{itemize}
 
@@ -227,7 +230,7 @@ and that for each archetype there exists one data point that is only used to def
     \forall k \in \{1, ..., K\} \exists n \in \{1, ..., N\} \; b_{k n} > 0 \; \land \; b_{k^\prime n} = 0 \forall k^\prime \neq k
 \end{equation}
 
-then the objective does not suffer from rotational ambiguity. I.e. any orthogonal matrix $\mathbf{Q} \in \mathbb{R}^{K \times K}$ that satisfies
+then the objective does not suffer from rotational (or general invertible linear) ambiguity. That is, any invertible matrix $\mathbf{Q} \in \mathbb{R}^{K \times K}$ yielding feasible row-stochastic matrices $\tilde{\mathbf{A}} = \mathbf{A}\mathbf{Q} \in F(N, K)$ and $\tilde{\mathbf{B}} = \mathbf{Q}^{-1}\mathbf{B} \in F(K, N)$ such that
 \begin{equation}
     \begin{aligned}
     \| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X}\|_F^2
@@ -243,7 +246,7 @@ For completeness, we provide our own derivation of this result in Section~\ref{s
 \subsubsection{Convexity of Subproblems}
 \label{subsubsec:convex}
 
-If we measure the reconstruction error with the RSS, the objective in Eq.~\eqref{eq:objective} is biconvex: it is convex in $\mathbf{A}$ when $\mathbf{B}$ is fixed and vice-versa. We prove convexity in~$\mathbf{A}$; the argument for~$\mathbf{B}$ is analogous. This biconvexity property is crucial for alternating optimization approaches, as it guarantees that each subproblem has a unique global optimum.
+If we measure the reconstruction error with the RSS, the objective in Eq.~\eqref{eq:objective} is biconvex: it is convex in $\mathbf{A}$ when $\mathbf{B}$ is fixed and vice-versa. We prove convexity in~$\mathbf{A}$; the argument for~$\mathbf{B}$ is analogous. This biconvexity property is crucial for alternating optimization approaches, as it guarantees that every local minimum of each subproblem is a global minimum (with a unique optimal reconstruction $\hat{\mathbf{X}} = \mathbf{A}\mathbf{Z}$, although the minimizer $\mathbf{A}$ itself need not be unique when $K > D + 1$).
 
 For completeness, we provide our own derivation of this result in Section~\ref{subsec:proof_convexity}, following the approach of \textcite{morupArchetypalAnalysisMachine2012}.
 
@@ -258,7 +261,7 @@ The objective in Equation~\ref{eq:objective} can be expressed as a sum over indi
     \end{aligned}
 \end{equation}
 
-For fixed archetypes $\mathbf{Z}$, the optimal coefficient matrix $\mathbf{A}$ assign each data point to its Euclidean projection onto the convex hull of the archetypes $\mathbf{z}_1, ..., \mathbf{z}_K$, that is
+For fixed archetypes $\mathbf{Z}$, the optimal coefficient matrix $\mathbf{A}$ assigns each data point to its Euclidean projection onto the convex hull of the archetypes $\mathbf{z}_1, ..., \mathbf{z}_K$, that is
 \begin{equation}
     \begin{aligned}
     \| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \|_F^2
@@ -305,27 +308,28 @@ Building on the alternating scheme in Algorithm~\ref{alg:proto}, we implement th
 
 Introduced by \textcite{cutlerArchetypalAnalysis1994}, this was the first algorithm to solve the archetypal analysis objective in Equation~\eqref{eq:objective}.
 
-The authors proposed to solve the constrained optimization problems in lines ~\ref{proto:computeA} and ~\ref{proto:computeB} of Algorithm~\ref{alg:proto} using a Nonnegative Least Squares (NNLS) solver and enforcing the convexity constraints using a penalty term with regularization parameter $\lambda$. So for each sample $\mathbf{a}_1, ..., \mathbf{a}_N$ (i.e. each row in $\mathbf{A}$) we solve
+The authors proposed to solve the constrained optimization problems in lines~\ref{proto:computeA} and~\ref{proto:computeB} of Algorithm~\ref{alg:proto} using a Nonnegative Least Squares (NNLS) solver and enforcing the unit-sum convexity constraints via a quadratic penalty with parameter $\lambda > 0$ (chosen large). Thus, for each sample $\mathbf{a}_1, \dots, \mathbf{a}_N$ (i.e.\ each row $\mathbf{a}_n^T$ of $\mathbf{A}$) we solve the penalized problem
 \begin{equation}
     \label{eq:rnnls_update_A}
     \begin{aligned}
         \mathbf{a}_n
-        &= \underset{\mathbf{a}_n \in \mathbb{R}^K}{\argmin} \|\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n\|_2^2 + \lambda \left(1 - \mathbf{1}_K^T \mathbf{a}_n \right)^2 \quad \text{ subject to } \quad \mathbf{a}_n \geq 0 \\
-        &\approx \underset{\mathbf{a}_n \in \mathbb{R}^K}{\argmin} \left\| \begin{bmatrix} \mathbf{x}_n \\ \lambda \end{bmatrix} -  \begin{bmatrix} \mathbf{Z}^T \\ \lambda \mathbf{1}_K^T \end{bmatrix} \mathbf{a}_n \right\|_2^2 \quad \text{ subject to } \quad \mathbf{a}_n \geq 0
+        &= \underset{\mathbf{a}_n \in \mathbb{R}^K}{\argmin} \|\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n\|_2^2 + \lambda^2 \left(1 - \mathbf{1}_K^T \mathbf{a}_n \right)^2 \quad \text{ subject to } \quad \mathbf{a}_n \geq 0 \\
+        &= \underset{\mathbf{a}_n \in \mathbb{R}^K}{\argmin} \left\| \begin{bmatrix} \mathbf{x}_n \\ \lambda \end{bmatrix} -  \begin{bmatrix} \mathbf{Z}^T \\ \lambda \mathbf{1}_K^T \end{bmatrix} \mathbf{a}_n \right\|_2^2 \quad \text{ subject to } \quad \mathbf{a}_n \geq 0,
     \end{aligned}
 \end{equation}
+which approximates the exact simplex subproblem as $\lambda \to \infty$.
 
 Then to optimize $\mathbf{B}$, we first compute the optimal $\mathbf{Z}$ given the current $\mathbf{A}$ using a standard least squares solver, for example the one implemented in \href{https://numpy.org/doc/stable/reference/generated/numpy.linalg.lstsq.html}{\texttt{numpy}}.
 \begin{equation}
 \mathbf{Z} = \underset{\mathbf{Z} \in \mathbb{R}^{K \times D}}{\argmin} \| \mathbf{X} - \mathbf{A} \mathbf{Z}\|_F^2.
 \end{equation}
 
-Then for each archetype $\mathbf{b}_1, ..., \mathbf{b}_K$ (i.e. each row in $\mathbf{B}$) we solve
+Then for each archetype $\mathbf{b}_1, \dots, \mathbf{b}_K$ (i.e.\ each row $\mathbf{b}_k^T$ of $\mathbf{B}$) we solve
 \begin{equation}
     \label{eq:rnnls_update_B}
     \begin{aligned}
-        \mathbf{b}_k &= \underset{\mathbf{b}_k \in \mathbb{R}^N}{\argmin} \|\mathbf{z}_k - \mathbf{X}^T \mathbf{b}_k\|_2^2 + \lambda \left( 1 - \mathbf{1}_N^T \mathbf{b}_k \right)^2 \quad \text{ subject to } \quad \mathbf{b}_k \geq 0 \\
-        &\approx \underset{\mathbf{b}_k \in \mathbb{R}^N}{\argmin} \left\| \begin{bmatrix} \mathbf{z}_k \\ \lambda \end{bmatrix} -  \begin{bmatrix} \mathbf{X}^T \\ \lambda \mathbf{1}_N^T \end{bmatrix} \mathbf{b}_k \right\|_2^2 \quad \text{ subject to } \quad \mathbf{b}_k \geq 0
+        \mathbf{b}_k &= \underset{\mathbf{b}_k \in \mathbb{R}^N}{\argmin} \|\mathbf{z}_k - \mathbf{X}^T \mathbf{b}_k\|_2^2 + \lambda^2 \left( 1 - \mathbf{1}_N^T \mathbf{b}_k \right)^2 \quad \text{ subject to } \quad \mathbf{b}_k \geq 0 \\
+        &= \underset{\mathbf{b}_k \in \mathbb{R}^N}{\argmin} \left\| \begin{bmatrix} \mathbf{z}_k \\ \lambda \end{bmatrix} -  \begin{bmatrix} \mathbf{X}^T \\ \lambda \mathbf{1}_N^T \end{bmatrix} \mathbf{b}_k \right\|_2^2 \quad \text{ subject to } \quad \mathbf{b}_k \geq 0.
     \end{aligned}
 \end{equation}
 
@@ -333,7 +337,7 @@ Then for each archetype $\mathbf{b}_1, ..., \mathbf{b}_K$ (i.e. each row in $\ma
 
 Inspired by the projected gradient method for NMF \autocite{linProjectedGradientMethods2007} and normalization invariance approach introduced for NMF \autocite{eggertSparseCodingNMF2004}, the principal convex hull analysis (PCHA) algorithm was introduced by \autocite{morupArchetypalAnalysisMachine2012} to solve the archetypal analysis objective in Equation~\eqref{eq:objective}.
 
-First, we recast the optimization problem in terms of the $\ell_1$-normalization invariant variables $\tilde{a}_n$ and $\tilde{b}_k$ (called invariant because these variables won't change if one applies $\ell_1$-normalization).
+First, we recast the optimization problem in terms of the $\ell_1$-normalization invariant variables $\tilde{\mathbf{a}}_n$ and $\tilde{\mathbf{b}}_k$ (called invariant because these variables remain unchanged under positive rescaling).
 \begin{equation}
 \tilde{a}_{nk} = \frac{\max(a_{nk}, 0)}{\sum_{k^{\prime \prime}=1}^K \max(a_{nk^{\prime \prime}}, 0)}, \quad \tilde{b}_{kn} = \frac{\max(b_{kn}, 0)}{\sum_{n^{\prime \prime}=1}^N \max(b_{kn^{\prime \prime}}, 0)}
 \end{equation}
@@ -347,99 +351,95 @@ Thus our objective becomes
     \end{aligned}
 \end{equation}
 
-where we define $P_{\Delta_M}$ as the rowwise projection onto the $M$ simplex, i.e. for any matrix $\mathbf{H} \in \mathbb{R}^{N \times M}$ we have
+where we define $P_{\Delta_{M-1}}$ as the row-wise rectified $\ell_1$-normalization mapping onto the standard $(M-1)$-simplex $\Delta_{M-1}$, i.e.\ for any matrix $\mathbf{H} \in \mathbb{R}^{N \times M}$ whose rows satisfy $\max_{m^\prime} H_{nm^\prime} > 0$,
 \begin{equation}
-    \left[ P_{\Delta_M}(\mathbf{H}) \right]_{nm} = \frac{\max(\mathbf{H}_{nm},0)}{\sum_{m^\prime=1}^M \max(\mathbf{H}_{nm^\prime}, 0)}
+    \left[ P_{\Delta_{M-1}}(\mathbf{H}) \right]_{nm} = \frac{\max(H_{nm},0)}{\sum_{m^\prime=1}^M \max(H_{nm^\prime}, 0)}.
 \end{equation}
 
-Then the gradient of the RSS with respect to $\mathbf{a}_{n}$ is obtained via the chain rule
+Writing $q_{nk} := \max(a_{nk}, 0)$ and $\mathbf{q}_n := [q_{n1}, \dots, q_{nK}]^T$, the derivative (row vector in numerator layout) of the RSS with respect to $\mathbf{a}_{n}$ at points $a_{nk} \neq 0$ is obtained via the chain rule
 \begin{equation}
     \begin{aligned}
-        \frac{\partial \text{RSS}}{\partial \mathbf{a}_{n}} &= \frac{\partial \text{RSS}}{\partial \tilde{\mathbf{a}}_n} \frac{\partial \tilde{\mathbf{a}}_n}{\partial \mathbf{a}_n}
+        \frac{\partial \text{RSS}}{\partial \mathbf{a}_{n}} &= \frac{\partial \text{RSS}}{\partial \tilde{\mathbf{a}}_n} \frac{\partial \tilde{\mathbf{a}}_n}{\partial \mathbf{a}_n}.
     \end{aligned}
 \end{equation}
 
-The first part (see Section~\ref{subsec:gradient_vanilla_obj}) is given by
+The first factor (see Section~\ref{subsec:gradient_vanilla_obj}) is the $1 \times K$ row vector
 \begin{equation}
     \begin{aligned}
         \frac{\partial \text{RSS}}{\partial \tilde{\mathbf{a}}_n}
-        &= 2 \left( \tilde{\mathbf{a}}_n \mathbf{Z} \mathbf{Z}^T - \mathbf{x}_n \mathbf{Z}^T \right)^T \\
-        &= \left( \tilde{g}^{(\mathbf{A})}_n \right)^T
+        &= 2 \left( \tilde{\mathbf{a}}_n^T \mathbf{Z} \mathbf{Z}^T - \mathbf{x}_n^T \mathbf{Z}^T \right) \\
+        &= \left( \tilde{\mathbf{g}}^{(\mathbf{A})}_n \right)^T.
     \end{aligned}
 \end{equation}
 
-The second part (see Section~\ref{subsec:gradl1}) is given by
+The second factor (see Section~\ref{subsec:gradl1}) is the $K \times K$ Jacobian
 \begin{equation}
-    \frac{\partial  \tilde{\mathbf{a}}_n}{\partial \mathbf{a}_{n}} = \left( \frac{\left( \sum_{k^{\prime \prime}=1}^K a_{nk^{\prime \prime}} \right) \mathbf{I}_K - a_n \mathbf{1}_K^T}{\left( \sum_{k^{\prime \prime}=1}^K a_{nk^{\prime \prime}} \right)^2} \right)
-    \operatorname{diag} \begin{bmatrix} \mathds{1} \left[ a_1 \geq 0 \right] & ... & \mathds{1} \left[ a_K \geq 0 \right] \end{bmatrix}
+    \frac{\partial  \tilde{\mathbf{a}}_n}{\partial \mathbf{a}_{n}} = \left( \frac{\left( \sum_{k^{\prime \prime}=1}^K q_{nk^{\prime \prime}} \right) \mathbf{I}_K - \mathbf{q}_n \mathbf{1}_K^T}{\left( \sum_{k^{\prime \prime}=1}^K q_{nk^{\prime \prime}} \right)^2} \right)
+    \operatorname{diag} \begin{bmatrix} \mathds{1} \left[ a_{n1} > 0 \right] & \dots & \mathds{1} \left[ a_{nK} > 0 \right] \end{bmatrix}.
 \end{equation}
 
 Together we have
 \begin{equation}
     \begin{aligned}
-        \frac{\partial \text{RSS}}{\partial \mathbf{a}_{n}} &= \frac{\partial \text{RSS}}{\partial \tilde{a}_n} \frac{\partial  \tilde{a}_n}{\partial a_n} \\
-        &= \left( \tilde{g}^{(\mathbf{A})}_n \right)^T \left( \frac{\left( \sum_{k^{\prime \prime}=1}^K a_{nk^{\prime \prime}} \right) \mathbf{I}_K - a_n \mathbf{1}_K^T}{\left( \sum_{k^{\prime \prime}=1}^K a_{nk^{\prime \prime}} \right)^2} \right)
-        \operatorname{diag} \begin{bmatrix} \mathds{1} \left[ a_1 \geq 0 \right] & ... & \mathds{1} \left[ a_K \geq 0 \right] \end{bmatrix}
-        \\
-        %&= \frac{\left( \sum_{k^{\prime \prime}=1}^K a_{nk^{\prime \prime}} \right) \left( \tilde{g}^{(A)}_n \right)^T \mathbf{I}_K - \left( \tilde{g}^{(A)}_n \right)^T \mathbf{a}_{n} \mathbf{1}_K^T}{\left( \sum_{k^{\prime \prime}=1}^K a_{nk^{\prime \prime}} \right)^2}
-        % \operatorname{diag} \begin{bmatrix} \mathds{1} \left[ a_1 \geq 0 \right] & ... & \mathds{1} \left[ a_K \geq 0 \right] \end{bmatrix}
+        \frac{\partial \text{RSS}}{\partial \mathbf{a}_{n}} &= \frac{\partial \text{RSS}}{\partial \tilde{\mathbf{a}}_n} \frac{\partial  \tilde{\mathbf{a}}_n}{\partial \mathbf{a}_n} \\
+        &= \left( \tilde{\mathbf{g}}^{(\mathbf{A})}_n \right)^T \left( \frac{\left( \sum_{k^{\prime \prime}=1}^K q_{nk^{\prime \prime}} \right) \mathbf{I}_K - \mathbf{q}_n \mathbf{1}_K^T}{\left( \sum_{k^{\prime \prime}=1}^K q_{nk^{\prime \prime}} \right)^2} \right)
+        \operatorname{diag} \begin{bmatrix} \mathds{1} \left[ a_{n1} > 0 \right] & \dots & \mathds{1} \left[ a_{nK} > 0 \right] \end{bmatrix}.
     \end{aligned}
 \end{equation}
 
-If we assume that $\mathbf{a}_{n}$ has been $\ell_1$ normalized in the previous iteration (which we can easily do, since $\ell_1$ normalization does not change the objective) the derivative simplifies to
+Because $\mathbf{a}_{n} \in \Delta_{K-1}$ has already been projected onto the simplex in the previous iteration (so $\mathbf{q}_n = \mathbf{a}_n \geq \mathbf{0}$ and $\sum_{k^{\prime\prime}=1}^K a_{nk^{\prime\prime}} = 1$), and any descent direction attempting to decrease a zero coordinate $a_{nk} = 0$ is subsequently clipped back to zero by $P_{\Delta_{K-1}}$ while negative reduced gradients can increase $a_{nk}$ into the positive orthant, \textcite{morupArchetypalAnalysisMachine2012} use the projected reduced gradient
 \begin{equation}
     \begin{aligned}
-        \frac{\partial \text{RSS}}{\partial \mathbf{a}_{n}}
-        &= \left( \tilde{g}^{(\mathbf{A})}_n \right)^T \left( \mathbf{I}_K - a_n \mathbf{1}_K^T \right) \\
-        &= \left( \tilde{g}^{(A)}_n \right)^T \mathbf{I}_K - \left( \tilde{g}^{(A)}_n \right)^T a_n \mathbf{1}_K^T \\
-        &= \left( \tilde{g}^{(A)}_n \right)^T - \left( \sum_{k^{\prime \prime}=1}^K  \tilde{g}^{(A)}_{n k^{\prime \prime}} a_{nk^{\prime \prime}} \right) \mathbf{1}_K^T
+        \left(\mathbf{g}_n^{(\mathbf{A})}\right)^T
+        &= \left( \tilde{\mathbf{g}}^{(\mathbf{A})}_n \right)^T \left( \mathbf{I}_K - \mathbf{a}_n \mathbf{1}_K^T \right) \\
+        &= \left( \tilde{\mathbf{g}}^{(\mathbf{A})}_n \right)^T \mathbf{I}_K - \left( \tilde{\mathbf{g}}^{(\mathbf{A})}_n \right)^T \mathbf{a}_n \mathbf{1}_K^T \\
+        &= \left( \tilde{\mathbf{g}}^{(\mathbf{A})}_n \right)^T - \left( \sum_{k^{\prime \prime}=1}^K  \tilde{g}^{(\mathbf{A})}_{n k^{\prime \prime}} a_{nk^{\prime \prime}} \right) \mathbf{1}_K^T.
     \end{aligned}
 \end{equation}
 
 So for a single element we have
 \begin{equation}
     \begin{aligned}
-        \frac{\partial \text{RSS}}{\partial a_{nk}}
-        &= \tilde{g}^{(A)}_{nk} - \sum_{k^{\prime \prime}=1}^K  \tilde{g}^{(A)}_{n k^{\prime \prime}} a_{nk^{\prime \prime}}.
+        g^{(\mathbf{A})}_{nk}
+        &= \tilde{g}^{(\mathbf{A})}_{nk} - \sum_{k^{\prime \prime}=1}^K  \tilde{g}^{(\mathbf{A})}_{n k^{\prime \prime}} a_{nk^{\prime \prime}},
     \end{aligned}
 \end{equation}
+which matches Section~2.2 of \autocite{morupArchetypalAnalysisMachine2012}.
 
-which is the same as in Section 2.2 of \autocite{morupArchetypalAnalysisMachine2012}.
-
-The algorithm to update $\mathbf{A}$ is given in Algorithm~\ref{alg:pcha_update_A}. The gradient descent step sizes are determined using line search.
+The algorithm to update $\mathbf{A}$ is given in Algorithm~\ref{alg:pcha_update_A}. The gradient descent step sizes are determined via backtracking line search from the current feasible iterate.
 
 \begin{algorithm}[H]
     \caption{Update $\mathbf{A}$ via Principal Convex Hull Analysis (PCHA)}
     \label{alg:pcha_update_A}
     \begin{algorithmic}[1]
-        \State \textbf{Input:} $\mathbf{X}$, $\tilde{\mathbf{A}}$, $\mathbf{Z}$
-        \State \textbf{Output:} Updated $\mathbf{A}$
+        \State \textbf{Input:} $\mathbf{X}$, $\mathbf{A} \in F(N, K)$, $\mathbf{Z}$
+        \State \textbf{Output:} Updated $\mathbf{A} \in F(N, K)$
         \State $\text{RSS} \gets \| \mathbf{X} - \mathbf{A} \mathbf{Z} \|_F^2$
         \State $\mu \gets 1$
         \For{$t = 1$ to $T$}
-            \State $\tilde{\mathbf{G}}^{(\mathbf{A})} \gets 2 \left( \tilde{\mathbf{A}} \mathbf{Z} \mathbf{Z}^T - \mathbf{X} \mathbf{Z}^T \right)$
-            \State $\mathbf{G}^{(\mathbf{A})} \gets \tilde{\mathbf{G}}^{(\mathbf{A})} - \left(\tilde{\mathbf{G}}^{(\mathbf{A})} \odot \tilde{\mathbf{A}} \right) \mathbf{1}_K \mathbf{1}_K^T$
+            \State $\tilde{\mathbf{G}}^{(\mathbf{A})} \gets 2 \left( \mathbf{A} \mathbf{Z} \mathbf{Z}^T - \mathbf{X} \mathbf{Z}^T \right)$
+            \State $\mathbf{G}^{(\mathbf{A})} \gets \tilde{\mathbf{G}}^{(\mathbf{A})} - \left(\tilde{\mathbf{G}}^{(\mathbf{A})} \odot \mathbf{A} \right) \mathbf{1}_K \mathbf{1}_K^T$
 
-            \For{$t^{\text{(line)}} = 1$ to $T^{(\text{line})}$} \Comment{line search}
-                \State $\mathbf{A} \gets \mathbf{A} - \mu \mathbf{G}^{(\mathbf{A})}$
-                \State $\tilde{\mathbf{A}} \gets P_{\Delta_{K-1}}(\mathbf{A})$
-                \State $\text{RSS}^{\text{(t)}} \gets \| \mathbf{X} - \tilde{\mathbf{A}} \mathbf{Z} \|_F^2$
-                \If{$\text{RSS}^{\text{(t)}} < (1+\epsilon)\cdot \text{RSS}$}
+            \For{$t^{\text{(line)}} = 1$ to $T^{(\text{line})}$} \Comment{backtracking line search}
+                \State $\mathbf{A}_{\mathrm{cand}} \gets P_{\Delta_{K-1}}\!\left(\mathbf{A} - \mu \mathbf{G}^{(\mathbf{A})}\right)$
+                \State $\text{RSS}_{\mathrm{cand}} \gets \| \mathbf{X} - \mathbf{A}_{\mathrm{cand}} \mathbf{Z} \|_F^2$
+                \If{$\text{RSS}_{\mathrm{cand}} \leq \text{RSS}$}
+                    \State $\mathbf{A} \gets \mathbf{A}_{\mathrm{cand}}$
                     \State $\mu \gets 1.2 \cdot \mu$
-                    \State $\text{RSS} \gets \text{RSS}^{\text{(t)}}$
+                    \State $\text{RSS} \gets \text{RSS}_{\mathrm{cand}}$
                     \State \textbf{break}
                 \Else
                     \State $\mu \gets 0.5 \cdot \mu$
                 \EndIf
-                \EndFor
+            \EndFor
         \EndFor
-    \State \textbf{Return:} $\tilde{\mathbf{A}}$
+    \State \textbf{Return:} $\mathbf{A}$
     \end{algorithmic}
 \end{algorithm}
 
-Similarly, under the assumption that $\mathbf{b}_k$ has been $\ell_1$ normalized in the previous iteration, the gradient with respect to $\mathbf{b}_k$ is given by:
+Similarly, for $\mathbf{b}_k \in \Delta_{N-1}$ projected onto the simplex in the previous iteration, the reduced gradient row vector with respect to $\mathbf{b}_k$ is given by:
 \begin{equation}
-    \frac{\partial \text{RSS}}{\partial b_k} = \left( \tilde{g}^{(B)}_k \right)^T \mathbf{I}_N - \left( \sum_{n^{\prime \prime}=1}^N  \tilde{g}^{(B)}_{k n^{\prime \prime}} b_{kn^{\prime \prime}} \right) \mathbf{1}_N^T
+    \left(\mathbf{g}_k^{(\mathbf{B})}\right)^T = \left( \tilde{\mathbf{g}}^{(\mathbf{B})}_k \right)^T \mathbf{I}_N - \left( \sum_{n^{\prime \prime}=1}^N  \tilde{g}^{(\mathbf{B})}_{k n^{\prime \prime}} b_{kn^{\prime \prime}} \right) \mathbf{1}_N^T.
 \end{equation}
 
 The algorithm to update $\mathbf{B}$ is given in Algorithm~\ref{alg:pcha_update_B}.
@@ -448,28 +448,28 @@ The algorithm to update $\mathbf{B}$ is given in Algorithm~\ref{alg:pcha_update_
     \caption{Update $\mathbf{B}$ via Principal Convex Hull Analysis (PCHA)}
     \label{alg:pcha_update_B}
     \begin{algorithmic}[1]
-        \State \textbf{Input:} $\mathbf{X}$, $\tilde{\mathbf{A}}$, $\tilde{\mathbf{B}}$
-        \State \textbf{Output:} Updated $\mathbf{B}$
-        \State $\text{RSS} \gets \| \mathbf{X} - \tilde{\mathbf{A}} \tilde{\mathbf{B}} \mathbf{X} \|_F^2$
+        \State \textbf{Input:} $\mathbf{X}$, $\mathbf{A} \in F(N, K)$, $\mathbf{B} \in F(K, N)$
+        \State \textbf{Output:} Updated $\mathbf{B} \in F(K, N)$
+        \State $\text{RSS} \gets \| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \|_F^2$
         \State $\mu \gets 1$
         \For{$t = 1$ to $T$}
-                \State $\tilde{\mathbf{G}}^{(\mathbf{B})} \gets 2 \left( \tilde{\mathbf{A}}^T \tilde{\mathbf{A}} \tilde{\mathbf{B}} \mathbf{X} \mathbf{X}^T - \tilde{\mathbf{A}}^T \mathbf{X} \mathbf{X}^T \right)$
-                \State $\mathbf{G}^{(\mathbf{B})} \gets \tilde{\mathbf{G}}^{(\mathbf{B})} - \left( \tilde{\mathbf{G}}^{(\mathbf{B})} \odot \tilde{\mathbf{B}} \right) \mathbf{1}_N \mathbf{1}_N^T$
+            \State $\tilde{\mathbf{G}}^{(\mathbf{B})} \gets 2 \left( \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T - \mathbf{A}^T \mathbf{X} \mathbf{X}^T \right)$
+            \State $\mathbf{G}^{(\mathbf{B})} \gets \tilde{\mathbf{G}}^{(\mathbf{B})} - \left( \tilde{\mathbf{G}}^{(\mathbf{B})} \odot \mathbf{B} \right) \mathbf{1}_N \mathbf{1}_N^T$
 
-            \For{$t^{\text{(line)}} = 1$ to $T^{(\text{line})}$} \Comment{line search}
-                \State $\mathbf{B} \gets \mathbf{B} - \mu \mathbf{G}^{(\mathbf{B})}$
-                \State $\tilde{\mathbf{B}} \gets P_{\Delta_{N-1}}(\mathbf{B})$
-                \State $\text{RSS}^{(t)} \gets \| \mathbf{X} - \tilde{\mathbf{A}} \tilde{\mathbf{B}} \mathbf{X} \|_F^2$
-                \If{$\text{RSS}^{(t)} < (1+\epsilon) \cdot \text{RSS}$}
+            \For{$t^{\text{(line)}} = 1$ to $T^{(\text{line})}$} \Comment{backtracking line search}
+                \State $\mathbf{B}_{\mathrm{cand}} \gets P_{\Delta_{N-1}}\!\left(\mathbf{B} - \mu \mathbf{G}^{(\mathbf{B})}\right)$
+                \State $\text{RSS}_{\mathrm{cand}} \gets \| \mathbf{X} - \mathbf{A} \mathbf{B}_{\mathrm{cand}} \mathbf{X} \|_F^2$
+                \If{$\text{RSS}_{\mathrm{cand}} \leq \text{RSS}$}
+                    \State $\mathbf{B} \gets \mathbf{B}_{\mathrm{cand}}$
                     \State $\mu \gets 1.2 \cdot \mu$
-                    \State $\text{RSS} \gets \text{RSS}^{(t)}$
+                    \State $\text{RSS} \gets \text{RSS}_{\mathrm{cand}}$
                     \State \textbf{break}
                 \Else
                     \State $\mu \gets 0.5 \cdot \mu$
                 \EndIf
-                \EndFor
+            \EndFor
         \EndFor
-    \State \textbf{Return:} $\tilde{\mathbf{B}}$
+    \State \textbf{Return:} $\mathbf{B}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -506,22 +506,22 @@ Given a continuously differentiable objective function $f: \mathcal{D} \rightarr
     \end{algorithmic}
 \end{algorithm}
 
-Because $0 \le \mu^{(t)} \le 1$ and both $\mathbf{x}^{(t)}$ and $\mathbf{s}^{(t)}$ lie in $\mathcal{D}$, every iterate $x^{(t+1)}$ remains in the feasible set by convexity.
+Because $0 \le \mu^{(t)} \le 1$ and both $\mathbf{x}^{(t)}$ and $\mathbf{s}^{(t)}$ lie in $\mathcal{D}$, every iterate $\mathbf{x}^{(t+1)}$ remains in the feasible set by convexity.
 
 Now, in the case of archetypal analysis, when updating the rows of $\mathbf{A}$, the feasible set is the standard simplex $\Delta_{K-1}$:\begin{equation}
     \mathbf{a}_n = \underset{\mathbf{a}_n \in \Delta_{K-1}}{\argmin} \;\|\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n\|_2^2.
 \end{equation}
 
-As shown in Equation~\ref{eq:gradA}, the gradient with respect to $\mathbf{a}_n$ is given by\begin{equation}
-    g_n^{(\mathbf{A})} = 2 \left( \mathbf{a}_n^T \mathbf{Z} \mathbf{Z}^T - \mathbf{x}_n^T \mathbf{Z} \right).
+As shown in Equation~\ref{eq:gradA}, the column gradient with respect to $\mathbf{a}_n \in \mathbb{R}^K$ (corresponding to the $n$'th row $(\mathbf{g}_n^{(\mathbf{A})})^T = 2(\mathbf{a}_n^T \mathbf{Z}\mathbf{Z}^T - \mathbf{x}_n^T \mathbf{Z}^T)$ of $\mathbf{G}^{(\mathbf{A})}$) is given by\begin{equation}
+    \mathbf{g}_n^{(\mathbf{A})} = 2 \left( \mathbf{Z} \mathbf{Z}^T \mathbf{a}_n - \mathbf{Z} \mathbf{x}_n \right) \in \mathbb{R}^K.
 \end{equation}
 
 Accordingly, the FW linear subproblem becomes\begin{equation}
-    \mathbf{s}^{(t)} = \underset{\mathbf{s} \in \Delta_{K-1}}{\argmin} \;\left( g_n^{(\mathbf{A})} \right)^T \mathbf{s}.
+    \mathbf{s}^{(t)} = \underset{\mathbf{s} \in \Delta_{K-1}}{\argmin} \;\left( \mathbf{g}_n^{(\mathbf{A})} \right)^T \mathbf{s}.
 \end{equation}
 
 Since the objective is linear in $\mathbf{s}$ and $\Delta_{K-1}$ is convex and compact, the minimizer is attained at a vertex of the simplex. That is, the solution lies in $\{\mathbf{e}_1, \ldots, \mathbf{e}_K\}$, where $\mathbf{e}_k$ denotes the $k$th standard basis vector:\begin{equation}
-    \mathbf{s}^{(t)} = \underset{\mathbf{s} \in \{\mathbf{e}_1, \ldots, \mathbf{e}_K\}}{\argmin} \;\left( g_n^{(\mathbf{A})} \right)^T \mathbf{s}.
+    \mathbf{s}^{(t)} = \underset{\mathbf{s} \in \{\mathbf{e}_1, \ldots, \mathbf{e}_K\}}{\argmin} \;\left( \mathbf{g}_n^{(\mathbf{A})} \right)^T \mathbf{s}.
 \end{equation}
 
 This simply selects the direction of steepest descent, i.e. the component where the gradient is most negative:\begin{equation}
@@ -529,7 +529,7 @@ This simply selects the direction of steepest descent, i.e. the component where 
     k^\prime = \underset{k \in \{1, \ldots, K\}}{\argmin} \; g_{nk}^{(\mathbf{A})}.
 \end{equation}
 
-Putting everything together, we obtain the update rule for $\mathbf{A}$, as outlined in Algorithm~\ref{alg:frank_wolfe_update_A}.
+Putting everything together, we obtain the update rule for $\mathbf{A}$, as outlined in Algorithm~\ref{alg:frank_wolfe_update_A}. Note that because the objective is quadratic along the line segment $[\mathbf{a}_n^{(t)}, \mathbf{s}_n^{(t)}]$, the default step size $\mu^{(t)} = \frac{2}{t+2}$ can alternatively be replaced by exact closed-form quadratic line search $\mu_n^{(t)} = \operatorname{clip}_{[0, 1]}\!\left(\frac{(\mathbf{g}_n^{(\mathbf{A})})^T (\mathbf{a}_n^{(t)} - \mathbf{s}_n^{(t)})}{2 \|\mathbf{Z}^T(\mathbf{s}_n^{(t)} - \mathbf{a}_n^{(t)})\|_2^2}\right)$ \autocite{jaggiRevisitingFrankWolfeProjectionFree2013, bauckhageArchetypalAnalysisAutoencoder2015}.
 
 \begin{algorithm}[H]
     \caption{Update A via Frank-Wolfe}
@@ -539,9 +539,9 @@ Putting everything together, we obtain the update rule for $\mathbf{A}$, as outl
     \State \textbf{Output:} Updated $\mathbf{A}$
     \State Initialize: $\mathbf{A}^{(1)} = \mathbf{A}$
     \For{$t = 1$ to $T$}
-        \State Compute gradient for all rows of $\mathbf{A}$:
+        \State Compute gradient for all rows of $\mathbf{A}^{(t)}$:
         \begin{equation}
-        \mathbf{G}^{(\mathbf{A})} \gets 2 \left( \mathbf{A} \mathbf{Z} \mathbf{Z}^T - \mathbf{X} \mathbf{Z}^T \right)
+        \mathbf{G}^{(\mathbf{A})} \gets 2 \left( \mathbf{A}^{(t)} \mathbf{Z} \mathbf{Z}^T - \mathbf{X} \mathbf{Z}^T \right)
         \end{equation}
         \For{$n = 1$ to $N$}
             \State Compute linear minimizer:
@@ -572,9 +572,9 @@ Following the derivation of the FW update of $\mathbf{A}$, the FW update for $\m
     \State \textbf{Output:} Updated $\mathbf{B}$
     \State Initialize: $\mathbf{B}^{(1)} = \mathbf{B}$
     \For{$t = 1$ to $T$}
-        \State Compute gradient for all rows of $\mathbf{B}$:
+        \State Compute gradient for all rows of $\mathbf{B}^{(t)}$:
         \begin{equation}
-        \mathbf{G}^{(\mathbf{B})} \gets 2 \left( \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T - \mathbf{A}^T \mathbf{X} \mathbf{X}^T \right)
+        \mathbf{G}^{(\mathbf{B})} \gets 2 \left( \mathbf{A}^T \mathbf{A} \mathbf{B}^{(t)} \mathbf{X} \mathbf{X}^T - \mathbf{A}^T \mathbf{X} \mathbf{X}^T \right)
         \end{equation}
         \For{$k = 1$ to $K$}
             \State Compute linear minimizer:
@@ -599,12 +599,12 @@ Following the derivation of the FW update of $\mathbf{A}$, the FW update for $\m
 
 \subsubsection{Uniform}
 
-Sampling data points with uniform probability from the data set to initialize the archetypes was the first initialization scheme used for archetypal analysis \autocite{cutlerArchetypalAnalysis1994}. However, already this original work the authors stated that initializing archetypes too close to each other can impede convergence speed.
+Sampling data points with uniform probability from the data set to initialize the archetypes was the first initialization scheme used for archetypal analysis \autocite{cutlerArchetypalAnalysis1994}. However, already in this original work the authors noted that initializing archetypes too close to each other can impede convergence speed.
 
 \subsubsection{Furthest Sum}
 
-Inspired by the \textit{FurthestFirst} initialization for $K$-means clustering \autocite{hochbaumBestPossibleHeuristic1985}, the \textit{FurthestSum} initialization for archetypal analysis was introduced by \textcite{morupArchetypalAnalysisMachine2012}. The algorithm is outlined in Algorithm~\ref{alg:furthest_sum}. The idea is to greedily select points such that each point that is added, maximizes the sum of distances to all the other points that have already been chosen. To dampen the effect of an "unlucky" random seed, we let the selection
-run for $K+10$ iterations and discard the first $10$ indices, this "burn-in" leaves exactly $K$
+Inspired by the \textit{FurthestFirst} initialization for $K$-means clustering \autocite{hochbaumBestPossibleHeuristic1985}, the \textit{FurthestSum} initialization for archetypal analysis was introduced by \textcite{morupArchetypalAnalysisMachine2012}. The algorithm is outlined in Algorithm~\ref{alg:furthest_sum}. The idea is to greedily select points such that each point that is added maximizes the sum of distances to all the other points that have already been chosen. To dampen the effect of an ``unlucky'' random seed, we let the selection
+run for $K+10$ iterations and discard the first $10$ indices; this ``burn-in'' leaves exactly $K$
 archetypes.
 
 \begin{algorithm}[H]
@@ -614,16 +614,16 @@ archetypes.
     \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, number of archetypes $K \leq N$
     \State \textbf{Output:} Set of selected indices $\mathcal{S}$
     \State Define full index set $\mathcal{I} = \{1, \dots, N\}$
-    \State Initialize set of selected indices $\mathcal{S} \gets \left( i_1 \right)$, where $i_1$ is randomly chosen
+    \State Initialize set of selected indices $\mathcal{S} \gets \left\{ i_1 \right\}$, where $i_1 \in \mathcal{I}$ is randomly chosen
     \For{$t = 2$ to $K + 10$}
-        \If{$|\mathcal{S}| > K$}
-            \State $\mathcal{S} \gets \mathcal{S} \setminus i_{t-K}$ \Comment{Remove the oldest index from $\mathcal{S}$}
+        \If{$|\mathcal{S}| = K$}
+            \State $\mathcal{S} \gets \mathcal{S} \setminus \{i_{t-K}\}$ \Comment{Remove the oldest index from $\mathcal{S}$}
         \EndIf
         \For{$n \in \mathcal{I} \setminus \mathcal{S}$} \Comment{Compute distances to current archetypes}
-            \State $d_n^{\text{(sum)}} = \sum_{s \in \mathcal{S}} \left\| x_n - x_s \right\|_2$
+            \State $d_n^{\text{(sum)}} = \sum_{s \in \mathcal{S}} \left\| \mathbf{x}_n - \mathbf{x}_s \right\|_2$
         \EndFor
-    \State $i_t = \underset{n \in \mathcal{I} \setminus \mathcal{S}}{\arg \max} \; d_n^{\text{(sum)}}$ \Comment{Select new data point}
-    \State $\mathcal{S} \gets \mathcal{S} \cup \{i_t\}$ \Comment{Add $i_t$ to $\mathcal{S}$}
+        \State $i_t = \underset{n \in \mathcal{I} \setminus \mathcal{S}}{\arg \max} \; d_n^{\text{(sum)}}$ \Comment{Select new data point}
+        \State $\mathcal{S} \gets \mathcal{S} \cup \{i_t\}$ \Comment{Add $i_t$ to $\mathcal{S}$}
     \EndFor
     \State \textbf{Return:} $\mathcal{S}$
     \end{algorithmic}
@@ -631,7 +631,7 @@ archetypes.
 
 \subsubsection{Archetypal Analysis++}
 
-The \textit{FurthestSum} algorithm does not guarantee that the selected archetypes are non-redundant. An archetype is redundant if it lies in the convex hull of the already selected archetypes \autocite{sulemanIllconceivedInitializationArchetypal2017}. Furthermore, in some cases it has been reported that the \textit{FurthestSum} initialization yields inferior results compared to the uniform initialization \autocite{krohneClassificationSocialAnhedonia2019, olsenCombiningElectroMagnetoencephalography2022}. To address these limitations, \textcite{mairArchetypalAnalysisRethinking2024} introduced the \textit{AA++} initialization algorithm outlined in Algorithm~\ref{alg:archetypal-plus-plus}. At each iteration, the sampling probability is proportional to distance to the convex hull of the already selected archetypes, which ensures that new archetypes are not redundant.
+The \textit{FurthestSum} algorithm does not guarantee that the selected archetypes are non-redundant. An archetype is redundant if it lies in the convex hull of the already selected archetypes \autocite{sulemanIllconceivedInitializationArchetypal2017}. Furthermore, in some cases it has been reported that the \textit{FurthestSum} initialization yields inferior results compared to the uniform initialization \autocite{krohneClassificationSocialAnhedonia2019, olsenCombiningElectroMagnetoencephalography2022}. To address these limitations, \textcite{mairArchetypalAnalysisRethinking2024} introduced the \textit{AA++} initialization algorithm outlined in Algorithm~\ref{alg:archetypal-plus-plus}. At each iteration, the sampling probability is proportional to the squared Euclidean distance to the convex hull of the already selected archetypes, ensuring that newly sampled archetypes lie outside the current convex hull whenever non-redundant points exist.
 
 \begin{algorithm}[H]
     \caption{Archetypal++ Initialization}
@@ -639,14 +639,14 @@ The \textit{FurthestSum} algorithm does not guarantee that the selected archetyp
     \begin{algorithmic}[1]
     \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, number of archetypes $K \leq N$
     \State \textbf{Output:} Set of selected indices $\mathcal{S}$
-    \State Initialize set of selected indices $\mathcal{S} \gets \left\{ i_1 \right\}$, where $i_1$ is randomly chosen
+    \State Initialize set of selected indices $\mathcal{S} \gets \left\{ i_1 \right\}$, where $i_1 \in \{1, \dots, N\}$ is randomly chosen
     \For{$t = 2$ to $K$}
-        \State Let $\mathbf{Z}$ be the submatrix of $\mathbf{X}$ with rows in $\mathcal{S}$
+        \State Let $\mathbf{Z} \in \mathbb{R}^{(t-1) \times D}$ be the submatrix of $\mathbf{X}$ with rows in $\mathcal{S}$
         \For{$n = 1$ to $N$}
-        \State $d_n = \min_{a_n} \left\| x_n - \mathbf{Z}^T a_n \right\|_2$ \Comment{Compute distance to convex hull of $\mathbf{Z}$}
+            \State $d_n^2 = \min_{\mathbf{a}_n \in \Delta_{t-2}} \left\| \mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n \right\|_2^2$ \Comment{Squared distance to $\operatorname{conv}(\mathcal{S})$}
         \EndFor
         \For{$n = 1$ to $N$}
-            \State $p_n = \frac{d_n}{\sum_{n^\prime}^N d_{n^\prime}}$ \Comment{Compute sample probability}
+            \State $p_n = \frac{d_n^2}{\sum_{n^\prime=1}^N d_{n^\prime}^2}$ \Comment{Compute sampling probability}
         \EndFor
         \State $i_t \sim \operatorname{Categorical}(\mathbf{p})$ \Comment{Sample new data point}
         \State $\mathcal S \gets \mathcal S \cup \{i_t\}$ \Comment{Add $i_t$ to $\mathcal{S}$}
@@ -669,11 +669,11 @@ such that models fitted on the coreset also provide a good fit on the original d
 However there are many different \emph{coreset} definitions, as reviewed by \textcite{feldmanIntroductionCoresetsUpdated2020}. In the following, we focus on three specific classes of coresets. Consider an optimization problem of the form
 \begin{equation}
     \begin{aligned}
-        \underset{\mathcal{Z} \in \Theta}{\min} \; \sum_{n=1}^N d(\mathbf{x}_n, \mathcal{Z})^2
+        \underset{\mathcal{Z} \in \Theta}{\min} \; \sum_{n=1}^N d(\mathbf{x}_n, \mathcal{Z})
     \end{aligned}
 \end{equation}
 
-where $\Theta := \{ \{z_1, ..., z_{K^\prime}\} \subset \mathbb{R}^D \mid K^\prime \leq K\}$ denotes the set of candidate solution sets $\mathcal{Z} \subset \mathbb{R}^D$ of cardinality at most $K$, and $d$ denotes some distance or loss function, for example in archetypal analysis (see Section~\ref{subsubsec:alternative_aa_formulation}) and $K$-means clustering:
+where $\Theta := \{ \{\mathbf{z}_1, \dots, \mathbf{z}_{K^\prime}\} \subset \mathbb{R}^D \mid K^\prime \leq K\}$ denotes the set of candidate solution sets $\mathcal{Z} \subset \mathbb{R}^D$ of cardinality at most $K$, and $d$ denotes the per-point squared Euclidean loss function, for example in archetypal analysis (see Section~\ref{subsubsec:alternative_aa_formulation}) and $K$-means clustering:
 \begin{equation}
     \label{eq:distances}
     d(\mathbf{x}_n, \mathcal{Z})
@@ -727,22 +727,25 @@ Consequently, any $\varepsilon$-coreset for $K$-means also satisfies Equation~\r
     \label{alg:coreset_aa}
     \begin{algorithmic}[1]
     \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, coreset size $\tilde{N} < N$
-    \State \textbf{Output:} Coreset $\tilde{\mathbf{X}}$
+    \State \textbf{Output:} Weighted coreset $\tilde{\mathcal{X}}$
     \State $\bar{\mathbf{x}} \gets \frac{1}{N} \sum_{n=1}^N \mathbf{x}_n$ \Comment{Compute mean of data}
     \For{$n = 1$ to $N$}
-        \State $q(\mathbf{x}_n) = \frac{d(\mathbf{x}_n, \bar{\mathbf{x}})^2}{\sum_{n^\prime=1}^N d(\mathbf{x}_{n^\prime}, \bar{\mathbf{x}})^2}$ \Comment{Compute sampling probability}
+        \State $q_n = \frac{\|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2}{\sum_{n^\prime=1}^N \|\mathbf{x}_{n^\prime} - \bar{\mathbf{x}}\|_2^2}$ \Comment{Sampling probability (standard AA coreset)}
     \EndFor
     \State $\tilde{\mathcal{X}} \gets \emptyset$
     \For{$\tilde{n} = 1$ to $\tilde{N}$}
-        \State $\tilde{\mathbf{x}}_{\tilde{n}} \sim q(\mathbf{x}_1, ..., \mathbf{x}_N)$ \Comment{Sample points with replacement}
-        \State $w_{\tilde{n}} = \frac{1}{\tilde{N} q(\tilde{\mathbf{x}}_{\tilde{n}})}$ \Comment{Assign weight}
-        \State $\tilde{\mathcal{X}} \gets \tilde{\mathcal{X}} \cup \left\{ \left( w_{\tilde{n}}, \mathbf{x}_{\tilde{n}} \right) \right\}$
+        \State $i_{\tilde{n}} \sim \operatorname{Categorical}(\mathbf{q})$ \Comment{Sample index with replacement}
+        \State $\tilde{\mathbf{x}}_{\tilde{n}} \gets \mathbf{x}_{i_{\tilde{n}}}$
+        \State $w_{\tilde{n}} \gets \frac{1}{\tilde{N} q_{i_{\tilde{n}}}}$ \Comment{Assign importance weight}
+        \State $\tilde{\mathcal{X}} \gets \tilde{\mathcal{X}} \cup \left\{ \left( w_{\tilde{n}}, \tilde{\mathbf{x}}_{\tilde{n}} \right) \right\}$
     \EndFor
     \State \textbf{Return:} $\tilde{\mathcal{X}} = \left\{ \left( w_{\tilde{n}}, \tilde{\mathbf{x}}_{\tilde{n}} \right) \right\}_{\tilde{n}=1}^{\tilde{N}}$
     \end{algorithmic}
 \end{algorithm}
 
-Accordingly the archetypal analysis objective from Equation~\ref{eq:objective} is adapted to incorporate weights
+Note that ParTIpy also supports the original $K$-means lightweight-coreset proposal distribution $q_n^{\mathrm{(lw)}} = \frac{1}{2N} + \frac{1}{2}\frac{\|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2}{\sum_{n^\prime=1}^N \|\mathbf{x}_{n^\prime} - \bar{\mathbf{x}}\|_2^2}$ \autocite{bachemScalableMeansClustering2018}, which guarantees the additive lightweight-coreset bound in Equation~\eqref{eq:coreset-cases} without requiring $\bar{\mathbf{x}} \in \operatorname{conv}(\mathcal{Z})$.
+
+Accordingly, the archetypal analysis objective from Equation~\ref{eq:objective} is adapted to incorporate the coreset weights:
 \begin{equation}
     \begin{aligned}
     \mathbf{A}, \mathbf{B}
@@ -754,16 +757,16 @@ Accordingly the archetypal analysis objective from Equation~\ref{eq:objective} i
     \end{aligned}
 \end{equation}
 
-where $\mathbf{W} := \operatorname{diag}(w_1, ..., w_{\tilde{N}})$ and $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$ denotes the subsampled data. Because the weights do not influence the update rule for $\mathbf{A}$ (since each $\mathbf{a}_n$ is updated independently), it suffices to replace $\mathbf{X}$ by $\tilde{\mathbf{X}}$. In contrast, the update rule for $\mathbf{B}$ must be adjusted to account for the weights; it depends on both $\tilde{\mathbf{X}}$ and the weighted matrix $\mathbf{W}\tilde{\mathbf{X}}$.\begin{equation}
+where $\mathbf{W} := \operatorname{diag}\!\left(\sqrt{w_1}, \dots, \sqrt{w_{\tilde{N}}}\right)$ contains the square-root importance weights and $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$ denotes the subsampled data. Because the positive row weights $w_{\tilde{n}} > 0$ do not alter the row-wise minimizers of $\mathbf{A}$ (since each row $\mathbf{a}_{\tilde{n}}^T$ is optimized independently), it suffices to replace $\mathbf{X}$ by $\tilde{\mathbf{X}}$ when updating $\mathbf{A}$. In contrast, the update rule for $\mathbf{B}$ must account for $\mathbf{W}$; it depends on both $\tilde{\mathbf{X}}$ and the weighted matrix $\mathbf{W}\tilde{\mathbf{X}}$:\begin{equation}
     \label{eq:cs_objective_B}
-    \mathbf{B} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \left\| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \mathbf{A} \mathbf{B} \tilde{\mathbf{X}} \right\|_F^2
+    \mathbf{B} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \left\| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \mathbf{A} \mathbf{B} \tilde{\mathbf{X}} \right\|_F^2.
 \end{equation}
 
 Originally the authors adapted the regularized nonnegative least squares (see Equation~\ref{eq:rnnls_update_B}) by recasting the update for $\mathbf{B}$ as
 \begin{equation}
     \begin{aligned}
         \mathbf{Z} &\gets \underset{\mathbf{Z} \in \mathbb{R}^{K \times D}}{\argmin} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \mathbf{A} \mathbf{Z}\|_F^2 \\
-        \mathbf{b}_k &\gets \underset{\mathbf{b}_k \in \mathbb{R}^{\tilde{N}}}{\argmin} \left\| \begin{bmatrix} \mathbf{z}_k \\ \lambda \end{bmatrix} - \begin{bmatrix} \tilde{\mathbf{X}}^T \\ \lambda \mathbf{1}_{\tilde{N}}^T \end{bmatrix} b_k \right\|_2^2
+        \mathbf{b}_k &\gets \underset{\mathbf{b}_k \in \mathbb{R}^{\tilde{N}}}{\argmin} \left\| \begin{bmatrix} \mathbf{z}_k \\ \lambda \end{bmatrix} - \begin{bmatrix} \tilde{\mathbf{X}}^T \\ \lambda \mathbf{1}_{\tilde{N}}^T \end{bmatrix} \mathbf{b}_k \right\|_2^2 \quad \text{ subject to } \quad \mathbf{b}_k \geq 0.
     \end{aligned}
 \end{equation}
 
@@ -784,14 +787,14 @@ To summarize, Algorithm \ref{alg:proto_coreset} shows how to adapt a generic arc
     \caption{Prototypical Algorithm Optimization using Coreset}
     \label{alg:proto_coreset}
     \begin{algorithmic}[1]
-    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, coreset weights $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$ number of archetypes $K$, max iterations $T$
+    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, square-root coreset weight matrix $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$, number of archetypes $K$, max iterations $T$
     \State \textbf{Initialize:} Archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$
     \For{$t = 1$ to $T$}
-        \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{N \times K}$:
+        \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{\tilde{N} \times K}$:
         \begin{equation}
         \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(\tilde{N}, K)} \| \tilde{\mathbf{X}} - {\mathbf{A}} \mathbf{Z} \|_F^2
         \end{equation}
-        \State Compute optimal weights $\mathbf{B} \in \mathbb{R}^{K \times N}$:
+        \State Compute optimal weights $\mathbf{B} \in \mathbb{R}^{K \times \tilde{N}}$:
         \begin{equation}
         \mathbf{B} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \mathbf{A} \mathbf{B} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
@@ -807,7 +810,7 @@ To summarize, Algorithm \ref{alg:proto_coreset} shows how to adapt a generic arc
     \begin{equation}
     \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(N, K)} \| \mathbf{X} - {\mathbf{A}} \mathbf{Z} \|_F^2
     \end{equation}
-    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \mathbf{Z}$
+    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}, \mathbf{Z}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -822,7 +825,7 @@ In particular, only the following adaptions are required
 \subsection{Relaxation of Archetype Constraints}
 \label{subsec:relaxation_archetype_constraints}
 
-We can relax the constraint that archetypes must be convex combinations of data points (i.e. that they must lie within the convex hull of the data).
+We can relax the constraint that archetypes must be convex combinations of data points (i.e.\ that they must lie within the convex hull of the data) by introducing a relaxation parameter $0 \leq \delta < 1$:
 \begin{equation}
 \label{eq:relaxed_objective_1}
     \begin{aligned}
@@ -834,11 +837,11 @@ We can relax the constraint that archetypes must be convex combinations of data 
     \end{aligned}
 \end{equation}
 
-Note that changing the constraint on $\mathbf{B}$ into two inequality constraints, the objective is still convex in $\mathbf{B}$ given a fixed $\mathbf{A}$ \autocite{morupArchetypalAnalysisMachine2012}. To optimize Equation~\ref{eq:relaxed_objective_1}, \textcite{morupArchetypalAnalysisMachine2012} first rewrite the objective by introducing a scaling vector $\boldsymbol{\alpha} \in \mathbb{R}_+^K$
+Note that changing the constraint on $\mathbf{B}$ into two inequality constraints preserves convexity in $\mathbf{B}$ given a fixed $\mathbf{A}$ \autocite{morupArchetypalAnalysisMachine2012}. To optimize Equation~\ref{eq:relaxed_objective_1}, \textcite{morupArchetypalAnalysisMachine2012} first rewrite the objective by introducing a scaling vector $\boldsymbol{\alpha} \in \mathbb{R}_+^K$
 \begin{equation}
 \label{eq:relaxed_objective_2}
     \begin{aligned}
-        \hat{\mathbf{A}}, \hat{\mathbf{B}} =& \; \underset{}{\argmin}
+        \hat{\mathbf{A}}, \hat{\mathbf{B}}, \hat{\boldsymbol{\alpha}} =& \; \underset{\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}}{\argmin}
         \| {\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X}\|_F^2 \quad \text{ subject to } \\
         & \mathbf{A} \in F(N, K) \\
         & \mathbf{B} \in F(K, N) \\
@@ -869,22 +872,22 @@ For $\mathbf{B}$ the gradient is given by
     \end{aligned}
 \end{equation}
 
-At each iteration, $\boldsymbol{\alpha}$ can be updated via projected gradient descent using the gradient
+At each iteration, $\boldsymbol{\alpha} \in \mathbb{R}^K$ can be updated via projected gradient descent using the vector gradient (extracting the diagonal entries of the $K \times K$ matrix derivative; see Section~\ref{subsec:relaxed_objective_grad})
 \begin{equation}
     \label{eq:relaxed_objective_grad_alpha_}
     \begin{aligned}
-        G^{(\alpha)} &= \nabla_{\alpha} \| {\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X}\|_F^2 \\
-        & = 2
-        \left[
+        \mathbf{g}^{(\boldsymbol{\alpha})} &= \nabla_{\boldsymbol{\alpha}} \| {\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X}\|_F^2 \\
+        & = 2 \operatorname{diag}_{\mathrm{vec}}
+        \left(
             \mathbf{{A}}^T \mathbf{{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T
             - \mathbf{{A}}^T \mathbf{{X}} \mathbf{X}^T \mathbf{B}^T
-        \right]
+        \right) \in \mathbb{R}^K
     \end{aligned}
 \end{equation}
 
-and the component-wise projection onto $[1-\delta, 1+\delta]$.
+and component-wise projection onto $[1-\delta, 1+\delta]$.
 
-The algorithm in outlined in Algorithm~\ref{alg:proto_relaxed_objective}.
+The algorithm is outlined in Algorithm~\ref{alg:proto_relaxed_objective}.
 
 \begin{algorithm}[H]
     \caption{Prototypical Algorithm for Objective with Relaxed Archetypal Constraints}
@@ -913,7 +916,7 @@ The algorithm in outlined in Algorithm~\ref{alg:proto_relaxed_objective}.
             \State \textbf{break}
         \EndIf
     \EndFor
-    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \mathbf{Z}$
+    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}, \mathbf{Z}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -923,7 +926,7 @@ If we seek to use coresets and relax the constraint that archetypes must lie wit
 \begin{equation}
 \label{eq:relaxed_weighted_objective}
     \begin{aligned}
-        \hat{\mathbf{A}}, \hat{\mathbf{B}} =& \; \underset{}{\argmin}
+        \hat{\mathbf{A}}, \hat{\mathbf{B}}, \hat{\boldsymbol{\alpha}} =& \; \underset{\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}}{\argmin}
         \| \mathbf{W} \tilde{\mathbf{X}} -  \mathbf{W} {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2 \quad \text{ subject to } \\
         & \mathbf{A} \in F(\tilde{N}, K) \\
         & \mathbf{B} \in F(K, \tilde{N}) \\
@@ -931,12 +934,12 @@ If we seek to use coresets and relax the constraint that archetypes must lie wit
     \end{aligned}
 \end{equation}
 
-As in Section~\ref{subsec:relaxation_archetype_constraints}, we can readily extends both the PCHA and the FW algorithm to the objective in Equation~\ref{eq:relaxed_weighted_objective}. Specifically, to update $\mathbf{A}$ we can use the simply use the gradient shown in Equation~\ref{eq:relaxed_objective_grad_A_}. To update $\mathbf{B}$ and $\boldsymbol{\alpha}$ we need to derive their gradient with respect to Equation~\ref{eq:relaxed_weighted_objective}. For $\mathbf{B}$ we have
+As in Section~\ref{subsec:relaxation_archetype_constraints}, we can readily extend both the PCHA and the FW algorithm to the objective in Equation~\ref{eq:relaxed_weighted_objective}. Specifically, to update $\mathbf{A}$ on $\tilde{\mathbf{X}}$ we use the gradient shown in Equation~\ref{eq:relaxed_objective_grad_A_} with $\mathbf{Z} = \operatorname{diag}(\boldsymbol{\alpha})\mathbf{B}\tilde{\mathbf{X}}$. Defining $\breve{\mathbf{A}} := \mathbf{W}\mathbf{A}$ and $\breve{\mathbf{X}} := \mathbf{W}\tilde{\mathbf{X}}$, the gradients with respect to $\mathbf{B}$ and $\boldsymbol{\alpha}$ for Equation~\ref{eq:relaxed_weighted_objective} are given by
 \begin{equation}
     \label{eq:relaxed_weighted_objective_grad_B_}
     \begin{aligned}
-        G^{(B)}
-        &= \nabla_{\mathbf{B}} \operatorname{RSS} \\
+        \mathbf{G}^{(\mathbf{B})}
+        &= \nabla_{\mathbf{B}} \widetilde{\operatorname{RSS}} \\
         &= 2
         \left[
             \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \tilde{\mathbf{X}}^T
@@ -945,34 +948,34 @@ As in Section~\ref{subsec:relaxation_archetype_constraints}, we can readily exte
     \end{aligned}
 \end{equation}
 
-as derived in Equation~\ref{eq:relaxed_weighted_objective_grad_B}. For $\boldsymbol{\alpha}$ we have
+as derived in Equation~\ref{eq:relaxed_weighted_objective_grad_B}, and for $\boldsymbol{\alpha} \in \mathbb{R}^K$ by
 \begin{equation}
     \label{eq:relaxed_weighted_objective_grad_alpha_}
     \begin{aligned}
-        G^{(\alpha)}
-        &= \nabla_{\boldsymbol{\alpha}} \operatorname{RSS} \\
-        & = 2
-        \left[
+        \mathbf{g}^{(\boldsymbol{\alpha})}
+        &= \nabla_{\boldsymbol{\alpha}} \widetilde{\operatorname{RSS}} \\
+        & = 2 \operatorname{diag}_{\mathrm{vec}}
+        \left(
             \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \tilde{\mathbf{X}}^T \mathbf{B}^T
             - \breve{\mathbf{A}}^T \breve{\mathbf{X}} \tilde{\mathbf{X}}^T \mathbf{B}^T
-        \right]
+        \right) \in \mathbb{R}^K
     \end{aligned}
 \end{equation}
 
-as derived in Equation~\ref{eq:relaxed_weighted_objective_grad_alpha}. The corresponding algorithm in outlined in Algorithm~\ref{alg:proto_relaxed_objective}
+as derived in Equation~\ref{eq:relaxed_weighted_objective_grad_alpha}. The corresponding algorithm is outlined in Algorithm~\ref{alg:proto_relaxed_weighted_objective}.
 
 \begin{algorithm}[H]
     \caption{Prototypical Algorithm for using Coresets and Relaxation of Archetypal Constraints}
     \label{alg:proto_relaxed_weighted_objective}
     \begin{algorithmic}[1]
-    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, Subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, coreset weights $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$ number of archetypes $K$, max iterations $T$
+    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, square-root coreset weight matrix $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$, number of archetypes $K$, max iterations $T$
     \State \textbf{Initialize:} Archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$, $\boldsymbol{\alpha} = \mathbf{1}_K$
     \For{$t = 1$ to $T$}
-        \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{N \times K}$:
+        \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{\tilde{N} \times K}$:
         \begin{equation}
         \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(\tilde{N}, K)} \| \tilde{\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
-        \State Compute optimal weights $\mathbf{B} \in \mathbb{R}^{K \times N}$:
+        \State Compute optimal weights $\mathbf{B} \in \mathbb{R}^{K \times \tilde{N}}$:
         \begin{equation}
         \mathbf{B} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
@@ -992,7 +995,7 @@ as derived in Equation~\ref{eq:relaxed_weighted_objective_grad_alpha}. The corre
     \begin{equation}
     \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(N, K)} \| \mathbf{X} - {\mathbf{A}} \mathbf{Z} \|_F^2
     \end{equation}
-    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \mathbf{Z}$
+    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}, \mathbf{Z}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -1046,21 +1049,21 @@ where $\sigma$ is a user-defined noise standard deviation.
 
 \subsubsection{Centering \& Scaling}
 
-By default we center the data matrix $\mathbf{X}$, and globally scale $\mathbf{X}$ by
+By default we center the data matrix $\mathbf{X}$ across samples, and globally scale $\mathbf{X}$ by its root-mean-square entry
 \begin{equation}
-    \lambda = \frac{\| X \|_F}{N D}.
+    \lambda = \frac{\| \mathbf{X} \|_F}{\sqrt{N D}}.
 \end{equation}
 
 This stabilizes the optimization, while translation and scaling invariance of the objective (see Section~\ref{subsubsec:translation_invariance} and Section~\ref{subsubsec:scale_invariance}) ensure that the optimal $\mathbf{A}, \mathbf{B}$ are unaffected by this preprocessing.
 
 \subsubsection{Convergence}
 
-Regardless of the objective and optimization algorithm, we use the moving average of the relative change in RSS, defined at iteration $t > 0$, as:
+Regardless of the objective and optimization algorithm, we monitor the moving average of the relative change in RSS (or robust M-estimator objective), defined at iteration $t \geq 2$ over the preceding $W_t = \min(t - 1, 20)$ transitions as:
 \begin{equation}
-    c_t = \frac{1}{\min(t, 20)} \sum_{\tau = 1}^{\min(t, 20)} \frac{\text{RSS}_{t-\tau} - \text{RSS}_{t-(\tau+1)}}{\text{RSS}_{t-(\tau+1)}}
+    c_t = \frac{1}{W_t} \sum_{\tau = 0}^{W_t - 1} \frac{\text{RSS}_{t-\tau} - \text{RSS}_{t-\tau-1}}{\text{RSS}_{t-\tau-1}}.
 \end{equation}
 
-We terminate the optimization if $c_t \geq 0$ or $|c_t| < 10^{-4}$.
+After a minimum number of warm-up iterations, we terminate the optimization if $c_t \geq 0$ or $|c_t| < 10^{-4}$.
 
 \subsubsection{Multiple Restarts}
 
@@ -1076,17 +1079,16 @@ There is no universally optimal method for selecting the number of archetypes \a
 
 \subsection{Variance Explained}
 
-For a given number of archetypes, the variance explained is computed as
+For a given number of archetypes, the variance explained is computed relative to the centered total sum of squares $\text{TSS} = \| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2$ (with $\bar{\mathbf{x}} = \frac{1}{N} \mathbf{X}^T \mathbf{1}_N$):
 \begin{equation}
     \begin{aligned}
         R^2
         &= \frac{\text{TSS} - \text{RSS}}{\text{TSS}} \\
         &= 1 - \frac{\text{RSS}}{\text{TSS}} \\
-        &= 1 - \frac{\| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \|_F^2}{\| \mathbf{X} \|_F^2}
+        &= 1 - \frac{\| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \|_F^2}{\| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2},
     \end{aligned}
 \end{equation}
-
-where $\mathbf{A}, \mathbf{B}$ denote the optimized coefficient matrices.
+where $\mathbf{A}, \mathbf{B}$ denote the optimized coefficient matrices (when $\mathbf{X}$ is already mean-centered, $\bar{\mathbf{x}} = \mathbf{0}$ and $\text{TSS} = \|\mathbf{X}\|_F^2$).
 
 An "elbow" in this curve indicates that adding another archetype does not capture substantially more variance \autocite{cutlerArchetypalAnalysis1994,morupArchetypalAnalysisMachine2012, eugsterSpiderManHeroArchetypal2009}.
 
@@ -1119,25 +1121,26 @@ where $S_K$ is the set of all permutations of $\{1, ..., K\}$, and the cost func
     c(\mathbf{z}_k, \mathbf{z}_{k^\prime}) = \left\| \mathbf{z}_k - \mathbf{z}_{k^\prime} \right\|_2.
 \end{equation}
 
-We then compute the boostrap variance per archetype $k$ as
+Denoting the aligned bootstrap archetypes by $\tilde{\mathbf{z}}_k^{(t)} := \mathbf{z}_{\sigma^{(t)}(k)}^{(t)}$, we compute the bootstrap variance per archetype $k$ as
 \begin{equation}
-    v_k = \frac{1}{T D} \sum_{t=1}^T \left\| \mathbf{z}_k^{(t)} - \bar{\mathbf{z}}_k \right\|_2^2,
+    v_k = \frac{1}{T D} \sum_{t=1}^T \left\| \tilde{\mathbf{z}}_k^{(t)} - \bar{\mathbf{z}}_k \right\|_2^2,
 \end{equation}
 
-where the mean archetype is defined as $\bar{\mathbf{z}}_k = \frac{1}{T} \sum_{t=1}^T \mathbf{z}_k^{(t)}$.
+where the mean aligned archetype is defined as $\bar{\mathbf{z}}_k = \frac{1}{T} \sum_{t=1}^T \tilde{\mathbf{z}}_k^{(t)}$.
 
 The variance $v_k$ serves as a measure of the stability of archetype $k$: a low variance indicates a robust and well-defined archetype, whereas a high variance suggests sensitivity to resampling.
 
 \section{Archetype Characterization}
 \label{sec:archetype_character}
 
-To characterize each archetype $k$, we define a smooth weighting over all cells $n$ using a squared exponential kernel:
+To characterize each archetype $k$, we define a smooth weighting over all cells $n$ using a squared exponential kernel with a two-stage normalization (first normalizing each cell's affinity across archetypes, then normalizing each archetype's weights across cells):
 \begin{equation}
-    w_{kn} = \frac{
+    \tilde{w}_{kn} = \frac{
         \exp \left[ - \frac{\| \mathbf{z}_k - \mathbf{x}_n \|_2^2 }{ 2 \ell^2} \right]
         }{
-        \sum_{n^\prime=1}^N \exp \left[ - \frac{\| \mathbf{z}_k - \mathbf{x}_{n^\prime} \|_2^2 }{ 2 \ell^2} \right]
-        }, \quad \mathbf{W} \in [0, 1]^{K \times N}
+        \sum_{k^\prime=1}^K \exp \left[ - \frac{\| \mathbf{z}_{k^\prime} - \mathbf{x}_n \|_2^2 }{ 2 \ell^2} \right]
+        }, \qquad
+    w_{kn} = \frac{\tilde{w}_{kn}}{\sum_{n^\prime=1}^N \tilde{w}_{kn^\prime}}, \quad \mathbf{W} \in [0, 1]^{K \times N}.
 \end{equation}
 
 Thereby, cells that are close to an archetype get a large weight for that archetype.
@@ -1168,16 +1171,16 @@ For categorical covariates, we first one-hot encode the covariate yielding some 
     \tilde{h}_{nc} = \frac{h_{nc}}{\sum_{n^\prime=1}^N h_{n^\prime c}}, \quad \tilde{\mathbf{H}} \in [0, 1]^{N \times C}
 \end{equation}
 
-This normalization ensures that archetype scores are not biased by class size. Then multiplying the weight matrix $\mathbf{W}$ with $\tilde{\mathbf{H}}$ yields enrichment scores per archetype per category.
+This normalization ensures that archetype scores are not biased by class size. Multiplying the weight matrix $\mathbf{W}$ with $\tilde{\mathbf{H}}$ and row-normalizing across categories yields relative enrichment scores per archetype and category:
 \begin{equation}
-    \mathbf{S} = \mathbf{W} \tilde{\mathbf{H}} \in \mathbb{R}_+^{K \times C}
+    \tilde{\mathbf{S}} = \mathbf{W} \tilde{\mathbf{H}} \in \mathbb{R}_+^{K \times C}, \qquad s_{kc} = \frac{\tilde{s}_{kc}}{\sum_{c^\prime=1}^C \tilde{s}_{kc^\prime}}, \quad \mathbf{S} \in [0, 1]^{K \times C}.
 \end{equation}
 
 \subsection{Enrichment Analysis}
 
-To perform enrichment analysis we use decoupler-py \autocite{badiaDecoupler2022}. By default, we use the univariate linear model (ULM) implemented in the package. Briefly, given some gene set with weights $\mathbf{w} = \left[w_1, ..., w_G\right]^T$, the ULM method models the expression profile of archetype $k$, denoted $\mathbf{y}^{(Z)}_{k}$, as
+To perform enrichment analysis we use decoupler-py \autocite{badiaDecoupler2022}. By default, we use the univariate linear model (ULM) implemented in the package. Briefly, given some gene set with weights $\mathbf{w} = \left[w_1, ..., w_G\right]^T \in \mathbb{R}^G$, the ULM method models the expression profile of archetype $k$, denoted $\mathbf{y}^{(\mathbf{Z})}_{k} \in \mathbb{R}^G$, as
 \begin{equation}
-    \mathbf{y}^{(Z)}_{k} = \beta_0 + \beta_1 \mathbf{w} + \mathbf{\epsilon}_{k}.
+    \mathbf{y}^{(\mathbf{Z})}_{k} = \beta_0 \mathbf{1}_G + \beta_1 \mathbf{w} + \boldsymbol{\epsilon}_{k}.
 \end{equation}
 
 Intuitively, if genes with higher weights tend to be more highly expressed in archetype $k$, the coefficient $\beta_1$ will be large. Conversely, if the weights are unrelated to expression, $\beta_1$ will be close to zero.
@@ -1306,7 +1309,7 @@ and that for each archetype there exists one data point that is only used to def
     \forall k \in \{1, ..., K\} \exists n \in \{1, ..., N\} \; b_{k n} > 0 \; \land \; b_{k^\prime n} = 0 \; \forall k^\prime \neq k
 \end{equation}
 
-then the objective does not suffer from rotational ambiguity. I.e. any orthogonal matrix $\mathbf{Q} \in \mathbb{R}^{K \times K}$ that satisfies
+then the objective does not suffer from rotational (or general invertible linear) ambiguity. That is, any invertible matrix $\mathbf{Q} \in \mathbb{R}^{K \times K}$ yielding $\tilde{\mathbf{A}} = \mathbf{A}\mathbf{Q} \in F(N, K)$ and $\tilde{\mathbf{B}} = \mathbf{Q}^{-1}\mathbf{B} \in F(K, N)$ such that
 \begin{equation}
     \begin{aligned}
     \| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X}\|_F^2
@@ -1321,7 +1324,7 @@ Condition 1 implies that $\mathbf{A}$ has at least $K$ rows that have only one n
 
 Condition 2 implies that $\mathbf{B}$ has at least $K$ columns that have only one non-zero value.
 
-Example: If we had $3$ archetpyes, the following weight matrices $\mathbf{A}$, $\mathbf{B}$ would satisfy these conditions
+Example: If we had $3$ archetypes, the following weight matrices $\mathbf{A}$, $\mathbf{B}$ would satisfy these conditions
 \begin{equation}
     \mathbf{A} =
     \left[
@@ -1348,29 +1351,30 @@ Example: If we had $3$ archetpyes, the following weight matrices $\mathbf{A}$, $
 
 %Remark, these conditions mean that both $\mathbf{A}$ and $\mathbf{B}$ have rank $K$ (i.e. $K$ linearly indendent columns / rows).
 
-Let $\mathbf{Q} \in \mathbf{R}^{K \times K}$ be some invertible matrix
+Let $\mathbf{Q} \in \mathbb{R}^{K \times K}$ be some invertible matrix such that
 \begin{equation}
-    \mathbf{A} \mathbf{B} \mathbf{X} = \mathbf{A} \mathbf{Q} \mathbf{Q}^{-1} \mathbf{B} \mathbf{X} = \tilde{\mathbf{A}} \tilde{\mathbf{B}} \mathbf{X}
+    \mathbf{A} \mathbf{B} \mathbf{X} = \mathbf{A} \mathbf{Q} \mathbf{Q}^{-1} \mathbf{B} \mathbf{X} = \tilde{\mathbf{A}} \tilde{\mathbf{B}} \mathbf{X},
+\end{equation}
+with $\tilde{\mathbf{A}} := \mathbf{A}\mathbf{Q}$ and $\tilde{\mathbf{B}} := \mathbf{Q}^{-1}\mathbf{B}$.
+
+Requiring that $\tilde{\mathbf{A}} \in F(N, K)$ and $\tilde{\mathbf{B}} \in F(K, N)$ (i.e.\ that both $\tilde{\mathbf{A}}$ and $\tilde{\mathbf{B}}$ remain row-stochastic), we can derive the properties that $\mathbf{Q}$ must fulfill.
+
+First, since we require $\tilde{\mathbf{A}} \geq 0$, $\mathbf{A} \geq 0$, $\tilde{\mathbf{A}} = \mathbf{A} \mathbf{Q}$, and Equation~\eqref{eq:cond1} holds, we must have $\mathbf{Q} \geq 0$.
+
+Proof: Any column $k \in \{1, \dots, K\}$ of $\tilde{\mathbf{A}} = \mathbf{A} \mathbf{Q}$ is given by a linear combination of the columns of $\mathbf{A}$:
+\begin{equation}
+    (\mathbf{A} \mathbf{Q})_{:, k} = \mathbf{A} \mathbf{q}_{:, k} = \sum_{k^\prime = 1}^K \mathbf{a}_{:, k^\prime} q_{k^\prime, k}.
 \end{equation}
 
-Requiring that $\tilde{\mathbf{A}} \in F(N, K)$ and $\tilde{\mathbf{B}} \in F(K, N)$ (i.e. that both $\tilde{\mathbf{A}}$, $\tilde{\mathbf{B}}$ are still row-stochastic), we can derive the following properties that $\mathbf{Q}$ must fullfull.
+If any coefficient $q_{k^\prime, k}$ were negative, then the resulting vector would have a negative entry at the row index $n^\prime \in \{1, \dots, N\}$ where $a_{n^\prime, k^\prime} = 1$ and $a_{n^\prime, j} = 0$ for all $j \neq k^\prime$ by Condition~1 (see also the example matrices above).
 
-First, since we require $\tilde{\mathbf{A}} \geq 0$, and $\mathbf{A} \geq 0$, and $\tilde{\mathbf{A}} = \mathbf{A} \mathbf{Q}^{-1}$, and Equation~\eqref{eq:cond1} must hold, we know that $\mathbf{Q} \geq 0$.
+However, since we require $\sum_{k^\prime = 1}^K \mathbf{a}_{:, k^\prime} q_{k^\prime, k} \geq 0$, no element of $\mathbf{q}_{:, k}$ can be negative; since this holds for every $k \in \{1, \dots, K\}$, $\mathbf{Q}$ must be non-negative.
 
-Proof: Any column $k \in \{1, ..., K\}$ of $Q A$ is given by a linear combination of the columns of $A$
-\begin{equation}
-    (Q A)_{:, k} = A q_{:, k} = \sum_{k^\prime = 1}^K a_{:, k} q_{k^\prime, k}
-\end{equation}
+Second, since we require $\tilde{\mathbf{B}} \geq 0$, $\mathbf{B} \geq 0$, $\tilde{\mathbf{B}} = \mathbf{Q}^{-1} \mathbf{B}$, and Equation~\eqref{eq:cond2} holds (so for each $k^\prime$ there exists a column $n^\prime$ of $\mathbf{B}$ proportional to $\mathbf{e}_{k^\prime}$), an analogous argument on the columns $(\mathbf{Q}^{-1}\mathbf{B})_{:, n^\prime}$ shows that $\mathbf{Q}^{-1} \geq 0$.
 
-Now if any coefficient $q_{1, k}, ..., q_{K, k}$ is negative, then the resulting vector must have at least one negative element, since according to condition one, for every column vector there exists some index $n^\prime \in \{1, ..., N\}$ where the value corresponds to one, and for all other column vectors, the value at that index is zero. (see also the example matrices above)
+Then, since both $\mathbf{Q}$ and $\mathbf{Q}^{-1}$ are non-negative, Lemma~1.1 from \textcite{mincNonnegativeMatrices1988} states that $\mathbf{Q}$ must be a generalized permutation matrix, i.e.\ there exists a diagonal matrix $\mathbf{D} \in \mathbb{R}^{K \times K}$ with strictly positive diagonal entries and a permutation matrix $\mathbf{P} \in \mathbb{R}^{K \times K}$ such that $\mathbf{Q} = \mathbf{D} \mathbf{P}$.
 
-However, since we require that $\sum_{k^\prime = 1}^K a_{:, k} q_{k^\prime, k} \geq 0$, no element of $q_{:, k}$ can be negative, and this applies to any column $k \in \{1, ..., K\}$, so $Q$ must be non-negative.
-
-Second, since we require $\tilde{\mathbf{B}} \geq 0$, and $\mathbf{B} \geq 0$, and $\tilde{\mathbf{B}} = \mathbf{Q}^{-1} \mathbf{B}$, and Equation~\eqref{eq:cond2} must hold, we know that $\mathbf{Q}^{-1} \geq 0$. The proof is analogous to the proof above.
-
-Then, since $\mathbf{Q}$ and $\mathbf{Q}^{-1}$ are non-negative, Lemma 1.1 from \textcite{mincNonnegativeMatrices1988} states that $\mathbf{Q}$ must be a generalized permutation matrix, i.e. there exists some diagonal matrix $\mathbf{D} \in \mathbb{R}^{K \times K}$ and permutation matrix $\mathbf{P} \in \mathbb{R}^{K \times K}$ such that $\mathbf{Q} = \mathbf{D} \mathbf{P}$.
-
-Third, since we require $\tilde{\mathbf{A}} \mathbf{1}_K = \mathbf{1}_N = \mathbf{A} \mathbf{Q} \mathbf{1}_K = \mathbf{1}_N$, we know that $\mathbf{Q} \mathbf{1}_K = \mathbf{1}_K$ and thus $\mathbf{Q} \in F(K, K)$ (i.e. $\mathbf{Q}$ must be a row-stochastic matrix)
+Third, since we require $\tilde{\mathbf{A}} \mathbf{1}_K = \mathbf{A} \mathbf{Q} \mathbf{1}_K = \mathbf{1}_N$ and the rows of $\mathbf{A}$ contain all $K$ standard basis vectors $\mathbf{e}_1^T, \dots, \mathbf{e}_K^T$ by Equation~\eqref{eq:cond1}, it follows directly that $\mathbf{Q} \mathbf{1}_K = \mathbf{1}_K$, and thus $\mathbf{Q} \in F(K, K)$ (i.e.\ $\mathbf{Q}$ is row-stochastic).
 
 Then, this means that $\mathbf{Q}$ must be a permutation matrix since
 \begin{equation}
@@ -1403,7 +1407,7 @@ Let $\mathbf Z := \mathbf{B} \mathbf{X} \in \mathbb R^{K\times D}$. With $\mathb
 
 As shown in Section~\ref{subsec:convexity_simplex}, the feasible set is convex. We now rewrite the objective in canonical quadratic form.
 
-Defining the vectorizations
+Defining the row-wise vectorizations
 \begin{equation}
     \begin{aligned}
         \operatorname{vec}(\mathbf{X}) &= \begin{bmatrix} x_{11} & ... & x_{1D} & ... & x_{N1} & ... & x_{ND} \end{bmatrix}^T \in \mathbb{R}^{ND} \\
@@ -1455,7 +1459,7 @@ with
         = \mathbf{I}_N \otimes \mathbf{Z} \mathbf{Z}^T
         \\
         \mathbf{c}^T &= - 2 \operatorname{vec}(\mathbf{X})^T \mathbf{Z}_{\otimes} \\
-        \mathbf{C} &= \mathbf{1}_K^T \otimes \mathbf{I}_N
+        \mathbf{C} &= \mathbf{I}_N \otimes \mathbf{1}_K^T
     \end{aligned}
 \end{equation}
 
@@ -1550,31 +1554,31 @@ To compute the gradient of the unconstrained objective with respect to $\mathbf{
     \begin{aligned}
         \operatorname{RSS} &= \| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X}\|_F^2 \\
         &= \operatorname{tr} \left( \left( \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \right)^T \left( \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \right) \right) \\
-        &=  \operatorname{tr}(\mathbf{X}^T \mathbf{X}) - \operatorname{tr}(\mathbf{X}^T \mathbf{A} B \mathbf{X}) - \operatorname{tr}(\mathbf{X}^T \mathbf{B}^T \mathbf{A}^T \mathbf{X}) + \operatorname{tr}(\mathbf{X}^T \mathbf{B}^T \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X}) \\
+        &=  \operatorname{tr}(\mathbf{X}^T \mathbf{X}) - \operatorname{tr}(\mathbf{X}^T \mathbf{A} \mathbf{B} \mathbf{X}) - \operatorname{tr}(\mathbf{X}^T \mathbf{B}^T \mathbf{A}^T \mathbf{X}) + \operatorname{tr}(\mathbf{X}^T \mathbf{B}^T \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X}) \\
         &=  \operatorname{tr}(\mathbf{X}^T \mathbf{X}) - 2 \operatorname{tr}(\mathbf{X}^T \mathbf{A} \mathbf{B} \mathbf{X}) + \operatorname{tr}(\mathbf{X}^T \mathbf{B}^T \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X}) \\
     \end{aligned}
 \end{equation}
-where we used that for any $\mathbf{G}, \mathbf{H} \in \mathbb{R}^{N \times N}$ it is true that $\operatorname{tr}(\mathbf{G} + \mathbf{H}) = \operatorname{tr}(\mathbf{G})+\operatorname{tr}(\mathbf{H})$ and $\operatorname{tr}(\mathbf{G}^T)=\operatorname{tr}(\mathbf{G})$
+where we used that for any $\mathbf{G}, \mathbf{H} \in \mathbb{R}^{D \times D}$ it holds that $\operatorname{tr}(\mathbf{G} + \mathbf{H}) = \operatorname{tr}(\mathbf{G})+\operatorname{tr}(\mathbf{H})$ and $\operatorname{tr}(\mathbf{G}^T)=\operatorname{tr}(\mathbf{G})$.
 
-Next we will use Equation 101 from \textcite{petersenMatrixCookbook2012} which states that for any matrices $G, H, J \in \mathbb{R}^{N \times N}$ we have\begin{equation}
+Next we use Equation~101 from \textcite{petersenMatrixCookbook2012}, which states that for any conformable matrices $\mathbf{G} \in \mathbb{R}^{m \times p}$, $\mathbf{H} \in \mathbb{R}^{p \times q}$, and $\mathbf{J} \in \mathbb{R}^{q \times m}$,\begin{equation}
     \label{eq:cookbook_101}
-    \frac{\partial}{\partial H}\operatorname{tr}(GHJ) = G^T J^T
+    \frac{\partial}{\partial \mathbf{H}}\operatorname{tr}(\mathbf{G}\mathbf{H}\mathbf{J}) = \mathbf{G}^T \mathbf{J}^T,
 \end{equation}
 
-and Equation 116 which states that for any matrices $G, H, J \in \mathbb{R}^{N \times N}$ we have
+and Equation~116, which states that for any conformable matrices $\mathbf{G} \in \mathbb{R}^{q \times m}$, $\mathbf{H} \in \mathbb{R}^{p \times q}$, and $\mathbf{J} \in \mathbb{R}^{p \times p}$,
 \begin{equation}
     \label{eq:cookbook_116}
-    \frac{\partial}{\partial H}\operatorname{tr}(G^T H^T J H G) = J^T H G G^T + J H G G^T
+    \frac{\partial}{\partial \mathbf{H}}\operatorname{tr}(\mathbf{G}^T \mathbf{H}^T \mathbf{J} \mathbf{H} \mathbf{G}) = \mathbf{J}^T \mathbf{H} \mathbf{G} \mathbf{G}^T + \mathbf{J} \mathbf{H} \mathbf{G} \mathbf{G}^T.
 \end{equation}
 
 So computing the gradient of the RSS with respect to $\mathbf{A}$ we have
 \begin{equation}
     \label{eq:gradA}
     \begin{aligned}
-        G^{(\mathbf{A})} &= \nabla_\mathbf{A} \operatorname{RSS} \\
+        \mathbf{G}^{(\mathbf{A})} &= \nabla_\mathbf{A} \operatorname{RSS} \\
         &=\nabla_\mathbf{A} \left[ \operatorname{tr}(\mathbf{X}^T \mathbf{X}) - 2 \operatorname{tr}(\mathbf{X}^T \mathbf{A} \mathbf{B} \mathbf{X}) + \operatorname{tr}(\mathbf{X}^T \mathbf{B}^T \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X}) \right] \\
-        &= - 2 \nabla_\mathbf{A} \operatorname{tr}(\underbrace{\mathbf{X}^T}_{G} \underbrace{\mathbf{A}}_{H} \underbrace{\mathbf{B} \mathbf{X}}_{J}) + \nabla_\mathbf{A} \operatorname{tr}(\underbrace{(\mathbf{B} X)^T}_{G^T} \underbrace{\mathbf{A}^T}_{H^T} \underbrace{\mathbf{I}}_{J} \underbrace{\mathbf{A}}_{H} \underbrace{\mathbf{B} \mathbf{X}}_{G}) \\
-        &= - 2 \mathbf{X} \mathbf{X}^T \mathbf{B}^T + \left( \mathbf{I}^T \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T + \mathbf{I} \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T \right) \\
+        &= - 2 \nabla_\mathbf{A} \operatorname{tr}(\underbrace{\mathbf{X}^T}_{\mathbf{G}} \underbrace{\mathbf{A}}_{\mathbf{H}} \underbrace{\mathbf{B} \mathbf{X}}_{\mathbf{J}}) + \nabla_\mathbf{A} \operatorname{tr}(\underbrace{(\mathbf{B} \mathbf{X})^T}_{\mathbf{G}^T} \underbrace{\mathbf{A}^T}_{\mathbf{H}^T} \underbrace{\mathbf{I}_N}_{\mathbf{J}} \underbrace{\mathbf{A}}_{\mathbf{H}} \underbrace{\mathbf{B} \mathbf{X}}_{\mathbf{G}}) \\
+        &= - 2 \mathbf{X} \mathbf{X}^T \mathbf{B}^T + \left( \mathbf{I}_N^T \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T + \mathbf{I}_N \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T \right) \\
         &= - 2 \mathbf{X} \mathbf{X}^T \mathbf{B}^T + 2 \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T \\
         &= 2 \left( \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T - \mathbf{X} \mathbf{X}^T \mathbf{B}^T \right) \\
         &= 2 \left( \mathbf{A} \mathbf{Z} \mathbf{Z}^T - \mathbf{X} \mathbf{Z}^T \right)
@@ -1597,42 +1601,43 @@ Similarly, computing the gradient of the RSS with respect to $\mathbf{B}$ we hav
 \subsection{Gradient of l1-Normalization}
 \label{subsec:gradl1}
 
-Let $\mathbf{p} \in \mathbb{R}^K$. Define $\mathbf{r} \in \mathbb{R}^K$ element-wise as
+Let $\mathbf{p} \in \mathbb{R}^K$ with $\max_k p_k > 0$. Define $\mathbf{r} \in \mathbb{R}^K$ element-wise as
 \begin{equation}
     {r}_k = \frac{\max(p_k, 0)}{\sum_{k^{\prime \prime}=1}^K \max(p_{k^{\prime \prime}}, 0)} = \frac{q_k}{\sum_{k^{\prime \prime}=1}^K q_{k^{\prime \prime}}}
 \end{equation}
 
 where we define $q_k = \max(p_k, 0)$.
 
-Then the gradient $\frac{d \mathbf{r}}{d \mathbf{p}} \in \mathbb{R}^{K \times K}$ is given by the chain rule
+At points where $p_k \neq 0$ for all $k$, the Jacobian $\frac{\partial \mathbf{r}}{\partial \mathbf{p}} \in \mathbb{R}^{K \times K}$ is given by the chain rule
 \begin{equation}
-    \frac{d \mathbf{r}}{d \mathbf{p}} = \frac{d \mathbf{r}}{d \mathbf{q}} \frac{d \mathbf{q}}{d \mathbf{p}}
+    \frac{\partial \mathbf{r}}{\partial \mathbf{p}} = \frac{\partial \mathbf{r}}{\partial \mathbf{q}} \frac{\partial \mathbf{q}}{\partial \mathbf{p}}.
 \end{equation}
 
-The gradient of the rectified linear unit is given by
+The Jacobian of the element-wise rectified linear unit (for $p_k \neq 0$) is
 \begin{equation}
-    \frac{d \mathbf{q}}{d \mathbf{p}} = \operatorname{diag} \begin{bmatrix}
-        \mathds{1} \left[ p_1 \geq 0 \right] & ... & \mathds{1} \left[ p_K \geq 0 \right]
-    \end{bmatrix}^T
+    \frac{\partial \mathbf{q}}{\partial \mathbf{p}} = \operatorname{diag} \begin{bmatrix}
+        \mathds{1} \left[ p_1 > 0 \right] & \dots & \mathds{1} \left[ p_K > 0 \right]
+    \end{bmatrix},
 \end{equation}
+while at $p_k = 0$ the subdifferential of $\max(p_k, 0)$ is $[0, 1]$.
 
-While the gradient of the normalization is given by (see derivation below)
+The Jacobian of the $\ell_1$-normalization map is given by (see derivation below)
 \begin{equation}
-    \frac{d \mathbf{r}}{d \mathbf{q}} =
-    \frac{\left( \sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}\right) I_K - \mathbf{q} \mathbf{1}_K^T}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}
+    \frac{\partial \mathbf{r}}{\partial \mathbf{q}} =
+    \frac{\left( \sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}\right) \mathbf{I}_K - \mathbf{q} \mathbf{1}_K^T}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}.
 \end{equation}
 
 Thus we have
 \begin{equation}
-    \frac{d \mathbf{r}}{d \mathbf{p}} =
-    \frac{\left( \sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}\right) I_K - \mathbf{q} \mathbf{1}_K^T}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}} \operatorname{diag} \begin{bmatrix}
-        \mathds{1} \left[ p_1 > 0 \right] & ... & \mathds{1} \left[ p_K > 0 \right]
-    \end{bmatrix}^T
+    \frac{\partial \mathbf{r}}{\partial \mathbf{p}} =
+    \frac{\left( \sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}\right) \mathbf{I}_K - \mathbf{q} \mathbf{1}_K^T}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}} \operatorname{diag} \begin{bmatrix}
+        \mathds{1} \left[ p_1 > 0 \right] & \dots & \mathds{1} \left[ p_K > 0 \right]
+    \end{bmatrix}.
 \end{equation}
 
-The gradient $\frac{d \mathbf{r}}{d \mathbf{p}} \in \mathbb{R}^{K \times K}$ has the form
+The Jacobian $\frac{\partial \mathbf{r}}{\partial \mathbf{q}} \in \mathbb{R}^{K \times K}$ has the form
 \begin{equation}
-    \frac{d \mathbf{r}}{d \mathbf{q}} =
+    \frac{\partial \mathbf{r}}{\partial \mathbf{q}} =
         \left[
             \begin{array}{ccc}
                 \frac{\partial r_1}{\partial q_1} & ... & \frac{\partial r_1}{\partial q_K} \\
@@ -1653,24 +1658,23 @@ The off-diagonal terms (i.e. $k \neq k^\prime$) are given by
     \end{aligned}
 \end{equation}
 
-To compute the diagonal terms we need to use the chain rule and can re-use the result from above
+To compute the diagonal terms we apply the product rule and reuse the derivative above:
 \begin{equation}
     \begin{aligned}
         \frac{\partial r_k}{\partial q_{k}}
         &= \frac{\partial}{\partial q_{k}} \frac{{q_k}}{\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}} \\
-        &= \frac{\partial}{\partial q_{k}} \left[\left(\frac{\partial}{\partial q_{k}} q_k \right) \left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{-1} \right]
-        + \left[ q_{k} \left(\frac{\partial}{\partial q_{k}} \left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{-1} \right) \right] \\
-        &= \left[ 1 \left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{-1}\right] + \left[ - \frac{q_k}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}} \right] \\
+        &= \left(\frac{\partial}{\partial q_{k}} q_k \right) \left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{-1}
+        + q_{k} \left(\frac{\partial}{\partial q_{k}} \left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{-1} \right) \\
+        &= \left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{-1} - \frac{q_k}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}} \\
         &= \frac{\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}
-        - \frac{q_k}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}} \\
-        %&= \frac{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right) - x_k}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}
+        - \frac{q_k}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}.
     \end{aligned}
 \end{equation}
 
-Now putting everything together we have
+Now putting everything together we obtain
 \begin{equation}
-    \frac{d \mathbf{r}}{d \mathbf{q}} =
-    \frac{\left( \sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}\right) I_K - \mathbf{q} \mathbf{1}_K^T}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}
+    \frac{\partial \mathbf{r}}{\partial \mathbf{q}} =
+    \frac{\left( \sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}}\right) \mathbf{I}_K - \mathbf{q} \mathbf{1}_K^T}{\left(\sum_{k^{\prime \prime}=1}^K {q}_{k^{\prime \prime}} \right)^{2}}.
 \end{equation}
 
 \subsection{Gradient of Objective with Relaxed Archetype Constraints}
@@ -1680,8 +1684,9 @@ Given the objective
 \begin{equation}
 \label{eq:relaxed_objective_standard}
     \begin{aligned}
-        \hat{\mathbf{A}}, \hat{\mathbf{B}} =& \; \underset{\begin{subarray}{c} \mathbf{A} \in \mathbb{R}^{N \times K} \\
-        \mathbf{B} \in \mathbb{R}^{K \times N} \end{subarray}}{\argmin}
+        \hat{\mathbf{A}}, \hat{\mathbf{B}}, \hat{\boldsymbol{\alpha}} =& \; \underset{\begin{subarray}{c} \mathbf{A} \in \mathbb{R}^{N \times K} \\
+        \mathbf{B} \in \mathbb{R}^{K \times N} \\
+        \boldsymbol{\alpha} \in \mathbb{R}^K \end{subarray}}{\argmin}
         \| {\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X}\|_F^2 \quad \text{ subject to } \\
         & \mathbf{A} \geq 0, \quad \mathbf{A} \mathbf{1}_K = \mathbf{1}_N \\
         & \mathbf{B} \geq 0, \quad \mathbf{B} \mathbf{1}_N = \mathbf{1}_K \\
@@ -1751,28 +1756,30 @@ Computing the gradient of the RSS with respect to $\mathbf{B}$ we have
     \end{aligned}
 \end{equation}
 
-Finally, computing the gradient of the RSS with respect to $\boldsymbol{\alpha}$ we have
+Finally, to compute the gradient of the RSS with respect to the vector $\boldsymbol{\alpha} \in \mathbb{R}^K$, let $\mathbf{H} := \operatorname{diag}(\boldsymbol{\alpha}) \in \mathbb{R}^{K \times K}$. Differentiating first with respect to the full matrix $\mathbf{H}$ gives
 \begin{equation}
-    \label{eq:relaxed_objective_grad_alpha}
     \begin{aligned}
-        G^{(\alpha)} &= \nabla_{\alpha} \operatorname{RSS} \\
-        &= \nabla_{\alpha}
-        \left[
-            \operatorname{tr}\left( \mathbf{X}^T \mathbf{X} \right)
-            - 2 \operatorname{tr} \left( \mathbf{{X}}^T \mathbf{{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \right)
-            + \operatorname{tr} \left( \mathbf{X}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{{A}}^T \mathbf{{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \right)
-        \right] \\
+        \nabla_{\mathbf{H}} \operatorname{RSS}
         &=
-            - 2 \nabla_B \operatorname{tr}(\underbrace{\mathbf{{X}}^T \mathbf{{A}}}_{G} \underbrace{\operatorname{diag}(\boldsymbol{\alpha})}_{H} \underbrace{\mathbf{B} \mathbf{X}}_{J})
-            + \nabla_B \operatorname{tr}(\underbrace{\mathbf{X}^T \mathbf{B}^T }_{G^T} \underbrace{\operatorname{diag}(\boldsymbol{\alpha})}_{H^T} \underbrace{\mathbf{{A}}^T \mathbf{{A}}}_{J} \underbrace{\operatorname{diag}(\boldsymbol{\alpha})}_{H} \underbrace{\mathbf{B} \mathbf{X}}_{G}) \\
-        & =
-            -2 \mathbf{{A}}^T \mathbf{{X}} \mathbf{X}^T \mathbf{B}^T
-            +2 \mathbf{{A}}^T \mathbf{{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T  \\
-        & = 2
+            - 2 \nabla_{\mathbf{H}} \operatorname{tr}(\underbrace{\mathbf{{X}}^T \mathbf{{A}}}_{\mathbf{G}} \underbrace{\mathbf{H}}_{\mathbf{H}} \underbrace{\mathbf{B} \mathbf{X}}_{\mathbf{J}})
+            + \nabla_{\mathbf{H}} \operatorname{tr}(\underbrace{\mathbf{X}^T \mathbf{B}^T }_{\mathbf{G}^T} \underbrace{\mathbf{H}^T}_{\mathbf{H}^T} \underbrace{\mathbf{{A}}^T \mathbf{{A}}}_{\mathbf{J}} \underbrace{\mathbf{H}}_{\mathbf{H}} \underbrace{\mathbf{B} \mathbf{X}}_{\mathbf{G}}) \\
+        &= 2
         \left[
             \mathbf{{A}}^T \mathbf{{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T
             - \mathbf{{A}}^T \mathbf{{X}} \mathbf{X}^T \mathbf{B}^T
-        \right]
+        \right],
+    \end{aligned}
+\end{equation}
+and since $\frac{\partial H_{ij}}{\partial \alpha_k} = \mathds{1}[i = j = k]$, the chain rule extracts the diagonal entries:
+\begin{equation}
+    \label{eq:relaxed_objective_grad_alpha}
+    \begin{aligned}
+        \mathbf{g}^{(\boldsymbol{\alpha})} &= \nabla_{\boldsymbol{\alpha}} \operatorname{RSS} \\
+        &= 2 \operatorname{diag}_{\mathrm{vec}}
+        \left(
+            \mathbf{{A}}^T \mathbf{{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \mathbf{X}^T \mathbf{B}^T
+            - \mathbf{{A}}^T \mathbf{{X}} \mathbf{X}^T \mathbf{B}^T
+        \right) \in \mathbb{R}^K.
     \end{aligned}
 \end{equation}
 
@@ -1783,7 +1790,7 @@ Given the objective
 \begin{equation}
 \label{eq:relaxed_weighted_objective_}
     \begin{aligned}
-        \hat{\mathbf{A}}, \hat{\mathbf{B}} =& \; \underset{}{\argmin}
+        \hat{\mathbf{A}}, \hat{\mathbf{B}}, \hat{\boldsymbol{\alpha}} =& \; \underset{\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}}{\argmin}
         \| \mathbf{W} \tilde{\mathbf{X}} -  \mathbf{W} {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2 \quad \text{ subject to } \\
         & \mathbf{A} \in F(\tilde{N}, K) \\
         & \mathbf{B} \in F(K, \tilde{N}) \\
@@ -1793,28 +1800,28 @@ Given the objective
 
 we seek to derive the gradient with respect to $\mathbf{A}$, $\mathbf{B}$, and $\boldsymbol{\alpha}$.
 
-To simplify the derivation we define $\breve{\mathbf{A}} = \mathbf{W} \mathbf{A}$ and $\breve{\mathbf{X}} = \mathbf{W} \mathbf{X}$. Following section~\ref{subsec:gradient_vanilla_obj} we first rewrite the objective in terms of the trace.
+To simplify the derivation we define $\breve{\mathbf{A}} := \mathbf{W} \mathbf{A}$ and $\breve{\mathbf{X}} := \mathbf{W} \tilde{\mathbf{X}}$. Following Section~\ref{subsec:gradient_vanilla_obj} we first rewrite the objective in terms of the trace.
 \begin{equation}
     \label{eq:relaxed_weighted_objective_trace}
     \begin{aligned}
-        \operatorname{RSS} &= \| \breve{\mathbf{X}} - \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2 \\
+        \widetilde{\operatorname{RSS}} &= \| \breve{\mathbf{X}} - \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2 \\
         &= \operatorname{tr} \left( \left( \breve{\mathbf{X}} - \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right)^T
             \left( \breve{\mathbf{X}} - \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right) \right) \\
         &= \operatorname{tr} \left( \breve{\mathbf{X}}^T \breve{\mathbf{X}} \right)
             - \operatorname{tr} \left( \breve{\mathbf{X}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right)
-            - \operatorname{tr} \left( \mathbf{X}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \tilde{\mathbf{X}} \right) \\
-        &\quad + \operatorname{tr} \left( \mathbf{X}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \mathbf{X} \right) \\
+            - \operatorname{tr} \left( \tilde{\mathbf{X}}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{X}} \right) \\
+        &\quad + \operatorname{tr} \left( \tilde{\mathbf{X}}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right) \\
         &= \operatorname{tr}\left( \breve{\mathbf{X}}^T \breve{\mathbf{X}} \right)
             - 2 \operatorname{tr} \left( \breve{\mathbf{X}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right)
             + \operatorname{tr} \left( \tilde{\mathbf{X}}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right) \\
     \end{aligned}
 \end{equation}
 
-Using the identities from Equation~\ref{eq:cookbook_101} and Equation~\ref{eq:cookbook_116}, the gradient of the RSS with respect to $\mathbf{B}$ is given by
+Using the identities from Equation~\ref{eq:cookbook_101} and Equation~\ref{eq:cookbook_116}, the gradient of $\widetilde{\operatorname{RSS}}$ with respect to $\mathbf{B}$ is given by
 \begin{equation}
     \label{eq:relaxed_weighted_objective_grad_B}
     \begin{aligned}
-        G^{(B)} &= \nabla_{\mathbf{B}} \operatorname{RSS} \\
+        \mathbf{G}^{(\mathbf{B})} &= \nabla_{\mathbf{B}} \widetilde{\operatorname{RSS}} \\
         &= \nabla_{\mathbf{B}}
         \left[
             \operatorname{tr}\left( \breve{\mathbf{X}}^T \breve{\mathbf{X}} \right)
@@ -1822,8 +1829,8 @@ Using the identities from Equation~\ref{eq:cookbook_101} and Equation~\ref{eq:co
             + \operatorname{tr} \left( \tilde{\mathbf{X}}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right)
         \right] \\
         &=
-            - 2 \nabla_{\mathbf{B}} \operatorname{tr}(\underbrace{\breve{\mathbf{X}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha})}_{G} \underbrace{\mathbf{B}}_{H} \underbrace{\tilde{\mathbf{X}}}_{J})
-            + \nabla_{\mathbf{B}} \operatorname{tr}(\underbrace{\tilde{\mathbf{X}}^T}_{G^T} \underbrace{\mathbf{B}^T}_{H^T} \underbrace{\operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha})}_{J} \underbrace{\mathbf{B}}_{H} \underbrace{\tilde{\mathbf{X}}}_{G}) \\
+            - 2 \nabla_{\mathbf{B}} \operatorname{tr}(\underbrace{\breve{\mathbf{X}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha})}_{\mathbf{G}} \underbrace{\mathbf{B}}_{\mathbf{H}} \underbrace{\tilde{\mathbf{X}}}_{\mathbf{J}})
+            + \nabla_{\mathbf{B}} \operatorname{tr}(\underbrace{\tilde{\mathbf{X}}^T}_{\mathbf{G}^T} \underbrace{\mathbf{B}^T}_{\mathbf{H}^T} \underbrace{\operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha})}_{\mathbf{J}} \underbrace{\mathbf{B}}_{\mathbf{H}} \underbrace{\tilde{\mathbf{X}}}_{\mathbf{G}}) \\
         & =
             -2 \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{X}} \tilde{\mathbf{X}}^T
             +2 \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \tilde{\mathbf{X}}^T \\
@@ -1835,29 +1842,21 @@ Using the identities from Equation~\ref{eq:cookbook_101} and Equation~\ref{eq:co
     \end{aligned}
 \end{equation}
 
-Computing the graident of the RSS with respect to $\boldsymbol{\alpha}$ we have
+Similarly, differentiating with respect to $\mathbf{H} := \operatorname{diag}(\boldsymbol{\alpha})$ and extracting the diagonal entries yields the gradient of $\widetilde{\operatorname{RSS}}$ with respect to $\boldsymbol{\alpha} \in \mathbb{R}^K$:
 \begin{equation}
     \label{eq:relaxed_weighted_objective_grad_alpha}
     \begin{aligned}
-        G^{(\alpha)}
-        &= \nabla_{\boldsymbol{\alpha}} \operatorname{RSS} \\
-        &= \nabla_{\boldsymbol{\alpha}}
-        \left[
-            \operatorname{tr}\left( \breve{\mathbf{X}}^T \breve{\mathbf{X}} \right)
-            - 2 \operatorname{tr} \left( \breve{\mathbf{X}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right)
-            + \operatorname{tr} \left( \tilde{\mathbf{X}}^T \mathbf{B}^T \operatorname{diag}(\boldsymbol{\alpha}) \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \right)
-        \right] \\
-        &=
-            - 2 \nabla_{\boldsymbol{\alpha}} \operatorname{tr}(\underbrace{\breve{\mathbf{X}}^T \breve{\mathbf{A}}}_{G} \underbrace{\operatorname{diag}(\boldsymbol{\alpha})}_{H} \underbrace{\mathbf{B} \tilde{\mathbf{X}}}_{J})
-            + \nabla_{\boldsymbol{\alpha}} \operatorname{tr}(\underbrace{\tilde{\mathbf{X}}^T \mathbf{B}^T }_{G^T} \underbrace{\operatorname{diag}(\boldsymbol{\alpha})}_{H^T} \underbrace{\breve{\mathbf{A}}^T \breve{\mathbf{A}}}_{J} \underbrace{\operatorname{diag}(\boldsymbol{\alpha})}_{H} \underbrace{\mathbf{B} \tilde{\mathbf{X}}}_{G}) \\
-        & =
-            -2 \breve{\mathbf{A}}^T \breve{\mathbf{X}} \tilde{\mathbf{X}}^T \mathbf{B}^T
-            +2 \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \tilde{\mathbf{X}}^T \mathbf{B}^T  \\
-        & = 2
-        \left[
+        \mathbf{g}^{(\boldsymbol{\alpha})}
+        &= \nabla_{\boldsymbol{\alpha}} \widetilde{\operatorname{RSS}} \\
+        &= \operatorname{diag}_{\mathrm{vec}}\!\left(
+            - 2 \nabla_{\mathbf{H}} \operatorname{tr}(\underbrace{\breve{\mathbf{X}}^T \breve{\mathbf{A}}}_{\mathbf{G}} \underbrace{\mathbf{H}}_{\mathbf{H}} \underbrace{\mathbf{B} \tilde{\mathbf{X}}}_{\mathbf{J}})
+            + \nabla_{\mathbf{H}} \operatorname{tr}(\underbrace{\tilde{\mathbf{X}}^T \mathbf{B}^T }_{\mathbf{G}^T} \underbrace{\mathbf{H}^T}_{\mathbf{H}^T} \underbrace{\breve{\mathbf{A}}^T \breve{\mathbf{A}}}_{\mathbf{J}} \underbrace{\mathbf{H}}_{\mathbf{H}} \underbrace{\mathbf{B} \tilde{\mathbf{X}}}_{\mathbf{G}})
+        \right) \\
+        & = 2 \operatorname{diag}_{\mathrm{vec}}
+        \left(
             \breve{\mathbf{A}}^T \breve{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \tilde{\mathbf{X}}^T \mathbf{B}^T
             - \breve{\mathbf{A}}^T \breve{\mathbf{X}} \tilde{\mathbf{X}}^T \mathbf{B}^T
-        \right]
+        \right) \in \mathbb{R}^K.
     \end{aligned}
 \end{equation}
 
