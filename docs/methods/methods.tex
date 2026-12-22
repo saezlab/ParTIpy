@@ -442,7 +442,7 @@ Similarly, for $\mathbf{b}_k \in \Delta_{N-1}$ projected onto the simplex in the
     \left(\mathbf{g}_k^{(\mathbf{B})}\right)^T = \left( \tilde{\mathbf{g}}^{(\mathbf{B})}_k \right)^T \mathbf{I}_N - \left( \sum_{n^{\prime \prime}=1}^N  \tilde{g}^{(\mathbf{B})}_{k n^{\prime \prime}} b_{kn^{\prime \prime}} \right) \mathbf{1}_N^T.
 \end{equation}
 
-The algorithm to update $\mathbf{B}$ is given in Algorithm~\ref{alg:pcha_update_B}.
+The algorithm to update $\mathbf{B}$ is given in Algorithm~\ref{alg:pcha_update_B}, where the Euclidean gradient is scaled by $\frac{1}{ND}$ so the unit initial step size $\mu = 1$ is invariant to sample count and feature dimension.
 
 \begin{algorithm}[H]
     \caption{Update $\mathbf{B}$ via Principal Convex Hull Analysis (PCHA)}
@@ -453,7 +453,7 @@ The algorithm to update $\mathbf{B}$ is given in Algorithm~\ref{alg:pcha_update_
         \State $\text{RSS} \gets \| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \|_F^2$
         \State $\mu \gets 1$
         \For{$t = 1$ to $T$}
-            \State $\tilde{\mathbf{G}}^{(\mathbf{B})} \gets 2 \left( \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T - \mathbf{A}^T \mathbf{X} \mathbf{X}^T \right)$
+            \State $\tilde{\mathbf{G}}^{(\mathbf{B})} \gets \frac{2}{ND} \left( \mathbf{A}^T \mathbf{A} \mathbf{B} \mathbf{X} \mathbf{X}^T - \mathbf{A}^T \mathbf{X} \mathbf{X}^T \right)$
             \State $\mathbf{G}^{(\mathbf{B})} \gets \tilde{\mathbf{G}}^{(\mathbf{B})} - \left( \tilde{\mathbf{G}}^{(\mathbf{B})} \odot \mathbf{B} \right) \mathbf{1}_N \mathbf{1}_N^T$
 
             \For{$t^{\text{(line)}} = 1$ to $T^{(\text{line})}$} \Comment{backtracking line search}
@@ -529,69 +529,61 @@ This simply selects the direction of steepest descent, i.e. the component where 
     k^\prime = \underset{k \in \{1, \ldots, K\}}{\argmin} \; g_{nk}^{(\mathbf{A})}.
 \end{equation}
 
-Putting everything together, we obtain the update rule for $\mathbf{A}$, as outlined in Algorithm~\ref{alg:frank_wolfe_update_A}. Note that because the objective is quadratic along the line segment $[\mathbf{a}_n^{(t)}, \mathbf{s}_n^{(t)}]$, the default step size $\mu^{(t)} = \frac{2}{t+2}$ can alternatively be replaced by exact closed-form quadratic line search $\mu_n^{(t)} = \operatorname{clip}_{[0, 1]}\!\left(\frac{(\mathbf{g}_n^{(\mathbf{A})})^T (\mathbf{a}_n^{(t)} - \mathbf{s}_n^{(t)})}{2 \|\mathbf{Z}^T(\mathbf{s}_n^{(t)} - \mathbf{a}_n^{(t)})\|_2^2}\right)$ \autocite{jaggiRevisitingFrankWolfeProjectionFree2013, bauckhageArchetypalAnalysisAutoencoder2015}.
+To eliminate the boundary zig-zagging of fixed-schedule $\mu^{(t)} = \frac{2}{t+2}$ vanilla Frank--Wolfe on simplex faces \autocite{jaggiRevisitingFrankWolfeProjectionFree2013}, ParTIpy updates each row $\mathbf{a}_n$ via \emph{Away-Step Frank--Wolfe} with exact closed-form quadratic line search (Algorithm~\ref{alg:frank_wolfe_update_A}). Specifically, at row $\mathbf{a}_n$, we compare the standard forward FW gap $\Delta_n^{\mathrm{FW}} = (\mathbf{g}_n^{(\mathbf{A})})^T (\mathbf{a}_n - \mathbf{e}_{k_{\min}})$ toward $k_{\min} = \arg\min_k g_{nk}^{(\mathbf{A})}$ against the away gap $\Delta_n^{\mathrm{away}} = (\mathbf{g}_n^{(\mathbf{A})})^T (\mathbf{e}_{k_{\max}} - \mathbf{a}_n)$ away from the active coordinate $k_{\max} = \arg\max_{k : a_{nk} > 0} g_{nk}^{(\mathbf{A})}$ (when $a_{n,k_{\max}} < 1$), select the direction $\mathbf{d}_n$ with larger gap (with feasibility bound $\mu_{\max} = 1$ for a forward step and $\mu_{\max} = \frac{a_{n,k_{\max}}}{1 - a_{n,k_{\max}}}$ for an away step), compute the exact quadratic step size $\mu_n^\star = \operatorname{clip}_{[0, \mu_{\max}]}\!\left(\frac{-(\mathbf{g}_n^{(\mathbf{A})})^T \mathbf{d}_n}{2 \|\mathbf{Z}^T \mathbf{d}_n\|_2^2}\right)$ \autocite{bauckhageArchetypalAnalysisAutoencoder2015}, and renormalize the updated row onto $\Delta_{K-1}$.
 
 \begin{algorithm}[H]
-    \caption{Update A via Frank-Wolfe}
+    \caption{Update A via Away-Step Frank-Wolfe}
     \label{alg:frank_wolfe_update_A}
     \begin{algorithmic}[1]
     \State \textbf{Input:} $\mathbf{X}$, $\mathbf{A}$, $\mathbf{Z}$
     \State \textbf{Output:} Updated $\mathbf{A}$
-    \State Initialize: $\mathbf{A}^{(1)} = \mathbf{A}$
+    \State Precompute centered sufficient statistics $\mathbf{Z}\mathbf{Z}^T$ and $\mathbf{X}\mathbf{Z}^T$
     \For{$t = 1$ to $T$}
-        \State Compute gradient for all rows of $\mathbf{A}^{(t)}$:
-        \begin{equation}
-        \mathbf{G}^{(\mathbf{A})} \gets 2 \left( \mathbf{A}^{(t)} \mathbf{Z} \mathbf{Z}^T - \mathbf{X} \mathbf{Z}^T \right)
-        \end{equation}
         \For{$n = 1$ to $N$}
-            \State Compute linear minimizer:
-            \begin{equation}
-            \mathbf{s}_n^{(t)} = \mathbf{e}_{k^\prime} \quad \text{where} \quad k^\prime = \operatorname*{arg\,min}_{ k \in \{1, ..., K\} } g_{nk}^{(\mathbf{A})}
-            \end{equation}
-            \State Set step size:
-            \begin{equation}
-            \mu^{(t)} = \frac{2}{t+2}
-            \end{equation}
-            \State Update $\mathbf{a}_n$:
-            \begin{equation}
-            \mathbf{a}_n^{(t+1)} = (1-\mu^{(t)}) \mathbf{a}_n^{(t)} + \mu^{(t)} \mathbf{s}_n^{(t)}
-            \end{equation}
+            \State $\mathbf{g}_n^{(\mathbf{A})} \gets 2 \left( \mathbf{Z}\mathbf{Z}^T \mathbf{a}_n - \mathbf{Z}\mathbf{x}_n \right)$
+            \State $k_{\min} \gets \arg\min_{k} g_{nk}^{(\mathbf{A})}$, \quad $\Delta_n^{\mathrm{FW}} \gets (\mathbf{g}_n^{(\mathbf{A})})^T (\mathbf{a}_n - \mathbf{e}_{k_{\min}})$
+            \State $k_{\max} \gets \arg\max_{k : a_{nk} > 0} g_{nk}^{(\mathbf{A})}$, \quad $\Delta_n^{\mathrm{away}} \gets (\mathbf{g}_n^{(\mathbf{A})})^T (\mathbf{e}_{k_{\max}} - \mathbf{a}_n)$ if $a_{n,k_{\max}} < 1$ else $-1$
+            \If{$\max(\Delta_n^{\mathrm{FW}}, \Delta_n^{\mathrm{away}}) > 0$}
+                \If{$\Delta_n^{\mathrm{FW}} \ge \Delta_n^{\mathrm{away}}$}
+                    \State $\mathbf{d}_n \gets \mathbf{e}_{k_{\min}} - \mathbf{a}_n$, \quad $\Delta_n \gets \Delta_n^{\mathrm{FW}}$, \quad $\mu_{\max} \gets 1$
+                \Else
+                    \State $\mathbf{d}_n \gets \mathbf{a}_n - \mathbf{e}_{k_{\max}}$, \quad $\Delta_n \gets \Delta_n^{\mathrm{away}}$, \quad $\mu_{\max} \gets \frac{a_{n,k_{\max}}}{1 - a_{n,k_{\max}}}$
+                \EndIf
+                \State $\mu_n^\star \gets \min\!\left(\mu_{\max},\; \frac{\Delta_n}{2 \|\mathbf{Z}^T \mathbf{d}_n\|_2^2}\right)$ (or $\mu_{\max}$ if $\|\mathbf{Z}^T \mathbf{d}_n\|_2^2 = 0$)
+                \State Update and renormalize $\mathbf{a}_n \gets P_{\Delta_{K-1}}(\mathbf{a}_n + \mu_n^\star \mathbf{d}_n)$ if objective decreases
+            \EndIf
         \EndFor
     \EndFor
-    \State \textbf{Return:} $\mathbf{A}^{(T+1)}$
+    \State \textbf{Return:} $\mathbf{A}$
     \end{algorithmic}
 \end{algorithm}
 
-Following the derivation of the FW update of $\mathbf{A}$, the FW update for $\mathbf{B}$ is outlined in Algorithm~\ref{alg:frank_wolfe_update_B}.
+For $\mathbf{B}$, because all $K$ rows are coupled through $\mathbf{A}^T \mathbf{A}$, ParTIpy selects the row-wise forward vertices $\mathbf{s}_k^{(t)} = \mathbf{e}_{n_k^\prime}$ ($n_k^\prime = \arg\min_{n} g_{kn}^{(\mathbf{B})}$) and advances all rows jointly using the exact closed-form quadratic step size $\mu^{(t)} \in [0, 1]$ evaluated in $\mathcal{O}(K^2 D)$ sufficient-statistics space via $\Delta \mathbf{Z}^{(t)} = (\mathbf{S}^{(t)} - \mathbf{B}^{(t)})\mathbf{X}$ (Algorithm~\ref{alg:frank_wolfe_update_B}).
 
 \begin{algorithm}[H]
-    \caption{Update B via Frank-Wolfe}
+    \caption{Update B via Frank-Wolfe with Exact Quadratic Line Search}
     \label{alg:frank_wolfe_update_B}
     \begin{algorithmic}[1]
     \State \textbf{Input:} $\mathbf{X}$, $\mathbf{A}$, $\mathbf{B}$
     \State \textbf{Output:} Updated $\mathbf{B}$
-    \State Initialize: $\mathbf{B}^{(1)} = \mathbf{B}$
+    \State Initialize: $\mathbf{B}^{(1)} = \mathbf{B}$, $\mathbf{Z}^{(1)} = \mathbf{B}^{(1)}\mathbf{X}$
     \For{$t = 1$ to $T$}
         \State Compute gradient for all rows of $\mathbf{B}^{(t)}$:
         \begin{equation}
-        \mathbf{G}^{(\mathbf{B})} \gets 2 \left( \mathbf{A}^T \mathbf{A} \mathbf{B}^{(t)} \mathbf{X} \mathbf{X}^T - \mathbf{A}^T \mathbf{X} \mathbf{X}^T \right)
+        \mathbf{G}^{(\mathbf{B})} \gets 2 \left( \mathbf{A}^T \mathbf{A} \mathbf{Z}^{(t)} - \mathbf{A}^T \mathbf{X} \right) \mathbf{X}^T
         \end{equation}
-        \For{$k = 1$ to $K$}
-            \State Compute linear minimizer:
-            \begin{equation}
-            \mathbf{s}_k^{(t)} = \mathbf{e}_{n^\prime} \quad \text{where} \quad n^\prime = \operatorname*{arg\,min}_{ n \in \{1, ..., N\} } g_{kn}^{(\mathbf{B})}
-            \end{equation}
-            \State Set step size:
-            \begin{equation}
-            \mu^{(t)} = \frac{2}{t+2}
-            \end{equation}
-            \State Update $\mathbf{b}_k$:
-            \begin{equation}
-            \mathbf{b}_k^{(t+1)} = (1-\mu^{(t)}) \mathbf{b}_k^{(t)} + \mu^{(t)} \mathbf{s}_k^{(t)}
-            \end{equation}
-        \EndFor
+        \State Form vertex matrix $\mathbf{S}^{(t)} \in F(K, N)$ with row $k$ equal to $\mathbf{e}_{n_k^\prime}^T$, where $n_k^\prime = \arg\min_{n \in \{1,\dots,N\}} g_{kn}^{(\mathbf{B})}$
+        \State Compute $\Delta \mathbf{Z}^{(t)} \gets (\mathbf{S}^{(t)} - \mathbf{B}^{(t)})\mathbf{X}$ and FW gap $\Delta^{(t)} \gets -2 \operatorname{tr}\!\left((\mathbf{A}^T \mathbf{A} \mathbf{Z}^{(t)} - \mathbf{A}^T \mathbf{X})^T \Delta \mathbf{Z}^{(t)}\right)$
+        \If{$\Delta^{(t)} \le 0$}
+            \State \textbf{break}
+        \EndIf
+        \State Set exact quadratic step size:
+        \begin{equation}
+        \mu^{(t)} = \min\!\left(1,\; \frac{\Delta^{(t)}}{2 \|\mathbf{A} \Delta \mathbf{Z}^{(t)}\|_F^2}\right)
+        \end{equation}
+        \State Update $\mathbf{B}^{(t+1)} \gets (1 - \mu^{(t)})\mathbf{B}^{(t)} + \mu^{(t)}\mathbf{S}^{(t)}$ (with row renormalization) and $\mathbf{Z}^{(t+1)} \gets \mathbf{Z}^{(t)} + \mu^{(t)} \Delta \mathbf{Z}^{(t)}$
     \EndFor
-    \State \textbf{Return:} $\mathbf{B}^{(T+1)}$
+    \State \textbf{Return:} $\mathbf{B}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -601,32 +593,32 @@ Following the derivation of the FW update of $\mathbf{A}$, the FW update for $\m
 Whereas PCHA and Frank-Wolfe take first-order steps across the entire simplex, \textcite{chenFastRobustArchetypal2014} observed that optimal barycentric coordinates $\mathbf{a}_n \in \Delta_{K-1}$ and archetype convex-hull weights $\mathbf{b}_k \in \Delta_{N-1}$ typically lie on low-dimensional faces of their respective simplices. Exploiting this sparsity, the active-set (\texttt{active\_set}) solver computes exact quadratic-programming updates on small working supports.
 
 \paragraph{Updating $\mathbf{A}$.}
-For fixed archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$, let $\mathbf{Q} = \mathbf{Z}\mathbf{Z}^T \in \mathbb{R}^{K \times K}$ and $\mathbf{c}_n = \mathbf{Z}\mathbf{x}_n \in \mathbb{R}^K$. Minimizing $\|\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n\|_2^2$ over $\mathbf{a}_n \in \Delta_{K-1}$ is equivalent to the convex quadratic program
+Because $\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n = (\mathbf{x}_n - \bar{\mathbf{z}}) - (\mathbf{Z} - \mathbf{1}_K \bar{\mathbf{z}}^T)^T \mathbf{a}_n$ for every $\mathbf{a}_n \in \Delta_{K-1}$, we first translate both $\mathbf{X}$ and $\mathbf{Z}$ by the archetype centroid $\bar{\mathbf{z}} = \frac{1}{K}\mathbf{Z}^T \mathbf{1}_K$ in double precision and normalize $(\mathbf{Q}, \mathbf{c}_n)$ by $s_Q = \operatorname{tr}(\mathbf{Q})/K$ when $s_Q > 0$ (when $s_Q = 0$, every simplex point is optimal). Writing $\mathbf{Q} = (\mathbf{Z} - \mathbf{1}_K\bar{\mathbf{z}}^T)(\mathbf{Z} - \mathbf{1}_K\bar{\mathbf{z}}^T)^T / s_Q \in \mathbb{R}^{K \times K}$ and $\mathbf{c}_n = (\mathbf{Z} - \mathbf{1}_K\bar{\mathbf{z}}^T)(\mathbf{x}_n - \bar{\mathbf{z}}) / s_Q \in \mathbb{R}^K$, minimizing $\|\mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n\|_2^2$ over $\mathbf{a}_n \in \Delta_{K-1}$ is equivalent to the scale-normalized convex quadratic program
 \begin{equation}
     \label{eq:as_update_A_qp}
     \min_{\mathbf{a}_n \in \Delta_{K-1}} f_n(\mathbf{a}_n) := \frac{1}{2} \mathbf{a}_n^T \mathbf{Q} \mathbf{a}_n - \mathbf{c}_n^T \mathbf{a}_n.
 \end{equation}
-For each sample $n$, we maintain a feasible iterate $\mathbf{a}_n \in \Delta_{K-1}$ together with an active index set $\mathcal{A} \subseteq \{1, \dots, K\}$ such that $a_{nk} = 0$ for all $k \notin \mathcal{A}$ (warm-started from the positive support of the previous outer iteration, or initialized at the single best vertex $k^\star = \arg\min_k (\frac{1}{2} Q_{kk} - c_{nk})$).
+For each sample $n$, we maintain a feasible iterate $\mathbf{a}_n \in \Delta_{K-1}$ together with an active index set $\mathcal{A} \subseteq \{1, \dots, K\}$ such that $a_{nk} = 0$ for all $k \notin \mathcal{A}$ (warm-started from $\{k : a_{nk} > 10^{-8}\}$ of the previous outer iteration, or initialized at the single best vertex $k^\star = \arg\min_k (\frac{1}{2} Q_{kk} - c_{nk})$).
 
-At each inner step, we first solve the equality-constrained subproblem restricted to $\mathcal{A}$,
+At each inner step (up to $\max(T_{\mathrm{deriv}}, 4K + 8)$ steps), we solve the equality-constrained subproblem restricted to $\mathcal{A}$,
 \begin{equation}
     \min_{\mathbf{u} \in \mathbb{R}^{|\mathcal{A}|}} \frac{1}{2} \mathbf{u}^T \mathbf{Q}_{\mathcal{A},\mathcal{A}} \mathbf{u} - \mathbf{c}_{n,\mathcal{A}}^T \mathbf{u} \quad \text{subject to} \quad \mathbf{1}_{|\mathcal{A}|}^T \mathbf{u} = 1.
 \end{equation}
-Using a small diagonal ridge $\varepsilon \mathbf{I}_{|\mathcal{A}|}$ ($\varepsilon = 10^{-11}$) to safeguard against affine rank deficiency when $|\mathcal{A}| > D$, the KKT stationarity system $(\mathbf{Q}_{\mathcal{A},\mathcal{A}} + \varepsilon \mathbf{I}_{|\mathcal{A}|})\mathbf{u}^\star + \nu \mathbf{1}_{|\mathcal{A}|} = \mathbf{c}_{n,\mathcal{A}}$ is solved via a $|\mathcal{A}| \times |\mathcal{A}|$ Cholesky factorization for $\mathbf{w} = (\mathbf{Q}_{\mathcal{A},\mathcal{A}} + \varepsilon \mathbf{I}_{|\mathcal{A}|})^{-1}\mathbf{c}_{n,\mathcal{A}}$ and $\mathbf{v} = (\mathbf{Q}_{\mathcal{A},\mathcal{A}} + \varepsilon \mathbf{I}_{|\mathcal{A}|})^{-1}\mathbf{1}_{|\mathcal{A}|}$, yielding
+Note that $\mathbf{Q}_{\mathcal{A},\mathcal{A}}$ becomes linearly rank-deficient once $|\mathcal{A}| > D$ (and already at $|\mathcal{A}| = K$ after centroid centering), whereas the simplex face $\mathcal{A}$ only becomes \emph{affinely} dependent once $|\mathcal{A}| > D + 1$ (or when active archetypes are collinear/duplicated). Adding the rank-one nullspace shift $\mathbf{1}_{|\mathcal{A}|}\mathbf{1}_{|\mathcal{A}|}^T$ changes the objective on $\{\mathbf{u} : \mathbf{1}_{|\mathcal{A}|}^T \mathbf{u} = 1\}$ by the exact constant $+\frac{1}{2}$ (introducing zero regularization bias) while rendering $\mathbf{M}_{\mathcal{A}} = \mathbf{Q}_{\mathcal{A},\mathcal{A}} + \mathbf{1}_{|\mathcal{A}|}\mathbf{1}_{|\mathcal{A}|}^T$ strictly positive definite on every affinely independent face. When an active face is affinely dependent, we escalate a small diagonal ridge $\varepsilon \in \{0, 10^{-13}, 10^{-11}, 10^{-9}\}$ in $\mathbf{M}_{\mathcal{A}}(\varepsilon) = \mathbf{Q}_{\mathcal{A},\mathcal{A}} + \mathbf{1}_{|\mathcal{A}|}\mathbf{1}_{|\mathcal{A}|}^T + \varepsilon \mathbf{I}_{|\mathcal{A}|}$ (dropping the smallest active weight if Cholesky factorization still fails), solving via a $|\mathcal{A}| \times |\mathcal{A}|$ Cholesky factorization for $\mathbf{w} = \mathbf{M}_{\mathcal{A}}(\varepsilon)^{-1}\mathbf{c}_{n,\mathcal{A}}$ and $\mathbf{v} = \mathbf{M}_{\mathcal{A}}(\varepsilon)^{-1}\mathbf{1}_{|\mathcal{A}|}$:
 \begin{equation}
     \label{eq:as_subproblem_closed_form}
     \nu = \frac{\mathbf{1}_{|\mathcal{A}|}^T \mathbf{w} - 1}{\mathbf{1}_{|\mathcal{A}|}^T \mathbf{v}}, \qquad \mathbf{u}^\star = \mathbf{w} - \nu \mathbf{v}.
 \end{equation}
 Let $\mathbf{q}_{\mathcal{A}} = \mathbf{u}^\star - \mathbf{a}_{n,\mathcal{A}}$ (which satisfies $\mathbf{1}_{|\mathcal{A}|}^T \mathbf{q}_{\mathcal{A}} = 0$). Two cases arise:
 \begin{enumerate}
-    \item If $\mathbf{q}_{\mathcal{A}} \neq \mathbf{0}$, we advance along $\mathbf{q}_{\mathcal{A}}$ by the largest step preserving non-negativity,
+    \item If $\|\mathbf{q}_{\mathcal{A}}\|_\infty > \tau_{\mathrm{step}}$ ($\tau_{\mathrm{step}} = 10^{-10}$), we advance along $\mathbf{q}_{\mathcal{A}}$ by the largest step preserving non-negativity,
     \begin{equation}
         \gamma = \min\!\left(\{1\} \cup \left\{ -\frac{a_{nk}}{q_k} \;\middle|\; k \in \mathcal{A},\; q_k < 0 \right\}\right) \in [0, 1],
     \end{equation}
     setting $\mathbf{a}_{n,\mathcal{A}} \gets \mathbf{a}_{n,\mathcal{A}} + \gamma \mathbf{q}_{\mathcal{A}}$. Whenever $\gamma < 1$, a blocking coordinate reaches zero and is removed from $\mathcal{A}$.
-    \item If $\mathbf{q}_{\mathcal{A}} = \mathbf{0}$, $\mathbf{a}_n$ is optimal on the face $\mathcal{A}$. Computing the full gradient $\mathbf{g}_n = \mathbf{Q}\mathbf{a}_n - \mathbf{c}_n \in \mathbb{R}^K$ and the active Lagrange multiplier $\mu_n = \frac{1}{|\mathcal{A}|}\sum_{k \in \mathcal{A}} g_{nk}$, the KKT conditions for~\eqref{eq:as_update_A_qp} hold globally on $\Delta_{K-1}$ if and only if $g_{nj} \geq \mu_n$ for all $j \notin \mathcal{A}$. Otherwise, the coordinate $j^\star = \arg\min_{j \notin \mathcal{A}} g_{nj}$ with the most negative reduced cost is added to $\mathcal{A}$ (with $a_{n,j^\star} = 0$) and the loop repeats.
+    \item If $\|\mathbf{q}_{\mathcal{A}}\|_\infty \le \tau_{\mathrm{step}}$, $\mathbf{a}_n$ is stationary on the face $\mathcal{A}$ (up to numerical tolerance and any active ridge $\varepsilon$). Computing the full gradient $\mathbf{g}_n = \mathbf{Q}\mathbf{a}_n - \mathbf{c}_n \in \mathbb{R}^K$ and the active Lagrange multiplier $\mu_n = \frac{1}{|\mathcal{A}|}\sum_{k \in \mathcal{A}} g_{nk}$, the scale-normalized KKT conditions for~\eqref{eq:as_update_A_qp} hold on $\Delta_{K-1}$ within tolerance $\tau_{\mathrm{KKT}} = 10^{-10}\max(1, \|\mathbf{c}_n\|_\infty)$ when $g_{nj} \geq \mu_n - \tau_{\mathrm{KKT}}$ for all $j \notin \mathcal{A}$. Otherwise, $j^\star = \arg\min_{j \notin \mathcal{A}} g_{nj}$ is added to $\mathcal{A}$ (with $a_{n,j^\star} = 0$) and the loop repeats.
 \end{enumerate}
-The resulting parallel active-set procedure for $\mathbf{A}$ is summarized in Algorithm~\ref{alg:active_set_update_A}.
+When warm-started, the resulting float32 row is accepted only if it strictly improves the centered float64 quadratic objective over $\mathbf{a}_n^{\mathrm{(init)}}$. The parallel active-set procedure for $\mathbf{A}$ is summarized in Algorithm~\ref{alg:active_set_update_A}.
 
 \begin{algorithm}[H]
     \caption{Update A via Active-Set Simplex QP}
@@ -666,7 +658,7 @@ Directly applying Algorithm~\ref{alg:active_set_update_A} to $\mathbf{B} \in F(K
     \mathbf{b}_k \gets \underset{\mathbf{b}_k \in \Delta_{N-1}}{\argmin} \left\| \mathbf{X}^T \mathbf{b}_k - \mathbf{t}_k \right\|_2^2, \qquad
     \mathbf{t}_k = \frac{1}{\alpha_k (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{kk}} \left( \tilde{\mathbf{X}}^T \tilde{\mathbf{a}}_{:,k} - \sum_{\ell \neq k} (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{k\ell} \mathbf{z}_\ell \right) \in \mathbb{R}^D,
 \end{equation}
-whenever $\alpha_k (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{kk} > 0$. We solve~\eqref{eq:as_update_B_proj} using the same active-set simplex QP on $\Delta_{N-1}$ without materializing $\mathbf{X}\mathbf{X}^T$: by Carath\'eodory's theorem, any point in $\operatorname{conv}(\mathbf{X}) \subset \mathbb{R}^D$ is a convex combination of at most $D + 1$ vertices, so the active Gram matrix $\mathbf{Q}_{\mathcal{A},\mathcal{A}} = \mathbf{X}_{\mathcal{A},:}\mathbf{X}_{\mathcal{A},:}^T \in \mathbb{R}^{|\mathcal{A}| \times |\mathcal{A}|}$ remains of size $\mathcal{O}(D)$ and is updated incrementally in $\mathcal{O}(|\mathcal{A}| D)$ time, while the full KKT gradient $\mathbf{g}_k = \mathbf{X}(\mathbf{X}^T \mathbf{b}_k - \mathbf{t}_k) \in \mathbb{R}^N$ requires only an $\mathcal{O}(ND)$ matrix-vector product. After updating $\mathbf{b}_k$, we immediately refresh $\mathbf{z}_k \gets \alpha_k \mathbf{X}^T \mathbf{b}_k$ before advancing to $k + 1$ (Algorithm~\ref{alg:active_set_update_B}).
+whenever $\alpha_k (\tilde{\mathbf{A}}^T \tilde{\mathbf{A}})_{kk} > 0$. We solve~\eqref{eq:as_update_B_proj} in centered, mean-squared-norm normalized coordinates ($\tilde{\mathbf{x}}_i = \mathbf{x}_i - \bar{\mathbf{x}}$, $\tilde{\mathbf{t}}_k = \mathbf{t}_k - \bar{\mathbf{x}}$) using the same active-set simplex QP on $\Delta_{N-1}$ without materializing $\mathbf{X}\mathbf{X}^T$: by Carath\'eodory's theorem, there exists an optimal representation in $\operatorname{conv}(\mathbf{X}) \subset \mathbb{R}^D$ supported on at most $D + 1$ vertices; in implementation we cap the working support at $S_{\max} = \min(N, \max(3D + 8, 32))$ (within up to $3 S_{\max} + 10$ inner steps), so the active Gram matrix $\mathbf{Q}_{\mathcal{A},\mathcal{A}} \in \mathbb{R}^{|\mathcal{A}| \times |\mathcal{A}|}$ uses $\mathcal{O}(S_{\max}^2)$ storage and $\mathcal{O}(|\mathcal{A}| D)$ incremental updates, while the full KKT gradient requires only an $\mathcal{O}(ND)$ matrix-vector product. Each candidate update $\mathbf{b}_k$ is accepted only if it strictly reduces $\|\mathbf{X}^T \mathbf{b}_k - \mathbf{t}_k\|_2^2$, refreshing $\mathbf{z}_k \gets \alpha_k \mathbf{X}^T \mathbf{b}_k$ immediately and performing up to two Gauss--Seidel sweeps across $k = 1, \dots, K$ per outer BCD step ($1$ sweep when $K = 1$; Algorithm~\ref{alg:active_set_update_B}).
 
 \begin{algorithm}[H]
     \caption{Update B via Cyclic Active-Set Convex-Hull Projection}
@@ -694,27 +686,26 @@ Sampling data points with uniform probability from the data set to initialize th
 
 \subsubsection{Furthest Sum}
 
-Inspired by the \textit{FurthestFirst} initialization for $K$-means clustering \autocite{hochbaumBestPossibleHeuristic1985}, the \textit{FurthestSum} initialization for archetypal analysis was introduced by \textcite{morupArchetypalAnalysisMachine2012}. The algorithm is outlined in Algorithm~\ref{alg:furthest_sum}. The idea is to greedily select points such that each point that is added maximizes the sum of distances to all the other points that have already been chosen. To dampen the effect of an ``unlucky'' random seed, we let the selection
-run for $K+10$ iterations and discard the first $10$ indices; this ``burn-in'' leaves exactly $K$
-archetypes.
+Inspired by the \textit{FurthestFirst} initialization for $K$-means clustering \autocite{hochbaumBestPossibleHeuristic1985}, the \textit{FurthestSum} initialization for archetypal analysis was introduced by \textcite{morupArchetypalAnalysisMachine2012}. The algorithm is outlined in Algorithm~\ref{alg:furthest_sum}. After drawing an initial seed index $i_1$ uniformly at random, the selection performs $K+10$ greedy updates ($t = 2, \dots, K+11$), removing the oldest retained index once $K$ points are active (thus discarding the initial seed plus the next $10$ burn-in selections and leaving $K$ indices) while excluding any candidate point that coincides in Euclidean distance with any currently retained point.
 
 \begin{algorithm}[H]
     \caption{Furthest Sum Initialization}
     \label{alg:furthest_sum}
     \begin{algorithmic}[1]
     \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, number of archetypes $K \leq N$
-    \State \textbf{Output:} Set of selected indices $\mathcal{S}$
+    \State \textbf{Output:} Ordered list of selected indices $\mathcal{S}$
     \State Define full index set $\mathcal{I} = \{1, \dots, N\}$
-    \State Initialize set of selected indices $\mathcal{S} \gets \left\{ i_1 \right\}$, where $i_1 \in \mathcal{I}$ is randomly chosen
-    \For{$t = 2$ to $K + 10$}
+    \State Initialize $\mathcal{S} \gets [ i_1 ]$, where $i_1 \in \mathcal{I}$ is uniformly randomly chosen
+    \For{$t = 2$ to $K + 11$}
         \If{$|\mathcal{S}| = K$}
-            \State $\mathcal{S} \gets \mathcal{S} \setminus \{i_{t-K}\}$ \Comment{Remove the oldest index from $\mathcal{S}$}
+            \State Remove oldest index $i_{t-K}$ from $\mathcal{S}$
         \EndIf
-        \For{$n \in \mathcal{I} \setminus \mathcal{S}$} \Comment{Compute distances to current archetypes}
+        \State Define admissible candidates $\mathcal{I}_{\mathrm{adm}} \gets \{n \in \mathcal{I} : \min_{s \in \mathcal{S}} \|\mathbf{x}_n - \mathbf{x}_s\|_2 > 0\}$ (or $\mathcal{I}$ if empty)
+        \For{$n \in \mathcal{I}_{\mathrm{adm}}$}
             \State $d_n^{\text{(sum)}} = \sum_{s \in \mathcal{S}} \left\| \mathbf{x}_n - \mathbf{x}_s \right\|_2$
         \EndFor
-        \State $i_t = \underset{n \in \mathcal{I} \setminus \mathcal{S}}{\arg \max} \; d_n^{\text{(sum)}}$ \Comment{Select new data point}
-        \State $\mathcal{S} \gets \mathcal{S} \cup \{i_t\}$ \Comment{Add $i_t$ to $\mathcal{S}$}
+        \State $i_t = \underset{n \in \mathcal{I}_{\mathrm{adm}}}{\arg \max} \; d_n^{\text{(sum)}}$ \Comment{Select new data point}
+        \State Append $i_t$ to $\mathcal{S}$
     \EndFor
     \State \textbf{Return:} $\mathcal{S}$
     \end{algorithmic}
@@ -722,25 +713,23 @@ archetypes.
 
 \subsubsection{Archetypal Analysis++}
 
-The \textit{FurthestSum} algorithm does not guarantee that the selected archetypes are non-redundant. An archetype is redundant if it lies in the convex hull of the already selected archetypes \autocite{sulemanIllconceivedInitializationArchetypal2017}. Furthermore, in some cases it has been reported that the \textit{FurthestSum} initialization yields inferior results compared to the uniform initialization \autocite{krohneClassificationSocialAnhedonia2019, olsenCombiningElectroMagnetoencephalography2022}. To address these limitations, \textcite{mairArchetypalAnalysisRethinking2024} introduced the \textit{AA++} initialization algorithm outlined in Algorithm~\ref{alg:archetypal-plus-plus}. At each iteration, the sampling probability is proportional to the squared Euclidean distance to the convex hull of the already selected archetypes, ensuring that newly sampled archetypes lie outside the current convex hull whenever non-redundant points exist.
+The \textit{FurthestSum} algorithm does not guarantee that the selected archetypes are non-redundant. An archetype is redundant if it lies in the convex hull of the already selected archetypes \autocite{sulemanIllconceivedInitializationArchetypal2017}. Furthermore, in some cases it has been reported that the \textit{FurthestSum} initialization yields inferior results compared to the uniform initialization \autocite{krohneClassificationSocialAnhedonia2019, olsenCombiningElectroMagnetoencephalography2022}. To address these limitations, \textcite{mairArchetypalAnalysisRethinking2024} introduced the \textit{AA++} initialization algorithm outlined in Algorithm~\ref{alg:archetypal-plus-plus}. At iteration $t$, squared distances to $\operatorname{conv}(\mathcal{S})$ are computed in closed form for $t \in \{2, 3\}$ (point and line-segment projection) and via warm-started PCHA simplex projection for $t > 3$; already selected indices in $\mathcal{S}$ are masked out ($w_n = 0$ for $n \in \mathcal{S}$ when $K \le N$, with a small floor $\epsilon = 10^{-9}$ on unselected indices so sampling falls back to uniform over $\mathcal{I} \setminus \mathcal{S}$ when all residuals vanish), ensuring distinct selections and favoring points outside the current convex hull (exact for $t \le 3$ and up to PCHA projection accuracy for $t > 3$).
 
 \begin{algorithm}[H]
     \caption{Archetypal++ Initialization}
     \label{alg:archetypal-plus-plus}
     \begin{algorithmic}[1]
-    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, number of archetypes $K \leq N$
-    \State \textbf{Output:} Set of selected indices $\mathcal{S}$
-    \State Initialize set of selected indices $\mathcal{S} \gets \left\{ i_1 \right\}$, where $i_1 \in \{1, \dots, N\}$ is randomly chosen
+    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, number of archetypes $K \leq N$, floor $\epsilon = 10^{-9}$
+    \State \textbf{Output:} Ordered list of selected indices $\mathcal{S}$
+    \State Initialize $\mathcal{S} \gets [ i_1 ]$, where $i_1 \in \{1, \dots, N\}$ is uniformly randomly chosen
     \For{$t = 2$ to $K$}
         \State Let $\mathbf{Z} \in \mathbb{R}^{(t-1) \times D}$ be the submatrix of $\mathbf{X}$ with rows in $\mathcal{S}$
         \For{$n = 1$ to $N$}
-            \State $d_n^2 = \min_{\mathbf{a}_n \in \Delta_{t-2}} \left\| \mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n \right\|_2^2$ \Comment{Squared distance to $\operatorname{conv}(\mathcal{S})$}
+            \State Compute (exact for $t \le 3$, warm-started PCHA for $t > 3$) $d_n^2 \approx \min_{\mathbf{a}_n \in \Delta_{t-2}} \left\| \mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n \right\|_2^2$
+            \State $w_n \gets 0$ if $n \in \mathcal{S}$ else $(d_n^2 + \epsilon)$
         \EndFor
-        \For{$n = 1$ to $N$}
-            \State $p_n = \frac{d_n^2}{\sum_{n^\prime=1}^N d_{n^\prime}^2}$ \Comment{Compute sampling probability}
-        \EndFor
-        \State $i_t \sim \operatorname{Categorical}(\mathbf{p})$ \Comment{Sample new data point}
-        \State $\mathcal S \gets \mathcal S \cup \{i_t\}$ \Comment{Add $i_t$ to $\mathcal{S}$}
+        \State Set $p_n \gets w_n / \sum_{n^\prime=1}^N w_{n^\prime}$ for $n = 1, \dots, N$
+        \State $i_t \sim \operatorname{Categorical}(\mathbf{p})$ and append $i_t$ to $\mathcal{S}$
     \EndFor
     \State \textbf{Return:} $\mathcal{S}$
     \end{algorithmic}
@@ -750,9 +739,9 @@ The \textit{FurthestSum} algorithm does not guarantee that the selected archetyp
 \label{subsec:coresets}
 
 The idea of a \emph{coreset} is to replace the full dataset
-$\mathcal{X}=\{\mathbf{x}_n\}_{n=1}^{N}$ with a much smaller, \emph{weighted} subset
+$\mathcal{X}=\{\mathbf{x}_n\}_{n=1}^{N}$ with a much smaller, \emph{weighted} sample
 \begin{equation}
-    \tilde{\mathcal{X}} := \left\{(w_{\tilde{n}} \in \mathbb{R}_+, \; \mathbf{x}_{\tilde{n}} \in \mathcal{X}) \right\}_{_{\tilde{n}}=1}^{\tilde{N}} \quad \text{where} \quad \tilde{N} \ll N
+    \tilde{\mathcal{X}} := \left\{(w_{\tilde{n}} \in \mathbb{R}_+, \; \mathbf{x}_{\tilde{n}} \in \mathcal{X}) \right\}_{\tilde{n}=1}^{\tilde{N}} \quad \text{where} \quad \tilde{N} \ll N
 \end{equation}
 
 such that models fitted on the coreset also provide a good fit on the original dataset \autocite{feldmanIntroductionCoresetsUpdated2020}.
@@ -807,34 +796,32 @@ which highlights the $(1 \pm \varepsilon)$ multiplicative approximation guarante
 
 \textcite{mairCoresetsArchetypalAnalysis2019} showed that distance used in archetypal analysis is upper-bounded by the distance used in $K$-means clustering (see Lemma 1 and Proposition 1). Hence, the archetypal analysis loss is upper bounded by the $K$-means loss, i.e. for all $\mathcal{Z} \in \Theta$ we have
 \begin{equation}
+    \label{eq:aa_le_kmeans}
     \sum_{n=1}^N \min_{\mathbf{z} \in \operatorname{conv}(\mathcal{Z})} \| \mathbf{x}_n - \mathbf{z} \|_2^2 \leq
     \sum_{n=1}^N \min_{\mathbf{z} \in \mathcal{Z}} \| \mathbf{x}_n - \mathbf{z} \|_2^2
 \end{equation}
 
-Consequently, any $\varepsilon$-coreset for $K$-means also satisfies Equation~\ref{eq:coreset-cases} for AA, with the same $\varepsilon$. \textcite{mairCoresetsArchetypalAnalysis2019} then constructed the first $\varepsilon$-\emph{absolute-coreset} for archetypal analysis by adapting the \emph{lightweight-coreset} construction of \textcite{bachemScalableMeansClustering2018}. Note that the coreset of \textcite{mairCoresetsArchetypalAnalysis2019} is not provably valid for every $\mathcal{Z}\in\Theta$; its guarantee holds only when the data mean $\bar{\mathbf{x}}$ lies in $\operatorname{conv}(\mathcal Z)$ (see Corollary 1). In practice this requirement is mild, because archetypes are extreme points and their convex hull typically encloses $\bar{\mathbf{x}}$. The resulting algorithm is outlined in Algorithm~\ref{alg:coreset_aa}.
+Note that although Equation~\eqref{eq:aa_le_kmeans} bounds the AA loss above by the $K$-means loss, a multiplicative $(1 \pm \varepsilon)$ coreset for $K$-means does \emph{not} automatically transfer its relative error bound to AA (because $\sum_n d_{\mathrm{AA}}(\mathbf{x}_n, \mathcal{Z})$ can be much smaller than $\sum_n d_{K\text{-means}}(\mathbf{x}_n, \mathcal{Z})$). Instead, \textcite{mairCoresetsArchetypalAnalysis2019} combine this point-wise upper bound with the importance-sampling analysis of \textcite{bachemScalableMeansClustering2018} to construct an additive coreset for archetypal analysis (Corollary~1): for $\varepsilon, \eta \in (0, 1)$, drawing $\tilde{N} = \mathcal{O}\!\left(\frac{D K^2 \log K}{\varepsilon^2 \eta}\right)$ i.i.d.\ indices from $q_n \propto \|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2$ guarantees with probability at least $1 - \eta$ that the coreset approximation error in Equation~\eqref{eq:coreset-cases} is bounded additively by $\varepsilon \sum_{n=1}^N \|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2$ simultaneously for all $\mathcal{Z} \in \Theta$ satisfying $\bar{\mathbf{x}} \in \operatorname{conv}(\mathcal{Z})$ (when $\sum_n \|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2 = 0$, ParTIpy falls back to uniform probabilities $q_n = 1/N$). In practice $\bar{\mathbf{x}} \in \operatorname{conv}(\mathcal{Z})$ is mild because archetypes are extreme points whose convex hull typically encloses the sample mean. Because sampling is performed with replacement, $\tilde{\mathcal{X}}$ is an indexed multiset of $\tilde{N}$ weighted observations (Algorithm~\ref{alg:coreset_aa}).
 
 \begin{algorithm}[H]
     \caption{Coreset Construction for Archetypal Analysis}
     \label{alg:coreset_aa}
     \begin{algorithmic}[1]
     \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, coreset size $\tilde{N} < N$
-    \State \textbf{Output:} Weighted coreset $\tilde{\mathcal{X}}$
-    \State $\bar{\mathbf{x}} \gets \frac{1}{N} \sum_{n=1}^N \mathbf{x}_n$ \Comment{Compute mean of data}
+    \State \textbf{Output:} Indexed weighted coreset $\tilde{\mathcal{X}}$ and sampled index sequence $(i_1, \dots, i_{\tilde{N}})$
+    \State $\bar{\mathbf{x}} \gets \frac{1}{N} \sum_{n=1}^N \mathbf{x}_n$, \quad $S \gets \sum_{n^\prime=1}^N \|\mathbf{x}_{n^\prime} - \bar{\mathbf{x}}\|_2^2$
     \For{$n = 1$ to $N$}
-        \State $q_n = \frac{\|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2}{\sum_{n^\prime=1}^N \|\mathbf{x}_{n^\prime} - \bar{\mathbf{x}}\|_2^2}$ \Comment{Sampling probability (standard AA coreset)}
+        \State $q_n = \frac{\|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2}{S}$ if $S > 0$ else $\frac{1}{N}$ \Comment{Sampling probability (standard AA coreset)}
     \EndFor
-    \State $\tilde{\mathcal{X}} \gets \emptyset$
     \For{$\tilde{n} = 1$ to $\tilde{N}$}
         \State $i_{\tilde{n}} \sim \operatorname{Categorical}(\mathbf{q})$ \Comment{Sample index with replacement}
-        \State $\tilde{\mathbf{x}}_{\tilde{n}} \gets \mathbf{x}_{i_{\tilde{n}}}$
-        \State $w_{\tilde{n}} \gets \frac{1}{\tilde{N} q_{i_{\tilde{n}}}}$ \Comment{Assign importance weight}
-        \State $\tilde{\mathcal{X}} \gets \tilde{\mathcal{X}} \cup \left\{ \left( w_{\tilde{n}}, \tilde{\mathbf{x}}_{\tilde{n}} \right) \right\}$
+        \State $\tilde{\mathbf{x}}_{\tilde{n}} \gets \mathbf{x}_{i_{\tilde{n}}}$, \quad $w_{\tilde{n}} \gets \frac{1}{\tilde{N} q_{i_{\tilde{n}}}}$ \Comment{Assign importance weight}
     \EndFor
-    \State \textbf{Return:} $\tilde{\mathcal{X}} = \left\{ \left( w_{\tilde{n}}, \tilde{\mathbf{x}}_{\tilde{n}} \right) \right\}_{\tilde{n}=1}^{\tilde{N}}$
+    \State \textbf{Return:} $\tilde{\mathcal{X}} = \left( \left( w_{\tilde{n}}, \tilde{\mathbf{x}}_{\tilde{n}} \right) \right)_{\tilde{n}=1}^{\tilde{N}}$, $(i_1, \dots, i_{\tilde{N}})$
     \end{algorithmic}
 \end{algorithm}
 
-Note that ParTIpy also supports the original $K$-means lightweight-coreset proposal distribution $q_n^{\mathrm{(lw)}} = \frac{1}{2N} + \frac{1}{2}\frac{\|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2}{\sum_{n^\prime=1}^N \|\mathbf{x}_{n^\prime} - \bar{\mathbf{x}}\|_2^2}$ \autocite{bachemScalableMeansClustering2018}, which guarantees the additive lightweight-coreset bound in Equation~\eqref{eq:coreset-cases} without requiring $\bar{\mathbf{x}} \in \operatorname{conv}(\mathcal{Z})$.
+Note that ParTIpy also supports the original $K$-means lightweight-coreset mixture proposal $q_n^{\mathrm{(lw)}} = \frac{1}{2N} + \frac{1}{2}\frac{\|\mathbf{x}_n - \bar{\mathbf{x}}\|_2^2}{\sum_{n^\prime=1}^N \|\mathbf{x}_{n^\prime} - \bar{\mathbf{x}}\|_2^2}$ (or $1/N$ when $S = 0$) \autocite{bachemScalableMeansClustering2018}, which satisfies the additive lightweight-coreset bound in Equation~\eqref{eq:coreset-cases} with probability at least $1 - \eta$ for $\tilde{N} = \mathcal{O}\!\left(\frac{D K \log K}{\varepsilon^2}\log\frac{1}{\eta}\right)$ without requiring $\bar{\mathbf{x}} \in \operatorname{conv}(\mathcal{Z})$.
 
 Accordingly, the archetypal analysis objective from Equation~\ref{eq:objective} is adapted to incorporate the coreset weights:
 \begin{equation}
@@ -878,30 +865,31 @@ To summarize, Algorithm \ref{alg:proto_coreset} shows how to adapt a generic arc
     \caption{Prototypical Algorithm Optimization using Coreset}
     \label{alg:proto_coreset}
     \begin{algorithmic}[1]
-    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, square-root coreset weight matrix $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$, number of archetypes $K$, max iterations $T$
-    \State \textbf{Initialize:} Archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$
+    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, sampled indices $(i_1, \dots, i_{\tilde{N}})$, square-root coreset weight matrix $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$, number of archetypes $K$, max iterations $T$
+    \State \textbf{Initialize:} $\tilde{\mathbf{B}} \in F(K, \tilde{N})$, archetypes $\mathbf{Z} \gets \tilde{\mathbf{B}}\tilde{\mathbf{X}} \in \mathbb{R}^{K \times D}$
     \For{$t = 1$ to $T$}
-        \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{\tilde{N} \times K}$:
+        \State Compute optimal weights $\tilde{\mathbf{A}} \in F(\tilde{N}, K)$:
         \begin{equation}
-        \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(\tilde{N}, K)} \| \tilde{\mathbf{X}} - {\mathbf{A}} \mathbf{Z} \|_F^2
+        \tilde{\mathbf{A}} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(\tilde{N}, K)} \| \tilde{\mathbf{X}} - {\mathbf{A}} \mathbf{Z} \|_F^2
         \end{equation}
-        \State Compute optimal weights $\mathbf{B} \in \mathbb{R}^{K \times \tilde{N}}$:
+        \State Compute optimal weights $\tilde{\mathbf{B}} \in F(K, \tilde{N})$:
         \begin{equation}
-        \mathbf{B} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \mathbf{A} \mathbf{B} \tilde{\mathbf{X}} \|_F^2
+        \tilde{\mathbf{B}} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \tilde{\mathbf{A}} \mathbf{B} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
         \State Update archetypes:
         \begin{equation}
-        \mathbf{Z} \gets \mathbf{B} \tilde{\mathbf{X}}
+        \mathbf{Z} \gets \tilde{\mathbf{B}} \tilde{\mathbf{X}}
         \end{equation}
         \If{convergence criterion is met}
             \State \textbf{break}
         \EndIf
     \EndFor
+    \State Expand $\tilde{\mathbf{B}}$ to $\mathbf{B} \in F(K, N)$ by setting $\mathbf{B} \gets \mathbf{0}_{K \times N}$ and accumulating $B_{k, i_{\tilde{n}}} \mathrel{+}= \tilde{B}_{k, \tilde{n}}$ for $\tilde{n} = 1, \dots, \tilde{N}$
     \State Recompute $\mathbf{A} \in F(N, K)$ on full dataset
     \begin{equation}
     \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(N, K)} \| \mathbf{X} - {\mathbf{A}} \mathbf{Z} \|_F^2
     \end{equation}
-    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \boldsymbol{\alpha}, \mathbf{Z}$
+    \State \textbf{Return:} $\mathbf{A}, \mathbf{B}, \mathbf{Z}$
     \end{algorithmic}
 \end{algorithm}
 
@@ -976,7 +964,7 @@ At each iteration, $\boldsymbol{\alpha} \in \mathbb{R}^K$ can be updated via pro
     \end{aligned}
 \end{equation}
 
-and component-wise projection onto $[1-\delta, 1+\delta]$.
+and component-wise projection onto $[1-\delta, 1+\delta]$ (in implementation, $\mathbf{g}^{(\boldsymbol{\alpha})}$ is scaled by $\frac{1}{ND}$ and updated via one projected backtracking gradient step per outer iteration by default).
 
 The algorithm is outlined in Algorithm~\ref{alg:proto_relaxed_objective}.
 
@@ -985,7 +973,7 @@ The algorithm is outlined in Algorithm~\ref{alg:proto_relaxed_objective}.
     \label{alg:proto_relaxed_objective}
     \begin{algorithmic}[1]
     \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, number of archetypes $K$, max iterations $T$
-    \State \textbf{Initialize:} Archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$, $\boldsymbol{\alpha} = \mathbf{1}_K$
+    \State \textbf{Initialize:} $\mathbf{B} \in F(K, N)$, $\boldsymbol{\alpha} = \mathbf{1}_K$, archetypes $\mathbf{Z} \gets \mathbf{B}\mathbf{X} \in \mathbb{R}^{K \times D}$
     \For{$t = 1$ to $T$}
         \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{N \times K}$:
         \begin{equation}
@@ -1059,29 +1047,30 @@ as derived in Equation~\ref{eq:relaxed_weighted_objective_grad_alpha}. The corre
     \caption{Prototypical Algorithm for using Coresets and Relaxation of Archetypal Constraints}
     \label{alg:proto_relaxed_weighted_objective}
     \begin{algorithmic}[1]
-    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, square-root coreset weight matrix $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$, number of archetypes $K$, max iterations $T$
-    \State \textbf{Initialize:} Archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$, $\boldsymbol{\alpha} = \mathbf{1}_K$
+    \State \textbf{Input:} Data matrix $\mathbf{X} \in \mathbb{R}^{N \times D}$, subsampled data matrix $\tilde{\mathbf{X}} \in \mathbb{R}^{\tilde{N} \times D}$, sampled indices $(i_1, \dots, i_{\tilde{N}})$, square-root coreset weight matrix $\mathbf{W} \in \mathbb{R}_+^{\tilde{N} \times \tilde{N}}$, number of archetypes $K$, max iterations $T$
+    \State \textbf{Initialize:} $\tilde{\mathbf{B}} \in F(K, \tilde{N})$, $\boldsymbol{\alpha} = \mathbf{1}_K$, archetypes $\mathbf{Z} \gets \tilde{\mathbf{B}}\tilde{\mathbf{X}} \in \mathbb{R}^{K \times D}$
     \For{$t = 1$ to $T$}
-        \State Compute optimal weights $\mathbf{A} \in \mathbb{R}^{\tilde{N} \times K}$:
+        \State Compute optimal weights $\tilde{\mathbf{A}} \in F(\tilde{N}, K)$:
         \begin{equation}
-        \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(\tilde{N}, K)} \| \tilde{\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2
+        \tilde{\mathbf{A}} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(\tilde{N}, K)} \| \tilde{\mathbf{X}} - {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \tilde{\mathbf{B}} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
-        \State Compute optimal weights $\mathbf{B} \in \mathbb{R}^{K \times \tilde{N}}$:
+        \State Compute optimal weights $\tilde{\mathbf{B}} \in F(K, \tilde{N})$:
         \begin{equation}
-        \mathbf{B} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2
+        \tilde{\mathbf{B}} \gets \operatorname*{arg\,min}_{\mathbf{B} \in F(K, \tilde{N})} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \tilde{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
         \State Compute optimal $\boldsymbol{\alpha} \in [1-\delta, 1+\delta]^K$:
         \begin{equation}
-        \boldsymbol{\alpha} \gets \operatorname*{arg\,min}_{\boldsymbol{\alpha} \in [1-\delta, 1+\delta]^K} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} {\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}} \|_F^2
+        \boldsymbol{\alpha} \gets \operatorname*{arg\,min}_{\boldsymbol{\alpha} \in [1-\delta, 1+\delta]^K} \| \mathbf{W} \tilde{\mathbf{X}} - \mathbf{W} \tilde{\mathbf{A}} \operatorname{diag}(\boldsymbol{\alpha}) \tilde{\mathbf{B}} \tilde{\mathbf{X}} \|_F^2
         \end{equation}
         \State Update archetypes:
         \begin{equation}
-        \mathbf{Z} \gets \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} \tilde{\mathbf{X}}
+        \mathbf{Z} \gets \operatorname{diag}(\boldsymbol{\alpha}) \tilde{\mathbf{B}} \tilde{\mathbf{X}}
         \end{equation}
         \If{convergence criterion is met}
             \State \textbf{break}
         \EndIf
     \EndFor
+    \State Expand $\tilde{\mathbf{B}}$ to $\mathbf{B} \in F(K, N)$ by setting $\mathbf{B} \gets \mathbf{0}_{K \times N}$ and accumulating $B_{k, i_{\tilde{n}}} \mathrel{+}= \tilde{B}_{k, \tilde{n}}$ for $\tilde{n} = 1, \dots, \tilde{N}$
     \State Recompute $\mathbf{A} \in F(N, K)$ on full dataset
     \begin{equation}
     \mathbf{A} \gets \operatorname*{arg\,min}_{\mathbf{A} \in F(N, K)} \| \mathbf{X} - {\mathbf{A}} \mathbf{Z} \|_F^2
@@ -1140,25 +1129,24 @@ where $\sigma$ is a user-defined noise standard deviation.
 
 \subsubsection{Centering \& Scaling}
 
-By default we center the data matrix $\mathbf{X}$ across samples, and globally scale $\mathbf{X}$ by its root-mean-square entry
+By default we center the raw data matrix $\mathbf{X}_{\mathrm{raw}}$ across samples ($\mathbf{c} = \bar{\mathbf{x}}$, or the coordinate-wise median in robust mode) in double precision before casting to single precision, and globally scale the centered matrix $\mathbf{X} = \mathbf{X}_{\mathrm{raw}} - \mathbf{1}_N \mathbf{c}^T$ by its root-mean-square entry
 \begin{equation}
     \lambda = \frac{\| \mathbf{X} \|_F}{\sqrt{N D}}.
 \end{equation}
 
-This stabilizes the optimization, while translation and scaling invariance of the objective (see Section~\ref{subsubsec:translation_invariance} and Section~\ref{subsubsec:scale_invariance}) ensure that the optimal $\mathbf{A}, \mathbf{B}$ are unaffected by this preprocessing.
+This stabilizes the optimization; for the unrelaxed objective ($\delta = 0$), translation and scaling invariance (see Section~\ref{subsubsec:translation_invariance} and Section~\ref{subsubsec:scale_invariance}) ensure that the optimal $\mathbf{A}, \mathbf{B}$ are unaffected by this preprocessing. When hull relaxation is enabled ($\delta > 0$), $\operatorname{diag}(\boldsymbol{\alpha})$ expands or contracts archetypes radially around the active coordinate origin ($\mathbf{c}$ when centering is enabled, $\mathbf{0}$ otherwise), so fitted archetypes in original coordinates are recovered as $\mathbf{Z}_{\mathrm{raw}} = \mathbf{1}_K \mathbf{c}^T + \operatorname{diag}(\boldsymbol{\alpha}) \mathbf{B} (\mathbf{X}_{\mathrm{raw}} - \mathbf{1}_N \mathbf{c}^T)$ for row-stochastic $\mathbf{B} \in F(K, N)$.
 
 \subsubsection{Convergence}
 
-Regardless of the objective and optimization algorithm, we monitor the moving average of the relative change in RSS (or robust M-estimator objective), defined at iteration $t \geq 2$ over the preceding $W_t = \min(t - 1, 20)$ transitions as:
+For unweighted and coreset objectives, we monitor the moving average of the relative change in RSS, defined at iteration $t \geq 2$ over the preceding $W_t = \min(t - 1, 20)$ transitions as:
 \begin{equation}
-    c_t = \frac{1}{W_t} \sum_{\tau = 0}^{W_t - 1} \frac{\text{RSS}_{t-\tau} - \text{RSS}_{t-\tau-1}}{\text{RSS}_{t-\tau-1}}.
+    c_t = \frac{1}{W_t} \sum_{\tau = 0}^{W_t - 1} \frac{\text{RSS}_{t-\tau} - \text{RSS}_{t-\tau-1}}{\max(\text{RSS}_{t-\tau-1},\, 10^{-12})}
 \end{equation}
-
-After a minimum number of warm-up iterations, we terminate the optimization if $c_t \geq 0$ or $|c_t| < 10^{-4}$.
+(replacing zero denominators by $1$, and using fixed-scale per-step M-estimator relative loss changes in robust mode). After at least $20$ transitions, when early stopping is enabled, we terminate the optimization if $\text{RSS}_t = 0$ or $|c_t| < 10^{-4}$ (default \texttt{rel\_tol}).
 
 \subsubsection{Multiple Restarts}
 
-By default, the \href{https://github.com/saezlab/ParTIpy/blob/f0e2c9df82ba9ef18322ac9d97c085c14019bdf7/partipy/paretoti.py#L556-L716}{\texttt{compute\_archetypes}} function runs the optimization five times with different random seeds, retaining only the result with the lowest RSS.
+By default, the \href{https://github.com/saezlab/ParTIpy/blob/f0e2c9df82ba9ef18322ac9d97c085c14019bdf7/partipy/paretoti.py#L556-L716}{\texttt{compute\_archetypes}} function runs the optimization five times with different random seeds, retaining the restart with the highest full-data variance explained (equivalently, the lowest raw full-data RSS $\|\mathbf{X}_{\mathrm{raw}} - \mathbf{A}\mathbf{Z}_{\mathrm{raw}}\|_F^2$ whenever $\text{TSS} > 0$).
 
 \subsection{Robust Archetypal Analysis}
 \label{subsec:robust_aa}
@@ -1168,13 +1156,13 @@ To limit the sensitivity of squared-error archetypal analysis to extreme outlier
     \label{eq:robust_aa_objective}
     \min_{\mathbf{A} \in F(N, K),\; \mathbf{B} \in F(K, N)} \sum_{n=1}^N \rho\!\left(r_n\right), \qquad r_n = \left\| \mathbf{x}_n - \mathbf{Z}^T \mathbf{a}_n \right\|_2, \quad \mathbf{Z} = \mathbf{B}\mathbf{X},
 \end{equation}
-where $\rho : \mathbb{R}_{\geq 0} \to \mathbb{R}_{\geq 0}$ is either the Huber loss (with threshold $\delta_{\mathrm{H}} = 1.345\,\hat{\sigma}$ and weight function $w(r) = \min(1, \delta_{\mathrm{H}} / r)$) or Tukey's redescending bisquare loss (with cutoff $c = 6\,\hat{s}$ and weight function $w(r) = (1 - (r/c)^2)^2 \mathbb{I}(r < c)$). Here $\hat{s}$ ($\hat{\sigma} = \hat{s} / 0.6745$) is estimated high-breakdown and scale-equivariantly from the exterior inlier residuals $\{r_n : 0.1\, q_{0.85}(\mathbf{r}) < r_n \leq q_{0.85}(\mathbf{r})\}$, preventing zero-residual polytope interior points (when $D \leq K - 1$) from collapsing the scale estimate while excluding up to $15\%$ extreme outliers.
+where $\rho : \mathbb{R}_{\geq 0} \to \mathbb{R}_{\geq 0}$ is either the Huber loss (with threshold $\delta_{\mathrm{H}} = 1.345\,\hat{\sigma}$ and weight function $w(r) = \min(1, \delta_{\mathrm{H}} / r)$) or Tukey's redescending bisquare loss (with cutoff $c = 6\,\hat{s}$ and weight function $w(r) = (1 - (r/c)^2)^2 \mathbb{I}(r < c)$). Here $\hat{s}$ ($\hat{\sigma} = \hat{s} / 0.6745$) is estimated from the median of the exterior inlier residual slice $\{r_n : 0.1\, q_{0.85}(\mathbf{r}) < r_n \leq q_{0.85}(\mathbf{r})\}$ (with fallback to positive residuals $\le q_{0.85}(\mathbf{r})$ and lower floor $\max(\epsilon, 10^{-12})$, default $\epsilon = 10^{-6}$). This suppresses downward scale bias from near-zero interior residuals when $D \leq K - 1$ under contamination fractions up to approximately $15\%$ (note that the $\epsilon$ floor prevents exact scale equivariance below $10^{-6}$, and contamination exceeding $15\%$ exceeds the $q_{0.85}$ design cutoff).
 
-Before optimization, when centering and scaling are enabled in robust mode, $\mathbf{X}$ is centered by its coordinate-wise median and scaled by $\operatorname{median}_n(\|\mathbf{x}_n\|_2)/\sqrt{D}$, and initial archetypes are seeded on high-density candidate inliers filtered by $k$-nearest-neighbor distances. At each outer iteration $t$, Majorization--Minimization (iteratively reweighted least squares, IRLS) \autocite{chenFastRobustArchetypal2014} updates $\mathbf{A}^{(t+1)} = \arg\min_{\mathbf{A} \in F(N,K)} \|\mathbf{X} - \mathbf{A}\mathbf{Z}^{(t)}\|_F^2$, refreshes sample weights $w_n^{(t)} = w(r_n^{(t+1)})$, and solves the weighted subproblem
+Before optimization, when centering and scaling are enabled in robust mode, $\mathbf{X}$ is centered by its coordinate-wise median and scaled by $\operatorname{median}_n(\|\mathbf{x}_n\|_2)/\sqrt{D}$, and initial archetypes are seeded on high-density candidate inliers $\mathcal{I}_0$ filtered by $k$-nearest-neighbor distances. At each outer iteration $t$, fixing the current residual scale $\hat{s}^{(t)}$ and weights $w_n^{(t)} = w(r_n^{(t)}; \hat{s}^{(t)})$, Majorization--Minimization (iteratively reweighted least squares, IRLS) \autocite{chenFastRobustArchetypal2014} solves the weighted subproblem over \emph{all} $N$ observations while restricting only the convex-hull dictionary columns of $\mathbf{B}$ to the non-outlier candidate support $\mathcal{C}^{(t)}$ ($w_n^{(t)} > 0$ for bisquare; $r_n^{(t)} \leq 6\hat{s}^{(t)}$ for Huber, falling back to $\mathcal{I}_0$ if $|\mathcal{C}^{(t)}| < K$):
 \begin{equation}
-    \mathbf{B}^{(t+1)} \gets \underset{\mathbf{B} \in F(K, N):\, \operatorname{supp}(\mathbf{B}) \subseteq \mathcal{C}^{(t)}}{\argmin} \left\| \mathbf{D}^{(t)} \left( \mathbf{X} - \mathbf{A}^{(t+1)} \mathbf{B} \mathbf{X} \right) \right\|_F^2, \qquad \mathbf{D}^{(t)} = \operatorname{diag}\!\left(\sqrt{w_1^{(t)}}, \dots, \sqrt{w_N^{(t)}}\right),
+    \mathbf{B}_{\mathrm{cand}} \gets \underset{\mathbf{B} \in F(K, N):\, \operatorname{supp}(\mathbf{B}) \subseteq \mathcal{C}^{(t)}}{\argmin} \left\| \mathbf{D}^{(t)} \left( \mathbf{X} - \mathbf{A}^{(t)} \mathbf{B} \mathbf{X} \right) \right\|_F^2, \qquad \mathbf{D}^{(t)} = \operatorname{diag}\!\left(\sqrt{w_1^{(t)}}, \dots, \sqrt{w_N^{(t)}}\right)
 \end{equation}
-restricted to the active non-outlier hull support $\mathcal{C}^{(t)}$ ($w_n^{(t)} > 0$ for bisquare; $r_n^{(t+1)} \leq 6\hat{s}$ for Huber) so zero-weight outliers cannot serve as convex-hull vertices, while monitoring monotone decrease of~\eqref{eq:robust_aa_objective}.
+(followed by the weighted $\boldsymbol{\alpha}$ update on all $N$ rows when $\delta > 0$), updates $\mathbf{A}_{\mathrm{cand}} = \arg\min_{\mathbf{A} \in F(N,K)} \|\mathbf{X} - \mathbf{A}\mathbf{Z}_{\mathrm{cand}}\|_F^2$, and accepts $(\mathbf{B}_{\mathrm{cand}}, \mathbf{Z}_{\mathrm{cand}}, \mathbf{A}_{\mathrm{cand}})$ only if the full-step M-estimator loss~\eqref{eq:robust_aa_objective} evaluated at the common fixed scale $\hat{s}^{(t)}$ does not increase (recording the post-update adaptive-scale loss in \texttt{RSS\_trace} while testing convergence on the fixed-scale relative decreases).
 
 \section{Number of Archetypes}
 
@@ -1182,29 +1170,29 @@ There is no universally optimal method for selecting the number of archetypes \a
 
 \subsection{Variance Explained}
 
-For a given number of archetypes, the variance explained is computed relative to the centered total sum of squares $\text{TSS} = \| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2$ (with $\bar{\mathbf{x}} = \frac{1}{N} \mathbf{X}^T \mathbf{1}_N$):
+For a given number of archetypes and reconstructed matrix $\hat{\mathbf{X}} = \mathbf{A}\mathbf{Z}$ in original coordinates ($\hat{\mathbf{X}} = \mathbf{A}\mathbf{B}\mathbf{X}$ when $\delta = 0$), the variance explained is computed in double precision relative to the centered total sum of squares $\text{TSS} = \| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2$ (with $\bar{\mathbf{x}} = \frac{1}{N} \mathbf{X}^T \mathbf{1}_N$ and $\text{RSS} = \|\mathbf{X} - \hat{\mathbf{X}}\|_F^2$):
 \begin{equation}
     \begin{aligned}
         R^2
         &= \frac{\text{TSS} - \text{RSS}}{\text{TSS}} \\
         &= 1 - \frac{\text{RSS}}{\text{TSS}} \\
-        &= 1 - \frac{\| \mathbf{X} - \mathbf{A} \mathbf{B} \mathbf{X} \|_F^2}{\| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2},
+        &= 1 - \frac{\| \mathbf{X} - \mathbf{A} \mathbf{Z} \|_F^2}{\| \mathbf{X} - \mathbf{1}_N \bar{\mathbf{x}}^T \|_F^2},
     \end{aligned}
 \end{equation}
-where $\mathbf{A}, \mathbf{B}$ denote the optimized coefficient matrices (when $\mathbf{X}$ is already mean-centered, $\bar{\mathbf{x}} = \mathbf{0}$ and $\text{TSS} = \|\mathbf{X}\|_F^2$).
+when $\text{TSS} > \tau_0$ ($\tau_0 = \max(10^{-24}, 10^{-11}\|\mathbf{X}\|_F^2)$), and $R^2 = 1$ if $\text{RSS} \le \tau_0$ (else $0$) for zero-variance inputs.
 
 An "elbow" in this curve indicates that adding another archetype does not capture substantially more variance \autocite{cutlerArchetypalAnalysis1994,morupArchetypalAnalysisMachine2012, eugsterSpiderManHeroArchetypal2009}.
 
 \subsection{Information-Theoretic Criterion}
 
-\textcite{sulemanValidationArchetypalAnalysis2017} adapted the information-theoretic criterion from \textcite{sulemanMeasuringCongruenceFuzzy2017} for archetypal analysis, defining it as
+\textcite{sulemanValidationArchetypalAnalysis2017} adapted the information-theoretic criterion from \textcite{sulemanMeasuringCongruenceFuzzy2017} for unrelaxed archetypal analysis, defining it as
 \begin{equation}
     v_{AA} =
     \log \left( \frac{1}{N D} \left\| \mathbf{X} - \hat{\mathbf{X}} \right\|_F^2 \right)
     + 2 \frac{K_a + K_b + 1}{N \operatorname{tr}\left( \Sigma_{\hat{\mathbf{X}}} \Sigma_{\mathbf{X}}^{-1}\right)}
 \end{equation}
 
-where $\hat{\mathbf{X}} = \mathbf{A} \mathbf{B} \mathbf{X}$ is the reconstructed data matrix; $K_{a} = N (K-1)$ (denoted $K_\mu$ in \autocite{sulemanValidationArchetypalAnalysis2017}) is the number of parameters in $\mathbf{A}$; and $K_{b} = K (N-1)$ (denoted $K_\beta$ in \autocite{sulemanValidationArchetypalAnalysis2017}) is the number of parameters in $\mathbf{B}$. The matrices $\Sigma_{\hat{\mathbf{X}}}$ and $\Sigma_{\mathbf{X}}$ denote the empirical covariances of $\hat{\mathbf{X}}$ and $\mathbf{X}$, respectively.
+where $\hat{\mathbf{X}} = \mathbf{A}\mathbf{Z}$ is the reconstructed data matrix ($\mathbf{A}\mathbf{B}\mathbf{X}$ for $\delta = 0$); $K_{a} = N (K-1)$ (denoted $K_\mu$ in \autocite{sulemanValidationArchetypalAnalysis2017}) is the number of free simplex parameters in $\mathbf{A}$; and $K_{b} = K (N-1)$ (denoted $K_\beta$ in \autocite{sulemanValidationArchetypalAnalysis2017}) is the number of free simplex parameters in $\mathbf{B}$. The matrices $\Sigma_{\hat{\mathbf{X}}}$ and $\Sigma_{\mathbf{X}}$ denote the empirical covariances of $\hat{\mathbf{X}}$ and $\mathbf{X}$, respectively (evaluated via the Moore--Penrose pseudoinverse $\Sigma_{\mathbf{X}}^+$ when $\Sigma_{\mathbf{X}}$ is singular, with $10^{-12}$ lower floors on the mean squared residual and normalized trace efficiency).
 
 This criterion measures the goodness of fit by balancing model complexity and reconstruction accuracy: a lower value indicates a more favorable trade-off between the number of archetypes and the variance explained.
 
@@ -1312,7 +1300,7 @@ For each archetype $k$ and gene $g$ we compute a specificity score\begin{equatio
     s_{kg}=y^{(\mathbf{Z})}_{kg}-\max_{k'\neq k}y^{(\mathbf{Z})}_{k'g},
 \end{equation}
 
-where $\mathbf{Y}^{(\mathbf{Z})}\in\mathbb{R}^{K\times G}$ is the matrix of characteristic expression profiles inferred using the z-scored log1p single-cell expression profiles. Genes with $s_{kg}>\tau$ (default $\tau=0.1$) are deemed \emph{enriched} in archetype $k$.
+where $\mathbf{Y}^{(\mathbf{Z})}\in\mathbb{R}^{K\times G}$ is the matrix of characteristic expression profiles inferred using the z-scored log1p single-cell expression profiles. Genes with $s_{kg} \geq \tau$ (default $\tau=0.05$; e.g.\ $\tau=0.1$ for stricter specificity) are deemed \emph{enriched} in archetype $k$.
 
 \paragraph{Step 2: Filter to archetype-specific LR pairs.}
 Let $\mathcal{D}=\{(l,r)\}$ be a curated set of cognate LR pairs \autocite{liana2022,lianaPlus2024}. For every ordered pair of archetype $(k, k^\prime)$, we retain only those pairs whose ligand is enriched in $k$ and whose receptor is enriched in $k^\prime$:\begin{equation}
@@ -1337,13 +1325,13 @@ Cells are then ordered by increasing distance to the archetype, and the resultin
 
 Next, the ranked cells are partitioned into disjoint quantile bins of approximately equal size. Each bin contains a fixed fraction of the cells (by default $10\%$), with the exact bin size depending on the total number of cells. Larger datasets permit finer stratification of distances, while maintaining sufficiently large bin sizes to control estimator variance and ensure statistical robustness.
 
-Enrichment is evaluated with respect to a distance-based contrast between subsets of quantile bins, which specifies the foreground (cells closest to the archetype) and a background (by default all remaining cells, but alternative contrasts such as closest versus furthest bins are also supported).
+Enrichment is evaluated with respect to a distance-based contrast between subsets of quantile bins, contrasting the foreground (cells in the closest bin to the archetype) against all remaining cells (\texttt{"rest"}; for discrete features, an alternative closest-versus-furthest-bin contrast \texttt{"furthest"} is also supported).
 
 \paragraph{Continuous features.}
-For continuous features such as gene expression, enrichment under the specified distance-based contrast is evaluated using summary statistics of expression across quantile bins. For each gene, summary statistics (default: mean) are computed across all bins, and features are required to exhibit maximal expression in the bin closest to the archetype. Statistical significance of enrichment is then assessed by contrasting the foreground and background cell sets using a nonparametric rank-based test (Mann--Whitney U; default) \autocite{mannTestWhetherOne1947}, with the option to alternatively apply Welch's two-sample t-test \autocite{welchGeneralizationStudentsProblem1947}. Multiple testing across features and archetypes is controlled using the Benjamini-Hochberg procedure \autocite{10.1111/j.2517-6161.1995.tb02031.x}.
+For continuous features (gene expression or numeric metadata), summary statistics (default: mean) are computed across all quantile bins, and by default enriched features must both achieve a unique maximum in the closest bin (\texttt{require\_max\_in\_bin0=True}) and exhibit a positive foreground-minus-background effect (\texttt{require\_positive\_effect=True}: positive median difference for genes, positive mean difference for continuous metadata). Statistical significance is assessed by contrasting the foreground and background cell sets using Mann--Whitney U (default) \autocite{mannTestWhetherOne1947} or Welch's two-sample $t$-test \autocite{welchGeneralizationStudentsProblem1947}. Multiple testing is controlled via the Benjamini--Hochberg procedure \autocite{10.1111/j.2517-6161.1995.tb02031.x} (defaulting to significance level $\alpha = 0.10$ and per-archetype adjustment \texttt{p\_adjust\_scope="per\_archetype"}, with \texttt{"global"} across all archetypes and features or \texttt{"none"} available as options; undefined \texttt{NaN} $p$-values are excluded from the BH family and retained as \texttt{NaN}).
 
 \paragraph{Discrete features.}
-For discrete or categorical features (e.g.\ disease labels, sex), enrichment under the same distance-based contrast is assessed by analyzing the distribution of categories across distance-based quantile bins. For a feature with multiple categories, we treat each category level as a separate one-versus-rest indicator and test its over-representation near each archetype. For each archetype and category, we compute bin-wise category frequencies and an enrichment curve defined as the ratio between the category frequency within each bin and its global frequency across all cells. Categories are required to exhibit maximal enrichment in the bin closest to the archetype. Statistical significance of over-representation in the foreground relative to the background is evaluated using a hypergeometric test, and multiple testing across categories and archetypes is controlled using the Benjamini--Hochberg procedure.
+For discrete or categorical features (e.g.\ disease labels, sex), categories with total cell count below \texttt{min\_category\_count} (default $100$) are excluded, and each remaining category level is tested as a one-versus-rest indicator near each archetype. We compute bin-wise category frequencies and an enrichment curve defined as the ratio between the category frequency within each bin and its global frequency across all cells, requiring a unique maximum in the closest bin by default. Statistical significance of over-representation in the foreground relative to the chosen background (\texttt{"rest"} or \texttt{"furthest"}) is evaluated via a hypergeometric survival test, with Benjamini--Hochberg correction applied per archetype by default (\texttt{p\_adjust\_scope="per\_archetype"}, or optionally \texttt{"global"} / \texttt{"none"}).
 
 This quantile-based formulation provides a simple and interpretable framework for archetype-specific enrichment analysis that applies uniformly to both continuous and discrete features, directly linking feature specificity to distance from archetypal states while avoiding assumptions on the functional form of feature gradients.
 
@@ -1920,7 +1908,12 @@ To simplify the derivation we define $\breve{\mathbf{A}} := \mathbf{W} \mathbf{A
     \end{aligned}
 \end{equation}
 
-Using the identities from Equation~\ref{eq:cookbook_101} and Equation~\ref{eq:cookbook_116}, the gradient of $\widetilde{\operatorname{RSS}}$ with respect to $\mathbf{B}$ is given by
+Using the identities from Equation~\ref{eq:cookbook_101} and Equation~\ref{eq:cookbook_116} with $\mathbf{Z} = \operatorname{diag}(\boldsymbol{\alpha})\mathbf{B}\tilde{\mathbf{X}}$, the gradient of $\widetilde{\operatorname{RSS}} = \|\mathbf{W}(\tilde{\mathbf{X}} - \mathbf{A}\mathbf{Z})\|_F^2$ with respect to $\mathbf{A}$ is
+\begin{equation}
+    \label{eq:relaxed_weighted_objective_grad_A}
+    \mathbf{G}^{(\mathbf{A})} = \nabla_{\mathbf{A}} \widetilde{\operatorname{RSS}} = 2 \mathbf{W}^2 \left( \mathbf{A}\mathbf{Z} - \tilde{\mathbf{X}} \right) \mathbf{Z}^T
+\end{equation}
+(note that because $\mathbf{W}^2 = \operatorname{diag}(w_1, \dots, w_{\tilde{N}})$ scales each row $\tilde{n}$ independently by $w_{\tilde{n}} > 0$, each row's exact simplex minimizer $\arg\min_{\mathbf{a}_{\tilde{n}} \in \Delta_{K-1}} w_{\tilde{n}} \|\tilde{\mathbf{x}}_{\tilde{n}} - \mathbf{Z}^T \mathbf{a}_{\tilde{n}}\|_2^2$ coincides with the unweighted row problem). Similarly, the gradient of $\widetilde{\operatorname{RSS}}$ with respect to $\mathbf{B}$ is given by
 \begin{equation}
     \label{eq:relaxed_weighted_objective_grad_B}
     \begin{aligned}

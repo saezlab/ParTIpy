@@ -43,7 +43,7 @@ For a detailed derivation of the objective properties, initialization schemes, o
 pip install partipy
 ```
 
-2. Install with optional tutorial dependencies (e.g., `decoupler`, `liana`, `squidpy`, `harmonypy`):
+2. Install with optional tutorial dependencies (e.g., `liana`, `squidpy`, `harmonypy`):
 
 ```bash
 pip install "partipy[extra]"
