@@ -1440,3 +1440,256 @@ def test_v031_real_data_stress_regressions() -> None:
     )
     assert df_rs1 is not None and df_rs2 is not None
     np.testing.assert_allclose(df_rs1["variance_shuffled_mean"], df_rs2["variance_shuffled_mean"], rtol=1e-5)
+
+
+@pytest.mark.github_actions
+def test_v031_fast_frank_wolfe_and_active_set_parity() -> None:
+    """Verify PR #51 fast Frank-Wolfe and two-level zero-Xc64 Active-Set kernels across cache, parallel, dense-B, offset, outlier, degenerate, and fork cases."""
+    import os
+    import subprocess
+    import sys
+
+    from partipy._threading import _capped_threadpool_limits
+    from partipy.optim import (
+        _center_XZ_stats_for_simplex_A,
+        _compute_A_frank_wolfe_parallel_jit,
+        _compute_A_frank_wolfe_serial_jit,
+        _tiled_argmin_X_MT_parallel,
+        _tiled_argmin_X_MT_serial,
+    )
+
+    # 1. Numba .nbi disk-cache index isolation for new FW serial/parallel @jit(cache=True) dispatchers
+    for ser_fn, par_fn in (
+        (_compute_A_frank_wolfe_serial_jit, _compute_A_frank_wolfe_parallel_jit),
+        (_tiled_argmin_X_MT_serial, _tiled_argmin_X_MT_parallel),
+    ):
+        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name
+        assert not ser_fn.targetoptions.get("parallel", False)
+        assert par_fn.targetoptions.get("parallel", False)
+
+    # 2. Tiled argmin serial vs parallel exact index parity across 4096-tile boundaries
+    rng = np.random.default_rng(51)
+    MT_probe = rng.standard_normal((12, 6)).astype(np.float32)
+    for n_probe in (1, 4095, 4096, 4097, 9001):
+        X_probe = rng.standard_normal((n_probe, 12)).astype(np.float32)
+        out_ser = np.empty(6, dtype=np.int64)
+        out_par = np.empty(6, dtype=np.int64)
+        _tiled_argmin_X_MT_serial(X_probe, MT_probe, out_ser)
+        with _capped_threadpool_limits(4):
+            _tiled_argmin_X_MT_parallel(X_probe, MT_probe, out_par)
+        ref_argmins = np.argmin(X_probe.astype(np.float64) @ MT_probe.astype(np.float64), axis=0)
+        np.testing.assert_array_equal(out_ser, out_par)
+        np.testing.assert_array_equal(out_ser, ref_argmins)
+
+    # 3. Parallel-size FW-A & full FW/AS 1-thread vs 4-thread parity (N=9,000, D=10, K=5)
+    X9k, _, _ = pt.simulate_archetypes(n_samples=9_000, n_archetypes=5, n_dimensions=10, noise_std=0.05, seed=51)
+    X9k32 = np.ascontiguousarray(X9k, dtype=np.float32)
+    A9k0 = _init_A(9_000, 5, seed=51)
+    Z9k0 = np.ascontiguousarray(X9k32[:5], dtype=np.float32)
+    XZT64, ZZT64, _ = _center_XZ_stats_for_simplex_A(X9k32, Z9k0)
+    A_fw_ser = _compute_A_frank_wolfe_serial_jit(XZT64, ZZT64, A9k0, np.int32(60), np.float32(1e-4))
+    with _capped_threadpool_limits(4):
+        A_fw_par = _compute_A_frank_wolfe_parallel_jit(XZT64, ZZT64, A9k0, np.int32(60), np.float32(1e-4))
+    np.testing.assert_allclose(A_fw_ser, A_fw_par, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(A_fw_par.sum(axis=1), 1.0, atol=1e-6)
+    assert float(A_fw_par.min()) >= 0.0
+
+    for opt_name in ("frank_wolfe", "active_set"):
+        with _capped_threadpool_limits(1):
+            m_1t = pt.AA(n_archetypes=5, optim=opt_name, max_iter=40, seed=51).fit(X9k32)
+        with _capped_threadpool_limits(4):
+            m_4t = pt.AA(n_archetypes=5, optim=opt_name, max_iter=40, seed=51).fit(X9k32)
+        assert m_4t.varexpl == pytest.approx(m_1t.varexpl, abs=1e-4)
+        np.testing.assert_allclose(m_4t.A.sum(axis=1), 1.0, atol=1e-6)
+        np.testing.assert_allclose(m_4t.B.sum(axis=1), 1.0, atol=1e-6)
+        assert float(m_4t.A.min()) >= 0.0 and float(m_4t.B.min()) >= 0.0
+
+    # 4. Dense initial B (nnz = 400 > 256, including zero-weight archetype row and already-optimal centroid row)
+    X400, _, _ = pt.simulate_archetypes(n_samples=400, n_archetypes=4, n_dimensions=6, noise_std=0.04, seed=9)
+    X400_32 = np.ascontiguousarray(X400, dtype=np.float32)
+    B_dense = np.full((4, 400), 1.0 / 400.0, dtype=np.float32)
+    A_deg = np.zeros((400, 4), dtype=np.float32)
+    A_deg[:, 0] = 0.6
+    A_deg[:, 1] = 0.4  # archetypes 2 and 3 have AT_A[k, k] == 0; optimal Z[0], Z[1] when X is centered depends on data
+    for b_fn in (_compute_B_frank_wolfe, _compute_B_active_set):
+        rss_before = float(_compute_RSS_AZ(X400_32, A_deg, B_dense @ X400_32))
+        B_after = b_fn(X=X400_32, WX=X400_32, A=A_deg, B=B_dense)
+        rss_after = float(_compute_RSS_AZ(X400_32, A_deg, B_after @ X400_32))
+        assert rss_after <= rss_before + 1e-5
+        np.testing.assert_allclose(B_after.sum(axis=1), 1.0, atol=1e-6)
+        assert float(B_after.min()) >= 0.0
+    # In active_set, unused dense rows (k=2, 3 where AT_A[k, k] == 0) must remain intact without truncation
+    B_as_after = _compute_B_active_set(X=X400_32, WX=X400_32, A=A_deg, B=B_dense)
+    np.testing.assert_allclose(B_as_after[2], B_dense[2], atol=1e-7)
+    np.testing.assert_allclose(B_as_after[3], B_dense[3], atol=1e-7)
+
+    # 5. Uncentered 1e6 coordinate offset (triggers exact float64 centered pricing fallback in AS-B) & distant outlier cell
+    X_off64 = X400.astype(np.float64) + 1e6
+    X_off_small32 = (X400 + 500.0).astype(np.float32)
+    for opt_off in ("frank_wolfe", "active_set"):
+        m_off_sc = pt.AA(n_archetypes=4, optim=opt_off, centering=False, scaling=True, max_iter=50, seed=0).fit(
+            X_off_small32
+        )
+        assert m_off_sc.varexpl > 0.94
+        m_off_c = pt.AA(n_archetypes=4, optim=opt_off, centering=True, scaling=True, max_iter=50, seed=0).fit(X_off64)
+        assert m_off_c.varexpl > 0.94
+        B_off_direct = _compute_B_active_set(
+            X=X_off_small32,
+            WX=X_off_small32,
+            A=_init_A(400, 4, seed=0),
+            B=B_dense,
+        )
+        np.testing.assert_allclose(B_off_direct.sum(axis=1), 1.0, atol=1e-6)
+
+    # Distant cell (1e6 radius) warm-started on suboptimal 2-vertex edge in _compute_A_active_set must NOT falsely short-circuit
+    Z_tri = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+    X_far_pt = np.array([[1e6, 1e6 + 0.25]], dtype=np.float32)
+    A_subopt = np.array([[0.0, 0.5, 0.5]], dtype=np.float32)
+    A_far_sol = _compute_A_active_set(X=X_far_pt, Z=Z_tri, A=A_subopt)
+    A_far_cold = _compute_A_active_set(X=X_far_pt, Z=Z_tri, A=None)
+    np.testing.assert_allclose(A_far_sol, A_far_cold, atol=1e-5)
+    assert float(A_far_sol[0, 2]) > 0.60  # true optimum is [0, 0.375, 0.625], not [0, 0.5, 0.5]
+
+    # 6. Degenerate constant dictionary / zero-iter simplex repair & coreset + delta + robust modes
+    X_const32 = np.full((30, 4), 3.5, dtype=np.float32)
+    Z_const32 = np.full((3, 4), 3.5, dtype=np.float32)
+    A_bad = np.full((30, 3), -0.5, dtype=np.float32)
+    A_bad[:, 1] = 2.0
+    B_bad = np.full((3, 30), -0.2, dtype=np.float32)
+    B_bad[:, 2] = 4.0
+    for a_fn in (_compute_A_frank_wolfe, _compute_A_active_set):
+        A_rep = a_fn(X_const32, Z_const32, A_bad, derivative_max_iter=0)
+        np.testing.assert_allclose(A_rep.sum(axis=1), 1.0, atol=1e-6)
+        assert float(A_rep.min()) >= 0.0
+    for b_fn in (_compute_B_frank_wolfe, _compute_B_active_set):
+        B_rep = b_fn(X_const32, X_const32, np.ones((30, 3), dtype=np.float32) / 3.0, B_bad, derivative_max_iter=0)
+        np.testing.assert_allclose(B_rep.sum(axis=1), 1.0, atol=1e-6)
+        assert float(B_rep.min()) >= 0.0
+
+    for opt_mode in ("frank_wolfe", "active_set"):
+        m_cs_d = pt.AA(
+            n_archetypes=4, optim=opt_mode, coreset_algorithm="standard", coreset_fraction=0.3, delta=0.1, seed=3
+        ).fit(X400_32)
+        assert m_cs_d.varexpl > 0.90
+        m_rob = pt.AA(n_archetypes=4, optim=opt_mode, weight="bisquare", max_iter=30, seed=3).fit(
+            np.vstack([X400_32, np.full((3, 6), 50.0, dtype=np.float32)])
+        )
+        assert np.isfinite(m_rob.RSS) and float(np.max(m_rob.W[-3:])) == 0.0
+
+    # 7. POSIX os.fork() child safety across ALL THREE parallel-capable solvers (PCHA, FW, AS), including D=1 at N=60,000
+    if hasattr(os, "fork"):
+        fork_all_solvers = (
+            "import os, numpy as np, partipy as pt\n"
+            "X = np.random.default_rng(1).normal(size=(9000, 6)).astype('f4')\n"
+            "X1 = np.random.default_rng(2).normal(size=(60000, 1)).astype('f4')\n"
+            "for opt in ('projected_gradients', 'frank_wolfe', 'active_set'):\n"
+            "    pt.AA(3, optim=opt, max_iter=20).fit(X)\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    ok = True\n"
+            "    for opt in ('projected_gradients', 'frank_wolfe', 'active_set'):\n"
+            "        m = pt.AA(3, optim=opt, max_iter=20).fit(X)\n"
+            "        m1 = pt.AA(2, optim=opt, max_iter=3).fit(X1)\n"
+            "        ok = ok and bool(np.isfinite(m.RSS)) and bool(np.isfinite(m1.RSS))\n"
+            "    os._exit(0 if ok else 2)\n"
+            "_, st = os.waitpid(pid, 0)\n"
+            "raise SystemExit(0 if (os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0) else 1)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", fork_all_solvers], timeout=45, check=False)
+        assert proc.returncode == 0
+
+
+@pytest.mark.github_actions
+def test_v031_round4_solver_audit_regressions() -> None:
+    """Regression coverage for Round-4 external audit findings: H1 (FW distant-outlier bulk R^2), Low-1 (AS-A warm start with distant archetype), M3 (AS-B sweep-2 float64 & coupled rows), and M4 (AS-B dynamic working-set expansion)."""
+    # 1. H1: Frank-Wolfe fit & transform retain bulk R^2 > 0.999 when a single far outlier creates a distant archetype
+    for dist_scale in (300.0, 1000.0):
+        for seed in (0, 1, 2):
+            g = np.random.default_rng(seed)
+            V = np.array([[0.0, 0.0], [4.0, 0.0], [2.0, 3.5]], dtype=np.float64)
+            bulk = g.dirichlet(np.ones(3) * 0.6, 2000) @ V + 0.05 * g.normal(size=(2000, 2))
+            X_out = np.vstack([bulk, [dist_scale, 0.6 * dist_scale]])
+            m_fw = pt.AA(n_archetypes=4, optim="frank_wolfe", seed=seed).fit(X_out)
+            bulk_tss = float(((bulk - bulk.mean(axis=0)) ** 2).sum())
+            bulk_r2_fit = 1.0 - float(((bulk - m_fw.A[:2000] @ m_fw.Z) ** 2).sum()) / bulk_tss
+            A_tr = m_fw.transform(bulk)
+            bulk_r2_tr = 1.0 - float(((bulk - A_tr @ m_fw.Z) ** 2).sum()) / bulk_tss
+            assert bulk_r2_fit > 0.999, f"FW fit bulk R^2={bulk_r2_fit:.5f} at L={dist_scale}, seed={seed}"
+            assert bulk_r2_tr > 0.999, f"FW transform bulk R^2={bulk_r2_tr:.5f} at L={dist_scale}, seed={seed}"
+
+    # Also check K=3 (2 bulk segment vertices + 1 distant outlier) for pairwise edge scale
+    g3 = np.random.default_rng(0)
+    t_seg = g3.uniform(0.0, 1.0, size=(1200, 1))
+    bulk_seg = np.hstack([4.0 * t_seg, 0.02 * g3.normal(size=(1200, 1))])
+    X_seg_out = np.vstack([bulk_seg, [1000.0, 600.0]])
+    m_fw_k3 = pt.AA(n_archetypes=3, optim="frank_wolfe", seed=0).fit(X_seg_out)
+    seg_tss = float(((bulk_seg - bulk_seg.mean(axis=0)) ** 2).sum())
+    seg_r2 = 1.0 - float(((bulk_seg - m_fw_k3.A[:1200] @ m_fw_k3.Z) ** 2).sum()) / seg_tss
+    assert seg_r2 > 0.999
+
+    # Round-5 High #1: <= 1 bulk archetype (K=3 with 2 or 3 distant outliers at 1e4, where every pairwise archetype edge is ~1e8)
+    bulk_5d = np.random.default_rng(0).normal(size=(2000, 5))
+    tss_5d = float(((bulk_5d - bulk_5d.mean(axis=0)) ** 2).sum())
+    X_2out = np.vstack([bulk_5d, 1e4 * np.eye(2, 5)])
+    m_fw_2out = pt.AA(n_archetypes=3, optim="frank_wolfe", seed=0).fit(X_2out)
+    m_as_2out = pt.AA(n_archetypes=3, optim="active_set", seed=0).fit(X_2out)
+    for mod_2out in (m_fw_2out, m_as_2out):
+        r2_fit_2 = 1.0 - float(((bulk_5d - mod_2out.A[:2000] @ mod_2out.Z) ** 2).sum()) / tss_5d
+        r2_tr_2 = 1.0 - float(((bulk_5d - mod_2out.transform(bulk_5d) @ mod_2out.Z) ** 2).sum()) / tss_5d
+        assert r2_fit_2 > 0.39, f"{mod_2out.optim} fit bulk R^2={r2_fit_2:.4f}"
+        assert r2_tr_2 == pytest.approx(r2_fit_2, abs=5e-3)
+
+    X_3out = np.vstack([bulk_5d, 1e4 * np.eye(3, 5)])
+    m_fw_3out = pt.AA(n_archetypes=3, optim="frank_wolfe", seed=0).fit(X_3out)
+    m_as_3out = pt.AA(n_archetypes=3, optim="active_set", seed=0).fit(X_3out)
+    r2_fw_3_fit = 1.0 - float(((bulk_5d - m_fw_3out.A[:2000] @ m_fw_3out.Z) ** 2).sum()) / tss_5d
+    r2_fw_3_tr = 1.0 - float(((bulk_5d - m_fw_3out.transform(bulk_5d) @ m_fw_3out.Z) ** 2).sum()) / tss_5d
+    r2_as_3_tr = 1.0 - float(((bulk_5d - m_as_3out.transform(bulk_5d) @ m_as_3out.Z) ** 2).sum()) / tss_5d
+    assert r2_fw_3_tr == pytest.approx(r2_fw_3_fit, abs=1e-2)
+    assert r2_fw_3_tr >= r2_as_3_tr - 1e-2
+
+    # 2. Low-1: Active-set A warm-start does not falsely short-circuit bulk cells when one archetype is 10^4x distant
+    Z_skew = np.array(
+        [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [2.0, 3.5, 0.0], [10_000.0, 6_000.0, 5_000.0]],
+        dtype=np.float32,
+    )
+    X_bulk_pts = np.array([[3.2, 0.0, 0.0], [1.0, 1.75, 0.0], [3.6, 0.35, 0.0]], dtype=np.float32)
+    A_bad_warm = np.array(
+        [[0.5, 0.5, 0.0, 0.0], [0.8, 0.0, 0.2, 0.0], [1.0, 0.0, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    A_warm_sol = _compute_A_active_set(X=X_bulk_pts, Z=Z_skew, A=A_bad_warm)
+    A_cold_sol = _compute_A_active_set(X=X_bulk_pts, Z=Z_skew, A=None)
+    np.testing.assert_allclose(A_warm_sol, A_cold_sol, atol=1e-5)
+    np.testing.assert_allclose(A_warm_sol @ Z_skew, X_bulk_pts, atol=1e-5)
+    assert float(A_warm_sol[0, 1]) > 0.79  # true optimum for [3.2, 0, 0] on [0,0,0]..[4,0,0] is [0.2, 0.8, 0, 0]
+
+    # 3. M3: Active-set B sweep-2 float64 pricing path & coupled target re-solve
+    # Force use_f32_pricing=False via extreme outlier row (max_raw_norm_sq >> 4096 * x_scale) and dense B init
+    X_m3, _, _ = pt.simulate_archetypes(n_samples=350, n_archetypes=4, n_dimensions=6, noise_std=0.05, seed=77)
+    X_m3_skew = np.vstack([X_m3, np.full((1, 6), 5000.0)]).astype(np.float32)
+    A_m3 = _init_A(351, 4, seed=77)
+    # Give A_m3 strong off-diagonal coupling AT_A[k, ell] > 0 on bulk rows while keeping outlier weight 0
+    A_m3[-1, :] = 0.25
+    B_m3_init = np.full((4, 351), 1.0 / 350.0, dtype=np.float32)
+    B_m3_init[:, -1] = 0.0
+    B_m3_one = _compute_B_active_set(X=X_m3_skew, WX=X_m3_skew, A=A_m3, B=B_m3_init)
+    B_m3_ref = B_m3_one.copy()
+    for _ in range(5):
+        B_m3_ref = _compute_B_active_set(X=X_m3_skew, WX=X_m3_skew, A=A_m3, B=B_m3_ref)
+    rss_one = float(_compute_RSS_AZ(X_m3_skew, A_m3, B_m3_one @ X_m3_skew))
+    rss_ref = float(_compute_RSS_AZ(X_m3_skew, A_m3, B_m3_ref @ X_m3_skew))
+    assert (rss_one - rss_ref) / max(rss_ref, 1e-12) < 1e-3
+
+    # 4. M4: Active-set B dynamic working-set expansion when duplicated vertices consume >384 candidate slots (>8 rounds)
+    # 16 orthogonal vertices in R^16, each duplicated 50 times (800 points total); target is their uniform centroid 1/16.
+    # Each 48-candidate pricing round can advance past at most one 50-duplicate vertex block, requiring >=16 rounds & >750 working slots.
+    X_m4 = np.repeat(np.eye(16, dtype=np.float32), 50, axis=0)
+    target_m4 = np.full((1, 16), 1.0 / 16.0, dtype=np.float32)
+    A_m4 = np.ones((X_m4.shape[0], 1), dtype=np.float32)
+    WX_m4 = np.broadcast_to(target_m4, X_m4.shape).copy()
+    B_m4_init = np.zeros((1, X_m4.shape[0]), dtype=np.float32)
+    B_m4_init[0, 0] = 1.0
+    B_m4_sol = _compute_B_active_set(X=X_m4, WX=WX_m4, A=A_m4, B=B_m4_init)
+    z_m4 = B_m4_sol @ X_m4
+    np.testing.assert_allclose(z_m4[0], target_m4[0], atol=1e-6)
