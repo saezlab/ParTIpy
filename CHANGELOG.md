@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning][].
   - Replaced per-iteration `N × D` `float64` heap allocations in `_center_XZ_stats_for_simplex_A`, `_compute_B_sufficient_stats_f64`, and `_compute_B_active_set` with L2-cached `4096`-row blocked `@njit` kernels, hoisted invariant dictionary variance/norms out of the inner `B` loop, converted `_centered_mean_sq_f64` to contiguous row-major passes, and evaluated outer-loop `RSS` in $O(K^2 D)$ directly from `B`-step sufficient statistics.
 
 ### Fixed
+- Fixed `compute_shuffled_pca` reproducibility across repeated calls and `n_jobs` settings on matrices with `> 500` cells or features by forwarding deterministic 31-bit `random_state` seeds into `sklearn.decomposition.PCA` (supporting `seed=None`, seeds `>= 2**32`, and `np.random.RandomState` instances), and validated `n_components <= min(n_samples, n_features)` after `mask_var` filtering.
+- Fixed `plot_weighted_network` in `partipy.crosstalk` dropping archetypes with zero interactions above `threshold` and raising `IndexError`/`KeyError` when archetype identifiers are not `0..K-1`.
 - Fixed PCHA (`optim="projected_gradients"`) `AA.fit` prematurely stalling on the `A` step when an extreme cell (`~60×–250×` typical cell radius) is selected as an initial archetype under default `scaling=True`.
 - Fixed `compute_shuffled_pca` raising `UFuncTypeError` on integer count matrices (`int32`/`int64`/`uint16`).
 - Fixed `regularized_nnls` simplex penalty scaling and translation invariance across extreme scales, large uncentered coordinate offsets, and distant outlier cells by centering both subproblems, scaling `LAMBDA` per row by `max(archetype/dictionary RMS, target row RMS)`, and renormalizing positive NNLS rows onto the unit simplex.

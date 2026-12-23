@@ -1353,3 +1353,90 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
         )
         proc = subprocess.run([sys.executable, "-c", fork_probe], timeout=45, check=False)
         assert proc.returncode == 0
+
+
+@pytest.mark.github_actions
+def test_v031_real_data_stress_regressions() -> None:
+    """Regression coverage for real-data stress-test findings: randomized SVD seeding in compute_shuffled_pca, post-mask_var dimension check, and zero-edge nodes in plot_weighted_network."""
+    import matplotlib.pyplot as plt
+    from partipy.crosstalk import get_archetype_crosstalk, get_specific_genes_per_archetype, plot_weighted_network
+
+    # 1. compute_shuffled_pca is deterministic on >500-dim matrices where sklearn.PCA defaults to svd_solver="randomized"
+    rng = np.random.default_rng(101)
+    X_big = rng.standard_normal((700, 600)).astype(np.float32)
+    ad_big = anndata.AnnData(X=X_big)
+    ad_big.var["hvg_tiny"] = [idx < 5 for idx in range(600)]
+
+    df_run1 = pt.compute_shuffled_pca(ad_big, n_components=12, n_shuffle=4, seed=42, save_to_anndata=False, n_jobs=1)
+    df_run2 = pt.compute_shuffled_pca(ad_big, n_components=12, n_shuffle=4, seed=42, save_to_anndata=False, n_jobs=1)
+    df_par = pt.compute_shuffled_pca(ad_big, n_components=12, n_shuffle=4, seed=42, save_to_anndata=False, n_jobs=2)
+    assert df_run1 is not None and df_run2 is not None and df_par is not None
+    np.testing.assert_allclose(df_run1["variance_unshuffled"], df_run2["variance_unshuffled"], rtol=1e-6)
+    np.testing.assert_allclose(df_run1["variance_shuffled_mean"], df_run2["variance_shuffled_mean"], rtol=1e-6)
+    np.testing.assert_allclose(df_run1["variance_shuffled_mean"], df_par["variance_shuffled_mean"], rtol=1e-5)
+
+    # 2. Post-mask_var n_components validation raises clear ValueError when mask selects fewer genes than n_components
+    with pytest.raises(ValueError, match="n_components"):
+        pt.compute_shuffled_pca(ad_big, mask_var="hvg_tiny", n_components=10, n_shuffle=2, save_to_anndata=False)
+
+    # 3. plot_weighted_network retains all K archetype nodes even when one or all archetypes have 0 edges > threshold
+    expr_df = pd.DataFrame(
+        [[2.0, 0.0, 0.0, 0.0], [0.0, 2.0, 0.0, 0.0], [0.0, 0.0, 2.0, 0.0], [0.0, 0.0, 0.0, 2.0]],
+        columns=["L1", "R1", "G3", "G4"],
+    )
+    spec_genes = get_specific_genes_per_archetype(expr_df, min_score=0.5)
+    ct_partial = get_archetype_crosstalk(spec_genes, pd.DataFrame({"ligand": ["L1"], "receptor": ["R1"]}))
+    fig_partial = plot_weighted_network(spec_genes, ct_partial, return_fig=True, show=False)
+    assert fig_partial is not None
+    # All 4 archetype labels ("0", "1", "2", "3") are drawn in the axes text elements
+    drawn_labels = {t.get_text() for t in fig_partial.axes[0].texts}
+    assert {"0", "1", "2", "3"}.issubset(drawn_labels)
+    plt.close(fig_partial)
+
+    fig_zero = plot_weighted_network(spec_genes, ct_partial, threshold=10.0, return_fig=True, show=False)
+    assert fig_zero is not None
+    assert {"0", "1", "2", "3"}.issubset({t.get_text() for t in fig_zero.axes[0].texts})
+    plt.close(fig_zero)
+
+    # Non-0..K-1 archetype keys ({1, 2, 3} and string labels) work without IndexError
+    expr_named = expr_df.copy()
+    expr_named.index = pd.Index(["Arch1", "Arch2", "Arch3", "Arch4"])
+    sg_named = get_specific_genes_per_archetype(expr_named, min_score=0.5)
+    ct_named = get_archetype_crosstalk(sg_named, pd.DataFrame({"ligand": ["L1"], "receptor": ["R1"]}))
+    fig_named = plot_weighted_network(sg_named, ct_named, return_fig=True, show=False)
+    assert fig_named is not None
+    assert {"Arch1", "Arch2", "Arch3", "Arch4"}.issubset({t.get_text() for t in fig_named.axes[0].texts})
+    plt.close(fig_named)
+
+    # seed=None, seed >= 2**32, and explicit RandomState instance in pca_kwargs work identically across n_jobs
+    df_none = pt.compute_shuffled_pca(ad_big[:120, :80], n_components=5, n_shuffle=2, seed=None, save_to_anndata=False)
+    assert df_none is not None
+    df_hi1 = pt.compute_shuffled_pca(
+        ad_big, n_components=8, n_shuffle=3, seed=2**40 + 7, save_to_anndata=False, n_jobs=1
+    )
+    df_hi2 = pt.compute_shuffled_pca(
+        ad_big, n_components=8, n_shuffle=3, seed=2**40 + 7, save_to_anndata=False, n_jobs=2
+    )
+    assert df_hi1 is not None and df_hi2 is not None
+    np.testing.assert_allclose(df_hi1["variance_shuffled_mean"], df_hi2["variance_shuffled_mean"], rtol=1e-5)
+
+    df_rs1 = pt.compute_shuffled_pca(
+        ad_big,
+        n_components=8,
+        n_shuffle=3,
+        seed=11,
+        save_to_anndata=False,
+        n_jobs=1,
+        random_state=np.random.RandomState(9),
+    )
+    df_rs2 = pt.compute_shuffled_pca(
+        ad_big,
+        n_components=8,
+        n_shuffle=3,
+        seed=11,
+        save_to_anndata=False,
+        n_jobs=2,
+        random_state=np.random.RandomState(9),
+    )
+    assert df_rs1 is not None and df_rs2 is not None
+    np.testing.assert_allclose(df_rs1["variance_shuffled_mean"], df_rs2["variance_shuffled_mean"], rtol=1e-5)
