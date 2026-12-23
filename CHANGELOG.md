@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+### Changed
+- **Performance (Zero-allocation AA sufficient statistics & outer RSS)**:
+  - Replaced per-iteration `N × D` `float64` heap allocations in `_center_XZ_stats_for_simplex_A`, `_compute_B_sufficient_stats_f64`, and `_compute_B_active_set` with L2-cached `4096`-row blocked `@njit` kernels, hoisted invariant dictionary variance/norms out of the inner `B` loop, converted `_centered_mean_sq_f64` to contiguous row-major passes, and evaluated outer-loop `RSS` in $O(K^2 D)$ directly from `B`-step sufficient statistics.
+
 ### Fixed
 - Fixed PCHA (`optim="projected_gradients"`) `AA.fit` prematurely stalling on the `A` step when an extreme cell (`~60×–250×` typical cell radius) is selected as an initial archetype under default `scaling=True`.
 - Fixed `compute_shuffled_pca` raising `UFuncTypeError` on integer count matrices (`int32`/`int64`/`uint16`).

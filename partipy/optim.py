@@ -194,26 +194,185 @@ def _eval_quad_Z(Z: np.ndarray, AT_A64: np.ndarray, AT_WX64: np.ndarray) -> np.f
     return quad - np.float64(2.0) * lin
 
 
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _center_XZ_stats_blocked_jit(
+    X: np.ndarray,
+    Z: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.float64]:
+    """L2-blocked float64 centering and Gram formation without N x D float64 heap allocations."""
+    n_rows, d_dim = X.shape
+    k_dim = Z.shape[0]
+    z_mean = np.zeros(d_dim, dtype=np.float64)
+    for k in range(k_dim):
+        for d in range(d_dim):
+            z_mean[d] += np.float64(Z[k, d])
+    k_denom = np.float64(max(k_dim, 1))
+    for d in range(d_dim):
+        z_mean[d] /= k_denom
+
+    ZcT = np.empty((d_dim, k_dim), dtype=np.float64)
+    for k in range(k_dim):
+        for d in range(d_dim):
+            ZcT[d, k] = np.float64(Z[k, d]) - z_mean[d]
+    ZZT64 = np.ascontiguousarray(np.dot(ZcT.T, ZcT))
+    XZT64 = np.empty((n_rows, k_dim), dtype=np.float64)
+
+    blk = 4096
+    Xc_buf = np.empty((min(blk, max(n_rows, 1)), d_dim), dtype=np.float64)
+    norm_sq = np.float64(0.0)
+    for s in range(0, n_rows, blk):
+        e = s + blk
+        if e > n_rows:
+            e = n_rows
+        m = e - s
+        buf = Xc_buf[:m]
+        for i in range(m):
+            row = s + i
+            acc = np.float64(0.0)
+            for d in range(d_dim):
+                v = np.float64(X[row, d]) - z_mean[d]
+                buf[i, d] = v
+                acc += v * v
+            norm_sq += acc
+        XZT64[s:e] = np.dot(buf, ZcT)
+    return XZT64, ZZT64, norm_sq
+
+
 def _center_XZ_stats_for_simplex_A(X: np.ndarray, Z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float64]:
     """Translate X and Z by the float64 centroid of Z and form float64 sufficient statistics."""
-    Z64 = np.asarray(Z, dtype=np.float64)
-    z_mean = Z64.mean(axis=0, keepdims=True)
-    X_c64 = np.asarray(X, dtype=np.float64) - z_mean
-    Z_c64 = Z64 - z_mean
-    XZT64 = np.ascontiguousarray(X_c64 @ Z_c64.T, dtype=np.float64)
-    ZZT64 = np.ascontiguousarray(Z_c64 @ Z_c64.T, dtype=np.float64)
-    norm_X_sq = np.float64(np.sum(X_c64 * X_c64))
-    return XZT64, ZZT64, norm_X_sq
+    X_arr = X if (isinstance(X, np.ndarray) and X.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(X)
+    Z_arr = Z if (isinstance(Z, np.ndarray) and Z.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(Z)
+    return _center_XZ_stats_blocked_jit(X_arr, Z_arr)
 
 
-def _compute_B_sufficient_stats_f64(eff_A: np.ndarray, WX: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float64]:
-    """Form float64 sufficient statistics (eff_A^T eff_A, eff_A^T WX, ||WX||_F^2) without float32 pre-rounding."""
-    eff_A64 = np.asarray(eff_A, dtype=np.float64)
-    WX64 = np.asarray(WX, dtype=np.float64)
-    AT_A64 = np.ascontiguousarray(eff_A64.T @ eff_A64, dtype=np.float64)
-    AT_WX64 = np.ascontiguousarray(eff_A64.T @ WX64, dtype=np.float64)
-    norm_WX_sq = np.float64(np.sum(WX64 * WX64))
-    return AT_A64, AT_WX64, norm_WX_sq
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _compute_B_stats_blocked_jit(
+    A: np.ndarray,
+    WX: np.ndarray,
+    alpha: np.ndarray,
+    has_alpha: bool,
+    norm_wx_sq_in: np.float64,
+) -> tuple[np.ndarray, np.ndarray, np.float64]:
+    """L2-blocked float64 accumulation of (eff_A^T eff_A, eff_A^T WX, ||WX||_F^2) with zero N x D float64 copies."""
+    n_rows, k_dim = A.shape
+    d_dim = WX.shape[1]
+    ATA64 = np.zeros((k_dim, k_dim), dtype=np.float64)
+    ATWX64 = np.zeros((k_dim, d_dim), dtype=np.float64)
+    blk = 4096
+    buf_rows = min(blk, max(n_rows, 1))
+    A_buf = np.empty((buf_rows, k_dim), dtype=np.float64)
+    X_buf = np.empty((buf_rows, d_dim), dtype=np.float64)
+    need_norm = norm_wx_sq_in < np.float64(0.0)
+    norm_sq = np.float64(0.0) if need_norm else norm_wx_sq_in
+
+    for s in range(0, n_rows, blk):
+        e = s + blk
+        if e > n_rows:
+            e = n_rows
+        m = e - s
+        ab = A_buf[:m]
+        xb = X_buf[:m]
+        if has_alpha:
+            for i in range(m):
+                row = s + i
+                for k in range(k_dim):
+                    ab[i, k] = np.float64(alpha[k]) * np.float64(A[row, k])
+        else:
+            for i in range(m):
+                row = s + i
+                for k in range(k_dim):
+                    ab[i, k] = np.float64(A[row, k])
+
+        if need_norm:
+            for i in range(m):
+                row = s + i
+                acc = np.float64(0.0)
+                for d in range(d_dim):
+                    v = np.float64(WX[row, d])
+                    xb[i, d] = v
+                    acc += v * v
+                norm_sq += acc
+        else:
+            for i in range(m):
+                row = s + i
+                for d in range(d_dim):
+                    xb[i, d] = np.float64(WX[row, d])
+
+        ATA64 += np.dot(ab.T, ab)
+        ATWX64 += np.dot(ab.T, xb)
+    return ATA64, ATWX64, norm_sq
+
+
+def _compute_B_sufficient_stats_f64(
+    eff_A: np.ndarray,
+    WX: np.ndarray,
+    *,
+    alpha: np.ndarray | None = None,
+    precomputed_norm_wx_sq: float | np.float64 | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.float64]:
+    """Form float64 sufficient statistics (eff_A^T eff_A, eff_A^T WX, ||WX||_F^2) without N x D float64 copies."""
+    A_arr = eff_A if (isinstance(eff_A, np.ndarray) and eff_A.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(eff_A)
+    WX_arr = WX if (isinstance(WX, np.ndarray) and WX.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(WX)
+    norm_in = np.float64(-1.0) if precomputed_norm_wx_sq is None else np.float64(precomputed_norm_wx_sq)
+    if alpha is None:
+        dummy_alpha = np.empty(1, dtype=np.float32)
+        return _compute_B_stats_blocked_jit(A_arr, WX_arr, dummy_alpha, False, norm_in)
+    alpha_arr = np.ascontiguousarray(alpha)
+    return _compute_B_stats_blocked_jit(A_arr, WX_arr, alpha_arr, True, norm_in)
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _matmul_BX_f32_jit(B: np.ndarray, X: np.ndarray, alpha: np.ndarray, has_alpha: bool) -> np.ndarray:
+    """Compute (diag(alpha) B) @ X in row-major order over X, skipping zero entries of B and avoiding slow tall-inner BLAS."""
+    k_dim, n_samples = B.shape
+    d_dim = X.shape[1]
+    Z64 = np.zeros((k_dim, d_dim), dtype=np.float64)
+    for i in range(n_samples):
+        for k in range(k_dim):
+            b_ki = B[k, i]
+            if b_ki != np.float32(0.0):
+                w = np.float64(b_ki)
+                for d in range(d_dim):
+                    Z64[k, d] += w * np.float64(X[i, d])
+    Z_out = np.empty((k_dim, d_dim), dtype=np.float32)
+    if has_alpha:
+        for k in range(k_dim):
+            ak = np.float64(alpha[k])
+            for d in range(d_dim):
+                Z_out[k, d] = np.float32(ak * Z64[k, d])
+    else:
+        for k in range(k_dim):
+            for d in range(d_dim):
+                Z_out[k, d] = np.float32(Z64[k, d])
+    return Z_out
+
+
+def _matmul_BX_f32(B: np.ndarray, X: np.ndarray, alpha: np.ndarray | None = None) -> np.ndarray:
+    B_arr = B if (isinstance(B, np.ndarray) and B.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(B, dtype=np.float32)
+    X_arr = X if (isinstance(X, np.ndarray) and X.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(X, dtype=np.float32)
+    if alpha is None:
+        dummy_a = np.empty(1, dtype=np.float32)
+        return _matmul_BX_f32_jit(B_arr, X_arr, dummy_a, False)
+    return _matmul_BX_f32_jit(B_arr, X_arr, np.ascontiguousarray(alpha, dtype=np.float32), True)
+
+
+def _eval_rss_from_b_stats(
+    Z: np.ndarray,
+    WX: np.ndarray,
+    A_target: np.ndarray,
+    b_stats: tuple[np.ndarray, np.ndarray, np.float64],
+) -> float:
+    """Evaluate ||WX - A_target @ Z||_F^2 in O(K^2 D) from sufficient statistics, falling back to exact block scan near 0."""
+    Z32 = (
+        Z
+        if (isinstance(Z, np.ndarray) and Z.dtype == np.float32 and Z.flags["C_CONTIGUOUS"])
+        else np.ascontiguousarray(Z, dtype=np.float32)
+    )
+    norm_wx_sq = float(b_stats[2])
+    raw_rss64 = norm_wx_sq + float(_eval_quad_Z(Z32, b_stats[0], b_stats[1]))
+    if raw_rss64 <= 1e-10 * max(norm_wx_sq, 1e-30):
+        return float(_compute_RSS_AZ(X=WX, A=A_target, Z=Z32))
+    return float(np.float32(raw_rss64))
 
 
 def _compute_A_regularized_nnls(
@@ -268,8 +427,11 @@ def _compute_B_regularized_nnls(
     line_search_max_iter: int | np.int32 | None = None,
     rel_tol_ls: float | np.float32 | None = None,
     rel_tol_conv: float | np.float32 | None = None,
+    *,
+    b_stats: tuple[np.ndarray, np.ndarray, np.float64] | None = None,
+    **_extra: object,
 ) -> np.ndarray:
-    del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
+    del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv, b_stats, _extra
     assert (WX.shape[0] == A.shape[0]) and (WX.shape[1] == X.shape[1])
     if B is not None:
         assert (B.shape[0] == A.shape[1]) and (B.shape[1] == X.shape[0])
@@ -359,16 +521,20 @@ def _centered_mean_sq_f64(M: np.ndarray) -> np.float64:
     n_cols = M.shape[1]
     if n_rows == 0 or n_cols == 0:
         return np.float64(0.0)
+    means = np.zeros(n_cols, dtype=np.float64)
+    for i in range(n_rows):
+        for j in range(n_cols):
+            means[j] += np.float64(M[i, j])
     inv_n = np.float64(1.0) / np.float64(n_rows)
-    acc = np.float64(0.0)
     for j in range(n_cols):
-        s = np.float64(0.0)
-        for i in range(n_rows):
-            s += np.float64(M[i, j])
-        mean_j = s * inv_n
-        for i in range(n_rows):
-            d = np.float64(M[i, j]) - mean_j
-            acc += d * d
+        means[j] *= inv_n
+    acc = np.float64(0.0)
+    for i in range(n_rows):
+        row_acc = np.float64(0.0)
+        for j in range(n_cols):
+            d = np.float64(M[i, j]) - means[j]
+            row_acc += d * d
+        acc += row_acc
     return acc / np.float64(n_rows * n_cols)
 
 
@@ -464,6 +630,9 @@ def _compute_B_projected_gradients(
     line_search_max_iter: int | np.int32 | None = None,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
+    *,
+    b_stats: tuple[np.ndarray, np.ndarray, np.float64] | None = None,
+    x_var: float | np.float64 | None = None,
 ) -> np.ndarray:
     """Updates the B matrix given the dictionary X, weighted data WX, and A."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
@@ -475,45 +644,36 @@ def _compute_B_projected_gradients(
     X_arr = np.ascontiguousarray(X, dtype=np.float32)
     B_arr = np.ascontiguousarray(B, dtype=np.float32)
     obs_nd = np.float32(WX.shape[0] * WX.shape[1])
+    x_var_f64 = _centered_mean_sq_f64(X_arr) if x_var is None else np.float64(x_var)
 
     if alpha is None:
         ls_iters = np.int32(20 if line_search_max_iter is None else line_search_max_iter)
-        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX)
-        return _compute_B_projected_gradients_core_jit(
-            X=X_arr,
-            AT_A64=AT_A64,
-            AT_WX64=AT_WX64,
-            norm_WX_sq=norm_WX_sq,
-            obs_nd=obs_nd,
-            B=B_arr,
-            derivative_max_iter=derivative_max_iter_i32,
-            line_search_max_iter=ls_iters,
-            min_mu=np.float32(1e-35),
-            rel_tol_ls=rel_tol_ls_f32,
-            rel_tol_conv=rel_tol_conv_f32,
-        )
+        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX) if b_stats is None else b_stats
     else:
         ls_iters = np.int32(40 if line_search_max_iter is None else line_search_max_iter)
-        eff_A64 = np.asarray(alpha, dtype=np.float64)[None, :] * np.asarray(A, dtype=np.float64)
-        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(eff_A64, WX)
-        return _compute_B_projected_gradients_core_jit(
-            X=X_arr,
-            AT_A64=AT_A64,
-            AT_WX64=AT_WX64,
-            norm_WX_sq=norm_WX_sq,
-            obs_nd=obs_nd,
-            B=B_arr,
-            derivative_max_iter=derivative_max_iter_i32,
-            line_search_max_iter=ls_iters,
-            min_mu=np.float32(1e-35),
-            rel_tol_ls=rel_tol_ls_f32,
-            rel_tol_conv=rel_tol_conv_f32,
+        AT_A64, AT_WX64, norm_WX_sq = (
+            _compute_B_sufficient_stats_f64(A, WX, alpha=alpha) if b_stats is None else b_stats
         )
+    return _compute_B_projected_gradients_core_jit(
+        X=X_arr,
+        x_var=x_var_f64,
+        AT_A64=AT_A64,
+        AT_WX64=AT_WX64,
+        norm_WX_sq=norm_WX_sq,
+        obs_nd=obs_nd,
+        B=B_arr,
+        derivative_max_iter=derivative_max_iter_i32,
+        line_search_max_iter=ls_iters,
+        min_mu=np.float32(1e-35),
+        rel_tol_ls=rel_tol_ls_f32,
+        rel_tol_conv=rel_tol_conv_f32,
+    )
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _compute_B_projected_gradients_core_jit(
     X: np.ndarray,
+    x_var: np.float64,
     AT_A64: np.ndarray,
     AT_WX64: np.ndarray,
     norm_WX_sq: np.float64,
@@ -525,7 +685,6 @@ def _compute_B_projected_gradients_core_jit(
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
 ) -> np.ndarray:
-    x_var = _centered_mean_sq_f64(X)
     mu = np.float32(1.0)
     if x_var > 1e2 or (x_var > 1e-35 and x_var < 0.1):
         mu = np.float32(min(max(1.0 / x_var, 1e-30), 1e30))
@@ -844,6 +1003,8 @@ def _compute_B_frank_wolfe(
     line_search_max_iter: int | np.int32 = 40,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
+    *,
+    b_stats: tuple[np.ndarray, np.ndarray, np.float64] | None = None,
 ) -> np.ndarray:
     """Updates the B matrix given the dictionary X, weighted data WX, and A."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
@@ -855,11 +1016,12 @@ def _compute_B_frank_wolfe(
     X_arr = np.ascontiguousarray(X, dtype=np.float32)
     B_arr = np.ascontiguousarray(B, dtype=np.float32)
 
-    if alpha is None:
+    if b_stats is not None:
+        AT_A64, AT_WX64, norm_WX_sq = b_stats
+    elif alpha is None:
         AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX)
     else:
-        eff_A64 = np.asarray(alpha, dtype=np.float64)[None, :] * np.asarray(A, dtype=np.float64)
-        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(eff_A64, WX)
+        AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX, alpha=alpha)
 
     return _compute_B_frank_wolfe_core_jit(
         X=X_arr,
@@ -1001,6 +1163,8 @@ def _compute_alpha(
     line_search_max_iter: int | np.int32 = 10,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
+    *,
+    b_stats: tuple[np.ndarray, np.ndarray, np.float64] | None = None,
 ) -> np.ndarray:
     """Updates the relaxation vector alpha given X, WX, B, and A."""
     assert (rel_tol_ls >= 0) and (rel_tol_conv >= 0)
@@ -1012,8 +1176,8 @@ def _compute_alpha(
     rel_tol_ls_f32 = np.float32(rel_tol_ls)
     rel_tol_conv_f32 = np.float32(rel_tol_conv)
 
-    AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX)
-    B_X = np.ascontiguousarray(np.asarray(B, dtype=np.float64) @ np.asarray(X, dtype=np.float64), dtype=np.float32)
+    AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX) if b_stats is None else b_stats
+    B_X = _matmul_BX_f32(B, X)
     obs_nd = np.float32(WX.shape[0] * WX.shape[1])
 
     return _compute_alpha_jit(
@@ -1698,10 +1862,39 @@ def _project_point_onto_conv_X_active_set(
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _prepare_active_set_B_dict_jit(X_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Precompute centered float64 dictionary Xc64, mean, squared row norms, and scale in two contiguous passes."""
+    n_samples, d_dim = X_raw.shape
+    x_mean64 = np.zeros(d_dim, dtype=np.float64)
+    for i in range(n_samples):
+        for d in range(d_dim):
+            x_mean64[d] += np.float64(X_raw[i, d])
+    inv_n = 1.0 / np.float64(max(n_samples, 1))
+    for d in range(d_dim):
+        x_mean64[d] *= inv_n
+
+    Xc64 = np.empty((n_samples, d_dim), dtype=np.float64)
+    Xc_norms_sq = np.empty(n_samples, dtype=np.float64)
+    total_norm_sq = 0.0
+    for i in range(n_samples):
+        acc = 0.0
+        for d in range(d_dim):
+            v = np.float64(X_raw[i, d]) - x_mean64[d]
+            Xc64[i, d] = v
+            acc += v * v
+        Xc_norms_sq[i] = acc
+        total_norm_sq += acc
+    x_scale = total_norm_sq * inv_n
+    return Xc64, x_mean64, Xc_norms_sq, x_scale
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_B_active_set_jit(
     X_raw: np.ndarray,
     Xc64: np.ndarray,
     x_mean64: np.ndarray,
+    Xc_norms_sq: np.ndarray,
+    x_scale: float,
     AT_A64: np.ndarray,
     AT_WX64: np.ndarray,
     B: np.ndarray,
@@ -1711,16 +1904,6 @@ def _compute_B_active_set_jit(
     """Cyclic Gauss-Seidel convex-hull projection update for B supporting sample weights and hull relaxation."""
     n_samples, d_dim = Xc64.shape
     k_dim = B.shape[0]
-    Xc_norms_sq = np.empty(n_samples, dtype=np.float64)
-    total_norm_sq = 0.0
-    for i in range(n_samples):
-        acc = 0.0
-        for d in range(d_dim):
-            v = Xc64[i, d]
-            acc += v * v
-        Xc_norms_sq[i] = acc
-        total_norm_sq += acc
-    x_scale = total_norm_sq / np.float64(max(n_samples, 1))
 
     max_diag_ata = 0.0
     for k in range(k_dim):
@@ -1729,9 +1912,16 @@ def _compute_B_active_set_jit(
     diag_tol = max(1e-12 * max_diag_ata, 1e-30)
 
     B_out = B.copy()
-    B64 = B_out.astype(np.float64)
-    BX_raw = np.dot(B64, X_raw.astype(np.float64))
-    BX_c = np.dot(B64, Xc64)
+    BX_raw = np.zeros((k_dim, d_dim), dtype=np.float64)
+    BX_c = np.zeros((k_dim, d_dim), dtype=np.float64)
+    for i in range(n_samples):
+        for k in range(k_dim):
+            b_ki = B_out[k, i]
+            if b_ki != np.float32(0.0):
+                w = np.float64(b_ki)
+                for d in range(d_dim):
+                    BX_raw[k, d] += w * np.float64(X_raw[i, d])
+                    BX_c[k, d] += w * Xc64[i, d]
     Z_out = np.empty((k_dim, d_dim), dtype=np.float64)
     for k in range(k_dim):
         ak = np.float64(alpha_vec[k])
@@ -1791,15 +1981,19 @@ def _compute_B_active_set(
     line_search_max_iter: int | np.int32 = 40,
     rel_tol_ls: float | np.float32 = 0.0,
     rel_tol_conv: float | np.float32 = 1e-4,
+    *,
+    b_stats: tuple[np.ndarray, np.ndarray, np.float64] | None = None,
+    dict_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None,
 ) -> np.ndarray:
     """Update B on the unit simplex via cyclic active-set convex-hull projection (Chen et al., CVPR 2014)."""
     del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
     assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
-    X_raw = np.ascontiguousarray(X, dtype=np.float32)
-    X64 = np.asarray(X, dtype=np.float64)
-    x_mean64 = np.ascontiguousarray(X64.mean(axis=0), dtype=np.float64)
-    Xc64 = np.ascontiguousarray(X64 - x_mean64[None, :], dtype=np.float64)
-    AT_A64, AT_WX64, _ = _compute_B_sufficient_stats_f64(A, WX)
+    if dict_cache is not None:
+        X_raw, Xc64, x_mean64, Xc_norms_sq, x_scale = dict_cache
+    else:
+        X_raw = np.ascontiguousarray(X, dtype=np.float32)
+        Xc64, x_mean64, Xc_norms_sq, x_scale = _prepare_active_set_B_dict_jit(X_raw)
+    AT_A64, AT_WX64, _ = _compute_B_sufficient_stats_f64(A, WX) if b_stats is None else b_stats
     B_c = np.ascontiguousarray(B, dtype=np.float32)
     alpha_c: np.ndarray
     if alpha is None:
@@ -1811,6 +2005,8 @@ def _compute_B_active_set(
         X_raw=X_raw,
         Xc64=Xc64,
         x_mean64=x_mean64,
+        Xc_norms_sq=Xc_norms_sq,
+        x_scale=x_scale,
         AT_A64=AT_A64,
         AT_WX64=AT_WX64,
         B=B_c,
