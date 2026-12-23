@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -42,6 +43,30 @@ if hasattr(os, "register_at_fork"):
         before=_on_before_fork,
         after_in_child=_on_after_fork_in_child,
     )
+
+
+def _init_macos_numba_threading_layer() -> None:
+    """Prevent macOS dual-libomp SIGSEGV when PyTorch's wheel-bundled libomp.dylib coexists with Numba."""
+    global _THREADING_LAYER_INITIALIZED
+    if sys.platform != "darwin" or _probe_numba_layer() is not None:
+        return
+    cfg_layer = str(getattr(numba.config, "THREADING_LAYER", "default"))
+    if cfg_layer not in ("default", "threadsafe"):
+        return
+    if "torch" in sys.modules:
+        has_torch_bundled_omp = any(
+            "/torch/" in str(getattr(lib_ctl, "filepath", "")).replace("\\", "/")
+            for lib_ctl in ThreadpoolController().lib_controllers
+            if getattr(lib_ctl, "user_api", None) == "openmp"
+        )
+        if has_torch_bundled_omp:
+            numba.config.THREADING_LAYER_PRIORITY = ["tbb", "workqueue", "omp"]
+            return
+    numba.get_num_threads()
+    _THREADING_LAYER_INITIALIZED = True
+
+
+_init_macos_numba_threading_layer()
 
 
 def _can_use_numba_parallel(n_work: int, min_work: int = 8192) -> bool:

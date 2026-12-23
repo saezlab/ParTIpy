@@ -1726,3 +1726,22 @@ def test_v031_optim_submodule_split_and_cache_isolation() -> None:
                     seen_code_ids[code_id] = f"{sub_name}.{attr_name}"
 
     assert cached_dispatchers == 47
+
+
+@pytest.mark.github_actions
+def test_v031_macos_torch_and_numba_dual_libomp_safety() -> None:
+    """Verify parallel Numba AA solvers never segfault alongside PyTorch's wheel-bundled libomp.dylib."""
+    import subprocess
+    import sys
+
+    for torch_first in (False, True):
+        prefix = "try:\n    import torch\nexcept ImportError:\n    pass\n" if torch_first else ""
+        code = (
+            prefix + "import numpy as np, partipy as pt\n"
+            "X = np.random.default_rng(0).normal(size=(9000, 8)).astype(np.float32)\n"
+            "for opt in ('projected_gradients', 'frank_wolfe', 'active_set'):\n"
+            "    m = pt.AA(3, optim=opt, max_iter=6, seed=0).fit(X)\n"
+            "    assert np.isfinite(m.varexpl)\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, f"torch_first={torch_first} failed ({proc.returncode}): {proc.stderr}"
