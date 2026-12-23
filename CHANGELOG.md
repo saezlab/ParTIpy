@@ -10,17 +10,24 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+### Fixed
+- Fixed PCHA (`optim="projected_gradients"`) `AA.fit` prematurely stalling on the `A` step when an extreme cell (`~60×–250×` typical cell radius) is selected as an initial archetype under default `scaling=True`.
+- Fixed `compute_shuffled_pca` raising `UFuncTypeError` on integer count matrices (`int32`/`int64`/`uint16`).
+- Fixed `regularized_nnls` simplex penalty scaling and translation invariance across extreme scales, large uncentered coordinate offsets, and distant outlier cells by centering both subproblems, scaling `LAMBDA` per row by `max(archetype/dictionary RMS, target row RMS)`, and renormalizing positive NNLS rows onto the unit simplex.
+- Lowered the absolute zero-variance floor in `AA.varexpl` (from `1e-24` to `1e-300`) and `AA.transform` (`z_scale` from `1e-12` to `1e-150`) so tiny-magnitude `float64` inputs (`RMS ~ 1e-14`) fit and transform without losing scale normalization.
+- Enabled GitHub Actions `Test` and `Check Build` workflows on pull requests targeting non-`main` branches.
+
 ## 0.3.0
 
 ### Added
-- Exact simplex active-set QP solver (`optim="active_set"`, alias `"AS"`, after Chen, Mairal & Harchaoui, CVPR 2014) for `A` and `B` subproblems across `AA`, `compute_archetypes`, `compute_selection_metrics`, `compute_bootstrap_variance`, `t_ratio_significance`, and `ArchetypeConfig` (18×–123× faster than `regularized_nnls` while strictly enforcing simplex constraints).
+- Exact simplex active-set QP solver (`optim="active_set"`, alias `"AS"`, after Chen, Mairal & Harchaoui, CVPR 2014) for `A` and `B` subproblems across `AA`, `compute_archetypes`, `compute_selection_metrics`, `compute_bootstrap_variance`, `t_ratio_significance`, and `ArchetypeConfig` (18×–123× faster than `regularized_nnls` on `1k`–`50k × 20`, `K = 4`–`8` single-fit 4-thread benchmarks while strictly enforcing simplex constraints).
 - Optional `n_jobs` parallel execution parameter for `compute_shuffled_pca` and `compute_selection_metrics`, with oversubscription-free BLAS/OpenMP/Numba thread capping via `threadpoolctl` and `numba.set_num_threads`.
 - Benjamini–Hochberg FDR adjustment (`pval_adj` column and `p_adjust_scope: Literal["global", "per_archetype", "none"] = "per_archetype"`) in `compute_quantile_based_continuous_enrichment` and `compute_quantile_based_categorical_enrichment`, plus `"none"` scope support in `compute_quantile_based_gene_enrichment`.
 - High-dimensional convex-hull guardrail (`max_hull_dim: int | None = 8`) and exact inscribed-simplex interior-point pruning in `compute_t_ratio` and `t_ratio_significance`.
 
 ### Changed
 - **Performance (AA core & initialization)**:
-  - Rewrote PCHA (`projected_gradients`), Frank-Wolfe (`frank_wolfe`, now using zero-allocation per-row Away-Step Frank-Wolfe for `A` and incremental $O(K^2 D)$ exact-line-search updates for `B`), and relaxed `alpha` inner updates around precomputed sufficient statistics and `@njit(nogil=True, cache=True)` fused kernels, yielding 7×–55× speedups on large single-cell embeddings (`10k`–`250k` cells).
+  - Rewrote PCHA (`projected_gradients`), Frank-Wolfe (`frank_wolfe`, now using zero-allocation per-row Away-Step Frank-Wolfe for `A` and incremental $O(K^2 D)$ exact-line-search updates for `B`), and relaxed `alpha` inner updates around precomputed sufficient statistics and `@njit(nogil=True, cache=True)` fused kernels, yielding 7×–55× speedups vs `v0.2.0` on large single-cell embeddings (`10k`–`250k × 20`, `K = 4`–`8`, single-fit 4-thread benchmarks on idle hardware).
   - Replaced repeated $O(K N D)$ `cdist` calls in `_init_furthest_sum` with incremental $O(N D)$ distance updates (preserving identical selected indices up to floating-point distance ties) and accelerated `_init_plus_plus` with exact closed-form $k = 2$ segment projection and warm-started convex weights (6×–7× faster).
   - Capped inner BLAS/OpenMP threads via `threadpoolctl` inside `AA.fit` and `joblib.Parallel` workers to eliminate multi-core / dual-socket thread oversubscription.
 - **Performance (Quantile gene enrichment)**:

@@ -150,7 +150,7 @@ def _init_uniform(
     B : numpy 2d-array
         Matrix B with shape (n_archetypes, n_samples).
     """
-    assert n_archetypes >= 2
+    assert n_archetypes >= 2, f"n_archetypes must be at least 2, got {n_archetypes}."
     X = np.ascontiguousarray(X, dtype=np.float32)
     n_samples, _ = X.shape
     rng = np.random.default_rng(seed=seed)
@@ -182,7 +182,7 @@ def _init_furthest_sum(
     B : numpy 2d-array
         Matrix B with shape (n_archetypes, n_samples).
     """
-    assert n_archetypes >= 2
+    assert n_archetypes >= 2, f"n_archetypes must be at least 2, got {n_archetypes}."
     X = np.ascontiguousarray(X, dtype=np.float32)
     n_samples, _ = X.shape
     rng = np.random.default_rng(seed=seed)
@@ -240,7 +240,7 @@ def _init_plus_plus(
     B : numpy 2d-array
         Matrix B with shape (n_archetypes, n_samples).
     """
-    assert n_archetypes >= 2
+    assert n_archetypes >= 2, f"n_archetypes must be at least 2, got {n_archetypes}."
     X = np.ascontiguousarray(X, dtype=np.float32)
     n_samples, _ = X.shape
     rng = np.random.default_rng(seed=seed)

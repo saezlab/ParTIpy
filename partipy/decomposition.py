@@ -74,6 +74,8 @@ def compute_shuffled_pca(
     # if we center the data, we can anyway densify it!
     if issparse(X):
         X = X.toarray()
+    if not np.issubdtype(X.dtype, np.floating):
+        X = X.astype(np.float64, copy=False)
     feature_means = X.mean(axis=0)
     X -= feature_means
     n_samples, n_features = X.shape

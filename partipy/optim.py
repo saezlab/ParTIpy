@@ -230,12 +230,31 @@ def _compute_A_regularized_nnls(
     z_mean = Z64.mean(axis=0, keepdims=True)
     X64 = np.asarray(X, dtype=np.float64) - z_mean
     Z_c64 = Z64 - z_mean
-    X_padded = np.hstack([X64, np.full((X64.shape[0], 1), LAMBDA, dtype=np.float64)])
-    Zt_padded = np.vstack([Z_c64.T, np.full((1, Z_c64.shape[0]), LAMBDA, dtype=np.float64)])
+    n_samples, n_feat = X64.shape
+    k_dim = Z_c64.shape[0]
+    inv_sqrt_d = 1.0 / np.sqrt(float(max(n_feat, 1)))
+    scale_a = float(np.linalg.norm(Z_c64)) / np.sqrt(float(max(Z_c64.size, 1)))
 
-    A_out = np.array(
-        [nnls(A=Zt_padded, b=X_padded[n, :], maxiter=5 * Zt_padded.shape[1])[0] for n in range(X64.shape[0])]
-    )
+    Zt_pad = np.empty((n_feat + 1, k_dim), dtype=np.float64)
+    Zt_pad[:n_feat, :] = Z_c64.T
+    b_pad = np.empty(n_feat + 1, dtype=np.float64)
+    A_out = np.empty((n_samples, k_dim), dtype=np.float64)
+    max_nnls_iter = 5 * k_dim
+    uni = 1.0 / float(max(k_dim, 1))
+
+    for n in range(n_samples):
+        row_rms = float(np.linalg.norm(X64[n])) * inv_sqrt_d
+        s_n = max(scale_a, row_rms)
+        lam_n = LAMBDA * s_n if s_n > 1e-300 else float(LAMBDA)
+        Zt_pad[n_feat, :] = lam_n
+        b_pad[:n_feat] = X64[n]
+        b_pad[n_feat] = lam_n
+        sol = nnls(A=Zt_pad, b=b_pad, maxiter=max_nnls_iter)[0]
+        rsum = float(sol.sum())
+        if rsum > 0.0:
+            A_out[n, :] = sol / rsum
+        else:
+            A_out[n, :] = uni
     return A_out.astype(np.float32)
 
 
@@ -256,20 +275,39 @@ def _compute_B_regularized_nnls(
         assert (B.shape[0] == A.shape[1]) and (B.shape[1] == X.shape[0])
 
     X64 = np.asarray(X, dtype=np.float64)
+    x_mean = X64.mean(axis=0, keepdims=True)
+    Xc64 = X64 - x_mean
     Z = np.linalg.lstsq(a=np.asarray(A, dtype=np.float64), b=np.asarray(WX, dtype=np.float64), rcond=None)[0]
-    Z_padded = np.hstack([Z, np.full((Z.shape[0], 1), LAMBDA, dtype=np.float64)])
-    ones_row = np.full((1, X64.shape[0]), LAMBDA, dtype=np.float64)
+    n_dict, n_feat = Xc64.shape
+    k_dim = Z.shape[0]
+    inv_sqrt_d = 1.0 / np.sqrt(float(max(n_feat, 1)))
+    rms_xc = float(np.linalg.norm(Xc64)) / np.sqrt(float(max(Xc64.size, 1)))
+
+    Xt_pad = np.empty((n_feat + 1, n_dict), dtype=np.float64)
+    b_pad = np.empty(n_feat + 1, dtype=np.float64)
+    B_out = np.empty((k_dim, n_dict), dtype=np.float64)
+    max_nnls_iter = 5 * n_dict
+    uni = 1.0 / float(max(n_dict, 1))
+    x_mean_1d = x_mean.ravel()
+
     if alpha is None:
-        Xt_padded = np.vstack([X64.T, ones_row])
-        B_out = np.array(
-            [nnls(A=Xt_padded, b=Z_padded[k, :], maxiter=5 * Xt_padded.shape[1])[0] for k in range(Z.shape[0])]
-        )
-    else:
-        B_rows = []
-        for k in range(Z.shape[0]):
-            Xt_padded_k = np.vstack([float(alpha[k]) * X64.T, ones_row])
-            B_rows.append(nnls(A=Xt_padded_k, b=Z_padded[k, :], maxiter=5 * Xt_padded_k.shape[1])[0])
-        B_out = np.array(B_rows)
+        Xt_pad[:n_feat, :] = Xc64.T
+    for k in range(k_dim):
+        ak = 1.0 if alpha is None else float(alpha[k])
+        if alpha is not None:
+            Xt_pad[:n_feat, :] = ak * Xc64.T
+        zk_c = Z[k] - ak * x_mean_1d
+        s_k = max(abs(ak) * rms_xc, float(np.linalg.norm(zk_c)) * inv_sqrt_d)
+        lam_k = LAMBDA * s_k if s_k > 1e-300 else float(LAMBDA)
+        Xt_pad[n_feat, :] = lam_k
+        b_pad[:n_feat] = zk_c
+        b_pad[n_feat] = lam_k
+        sol = nnls(A=Xt_pad, b=b_pad, maxiter=max_nnls_iter)[0]
+        rsum = float(sol.sum())
+        if rsum > 0.0:
+            B_out[k, :] = sol / rsum
+        else:
+            B_out[k, :] = uni
     return B_out.astype(np.float32)
 
 
@@ -351,7 +389,7 @@ def _compute_A_projected_gradients_jit(
         c_trace += ZZT64[i, i]
     mean_z_sq = c_trace / np.float64(max(k_arch, 1))
     mu = np.float32(1.0)
-    if mean_z_sq > 1e3 or (mean_z_sq > 1e-35 and mean_z_sq < 0.1):
+    if mean_z_sq > 1e-35 and mean_z_sq < 0.1:
         mu = np.float32(min(max(1.0 / mean_z_sq, 1e-30), 1e30))
     min_mu = np.float32(1e-35)
     rss_floor = max(np.float64(1e-9) * norm_X_sq, np.float64(1e-300))
@@ -1763,6 +1801,7 @@ def _compute_B_active_set(
     Xc64 = np.ascontiguousarray(X64 - x_mean64[None, :], dtype=np.float64)
     AT_A64, AT_WX64, _ = _compute_B_sufficient_stats_f64(A, WX)
     B_c = np.ascontiguousarray(B, dtype=np.float32)
+    alpha_c: np.ndarray
     if alpha is None:
         alpha_c = np.ones(B_c.shape[0], dtype=np.float32)
     else:

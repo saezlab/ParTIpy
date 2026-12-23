@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   schedule:
     # runs at 05:00 UTC on the 1st and 15th of each month.
     - cron: "0 5 1,15 * *"

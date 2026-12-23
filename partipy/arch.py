@@ -536,8 +536,8 @@ class AA:
         RSS = float(np.sum(diff_full64 * diff_full64))
         self.RSS = RSS
         raw_scale_sq = float(np.sum(X64_raw * X64_raw))
-        tss_zero_tol = max(1e-24, 1e-25 * raw_scale_sq)
-        rss_zero_tol = max(1e-20, 1e-11 * raw_scale_sq)
+        tss_zero_tol = max(1e-300, 1e-25 * raw_scale_sq)
+        rss_zero_tol = max(1e-290, 1e-11 * raw_scale_sq)
         if TSS > tss_zero_tol:
             self.varexpl = (TSS - RSS) / TSS
         else:
@@ -586,9 +586,24 @@ class AA:
         Z_centered = Z64 - z_mean
         X_centered = X64 - z_mean
         z_scale = float(np.linalg.norm(Z_centered)) / np.sqrt(float(Z_centered.size))
-        if z_scale > 1e-12:
+        max_rel_dist = 1e5
+        row_max_abs = np.max(np.abs(X_centered), axis=1, keepdims=True)
+        if z_scale > 1e-150:
             Z_centered /= z_scale
-            X_centered /= z_scale
+            thresh = np.inf if z_scale > 1e290 else (max_rel_dist * z_scale)
+            far_mask = row_max_abs > thresh
+            if bool(np.any(far_mask)):
+                X_pre = X_centered / np.where(far_mask, row_max_abs, 1.0)
+                unit_dirs = X_pre / np.maximum(np.linalg.norm(X_pre, axis=1, keepdims=True), 1e-300)
+                X_centered = np.where(far_mask, unit_dirs * max_rel_dist, X_centered / z_scale)
+            else:
+                X_centered /= z_scale
+        else:
+            far_mask = row_max_abs > max_rel_dist
+            if bool(np.any(far_mask)):
+                X_pre = X_centered / np.where(far_mask, row_max_abs, 1.0)
+                unit_dirs = X_pre / np.maximum(np.linalg.norm(X_pre, axis=1, keepdims=True), 1e-300)
+                X_centered = np.where(far_mask, unit_dirs * max_rel_dist, X_centered)
         X_arr = np.ascontiguousarray(X_centered, dtype=np.float32)
         Z_arr = np.ascontiguousarray(Z_centered, dtype=np.float32)
         n_query = X_arr.shape[0]
