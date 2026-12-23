@@ -1693,3 +1693,36 @@ def test_v031_round4_solver_audit_regressions() -> None:
     B_m4_sol = _compute_B_active_set(X=X_m4, WX=WX_m4, A=A_m4, B=B_m4_init)
     z_m4 = B_m4_sol @ X_m4
     np.testing.assert_allclose(z_m4[0], target_m4[0], atol=1e-6)
+
+
+@pytest.mark.github_actions
+def test_v031_optim_submodule_split_and_cache_isolation() -> None:
+    """Verify partipy._optim single-algorithm submodule split, partipy.optim facade re-exports, and unique Numba .nbi cache indices."""
+    from numba.core.registry import CPUDispatcher
+    from partipy import _optim, optim
+
+    submods = ("stats", "nnls", "pcha", "frank_wolfe", "active_set")
+    seen_index_paths: dict[str, str] = {}
+    seen_code_ids: dict[int, str] = {}
+    cached_dispatchers = 0
+
+    for sub_name in submods:
+        mod = getattr(_optim, sub_name)
+        for attr_name, obj in vars(mod).items():
+            if attr_name.startswith("_") and not attr_name.startswith("__"):
+                if callable(obj) and getattr(obj, "__module__", None) == mod.__name__:
+                    assert getattr(optim, attr_name) is obj
+                    assert getattr(_optim, attr_name) is obj
+                    assert attr_name in optim.__all__
+            if isinstance(obj, CPUDispatcher) and obj.py_func.__module__ == mod.__name__:
+                assert getattr(optim, attr_name) is obj
+                if hasattr(obj._cache, "_cache_file"):
+                    cached_dispatchers += 1
+                    idx_path = str(obj._cache._cache_file._index_path)
+                    assert idx_path not in seen_index_paths
+                    seen_index_paths[idx_path] = f"{sub_name}.{attr_name}"
+                    code_id = id(obj.py_func.__code__)
+                    assert code_id not in seen_code_ids
+                    seen_code_ids[code_id] = f"{sub_name}.{attr_name}"
+
+    assert cached_dispatchers == 47

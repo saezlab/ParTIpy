@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning][].
 ## Unreleased
 
 ### Changed
+- **Architecture (Modular `partipy._optim` solver layout)**:
+  - Split the monolithic `partipy/optim.py` solver file into single-algorithm internal submodules under `partipy/_optim/` (`stats.py`, `nnls.py`, `pcha.py`, `frank_wolfe.py`, and `active_set.py`), preserving `partipy.optim` as a backwards-compatible re-export facade.
 - **Performance (Fast Frank-Wolfe & two-level Active-Set kernels)**:
   - Rewrote `_compute_A_frank_wolfe` as a size- and thread-gated (`N >= 4096`) per-row register-resident `float64` Away-Step Frank-Wolfe solver with $O(K)$ incremental Hessian-product maintenance, outlier-robust per-row best-vertex-improvement simplex duality-gap early stopping, and row-wise monotone `float32` exit verification; rewrote `_compute_B_frank_wolfe` around $O(K \cdot |\text{supp}|)$ sparse-support maintenance, L2-tiled (`4096`-row) scale-normalized argmin scans (`N >= 8192` parallel tiles, zero `K × N` gradient matrix allocation), and cyclic per-row exact 1D quadratic step sizes.
   - Accelerated `_compute_A_active_set` with an $O(K |\mathcal{A}|)$ per-row duality-gap warm-start stationarity short-circuit and exact closed-form 1D edge solves for $|\mathcal{A}| = 2$, and replaced the `N × D` `float64` `Xc64` dictionary buffer in `_compute_B_active_set` with a dynamically expandable two-level working-set convex-hull projection verified to global KKT optimality over all `N` cells (plus coupled-row-aware batched sweep-2 KKT short-circuiting).
