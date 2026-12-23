@@ -143,8 +143,8 @@ def compute_shuffled_pca(
     # if we center the data, we can anyway densify it!
     if issparse(X):
         X = X.toarray()
-    if X.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
-        X = X.astype(np.float64, copy=False)
+    if not (X.dtype.byteorder in ("=", "|") and X.dtype.char in ("f", "d")):
+        X = X.astype(np.float64)
     feature_means = X.mean(axis=0)
     X -= feature_means
 

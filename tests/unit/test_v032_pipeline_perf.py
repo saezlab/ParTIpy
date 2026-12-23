@@ -327,13 +327,19 @@ def test_v032_shuffled_pca_resolve_n_jobs_and_solver_parity(monkeypatch: pytest.
     with pytest.raises(ValueError, match="n_jobs"):
         pt.compute_shuffled_pca(adata, n_components=5, n_shuffle=4, n_jobs=0)
 
-    # Verify float16, longdouble, and big-endian float inputs cast cleanly to native float64
+    # Verify float16, longdouble ('g' on macOS arm64 / 80-bit on x86_64), and big-endian float inputs cast to canonical 'd'
     X_small_counts = np.random.default_rng(0).poisson(2.0, size=(80, 18)).astype(np.float64)
     for dt in (np.dtype("f2"), np.dtype(">f4"), np.dtype(">f8"), np.dtype(np.longdouble)):
         ad_dt = anndata.AnnData(X=np.zeros((80, 18), dtype=np.float32))
         ad_dt.layers["custom_dt"] = X_small_counts.astype(dt)
         df_dt = pt.compute_shuffled_pca(
-            ad_dt, layer_key="custom_dt", n_components=3, n_shuffle=2, n_jobs=1, save_to_anndata=False
+            ad_dt,
+            layer_key="custom_dt",
+            n_components=3,
+            n_shuffle=2,
+            n_jobs=1,
+            save_to_anndata=False,
+            svd_solver="full",
         )
         assert df_dt is not None and df_dt.shape[0] == 3
 
