@@ -39,6 +39,17 @@ from .schema import (
 from .weights import _estimate_residual_scale, compute_bisquare_weights, compute_huber_weights
 
 
+def _matmul_fork_safe(L: np.ndarray, R: np.ndarray) -> np.ndarray:
+    """2D matrix product avoiding Apple Accelerate 1-column/1-row cblas_xgemv libdispatch after fork."""
+    if L.shape[0] == 1 or L.shape[1] == 1 or R.shape[1] == 1:
+        if L.shape[1] == 1:
+            return L * R
+        if R.shape[1] == 1:
+            return np.sum(L * R[:, 0], axis=1, keepdims=True)
+        return np.sum(L[0, :, None] * R, axis=0, keepdims=True)
+    return np.dot(L, R)
+
+
 def _compute_robust_inlier_indices(X: np.ndarray, n_archetypes: int, seed: int) -> np.ndarray:
     """Identify high-support candidate inliers via local kNN density to prevent outlier seeding."""
     n_samples = X.shape[0]
@@ -203,7 +214,7 @@ class AA:
         self : AA
             The instance of the AA class, with computed archetypes and RSS stored as attributes.
         """
-        max_blas_threads = 2 if (X.shape[0] * X.shape[1]) < 200_000 else 4
+        max_blas_threads = 4 if (X.shape[0] >= 8192 or (X.shape[0] * X.shape[1]) >= 200_000) else 2
         with _capped_threadpool_limits(max_blas_threads):
             return self._fit_impl(X)
 
@@ -316,10 +327,10 @@ class AA:
             inital_indices = [int(inlier_indices[i]) for i in sub_initial_indices]
             B = np.zeros((self.n_archetypes, X.shape[0]), dtype=np.float32)
             B[:, inlier_indices] = B_sub
-            Z = np.ascontiguousarray(B_sub @ X_inliers, dtype=np.float32)
+            Z = np.ascontiguousarray(_matmul_fork_safe(B_sub, X_inliers), dtype=np.float32)
         else:
             B, inital_indices = initialize_B(X=X, n_archetypes=self.n_archetypes, seed=self.seed, return_indices=True)
-            Z = np.ascontiguousarray(B @ X, dtype=np.float32)
+            Z = np.ascontiguousarray(_matmul_fork_safe(B, X), dtype=np.float32)
 
         # initialize alpha if delta is non-zero
         if self.use_delta:
@@ -370,8 +381,8 @@ class AA:
                     A=np.ascontiguousarray(A_curr[inactive_mask], dtype=np.float32),
                     **self.optim_kwargs,
                 )
-            r_old_sq = np.sum(np.square(X_all - np.dot(A_curr, Z_curr)), axis=1)
-            r_new_sq = np.sum(np.square(X_all - np.dot(A_next, Z_curr)), axis=1)
+            r_old_sq = np.sum(np.square(X_all - _matmul_fork_safe(A_curr, Z_curr)), axis=1)
+            r_new_sq = np.sum(np.square(X_all - _matmul_fork_safe(A_next, Z_curr)), axis=1)
             return np.ascontiguousarray(np.where((r_new_sq <= r_old_sq)[:, None], A_next, A_curr), dtype=np.float32)
 
         convergence_flag = False
@@ -379,7 +390,7 @@ class AA:
         last_iter: int | None = None
         if self.weight and self.max_iter > 0:
             A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
-            R_curr = X - np.dot(A, Z)
+            R_curr = X - _matmul_fork_safe(A, Z)
             robust_step_rel_deltas = np.zeros(self.max_iter, dtype=np.float64)
 
         for n_iter in range(self.max_iter):
@@ -421,13 +432,15 @@ class AA:
                         delta=self.delta,
                         **self.optim_kwargs,
                     )
-                    Z_cand = np.ascontiguousarray(np.dot(alpha_new[:, None] * B_cand_new, X_cand), dtype=np.float32)
+                    Z_cand = np.ascontiguousarray(
+                        _matmul_fork_safe(alpha_new[:, None] * B_cand_new, X_cand), dtype=np.float32
+                    )
                 else:
                     B_cand_new = compute_B(X=X_cand, WX=WX_all, A=WA_all, B=B_cand, **self.optim_kwargs)
                     alpha_new = None
-                    Z_cand = np.ascontiguousarray(np.dot(B_cand_new, X_cand), dtype=np.float32)
+                    Z_cand = np.ascontiguousarray(_matmul_fork_safe(B_cand_new, X_cand), dtype=np.float32)
                 A_cand = _update_A_robust(X_all=X, Z_curr=Z_cand, A_curr=A, W_curr=W_iter)
-                R_cand = X - np.dot(A_cand, Z_cand)
+                R_cand = X - _matmul_fork_safe(A_cand, Z_cand)
                 _, loss_after = compute_weights(R_cand, return_loss=True, scale=s_iter)
                 if support_evicted or (loss_after <= loss_before + 1e-6 * max(loss_before, 1.0)):
                     A = A_cand
@@ -441,7 +454,7 @@ class AA:
                     robust_step_rel_deltas[n_iter] = min(rel_step, 0.0) if not support_evicted else -abs(rel_step)
                 else:
                     A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W_iter)
-                    R_curr = X - np.dot(A, Z)
+                    R_curr = X - _matmul_fork_safe(A, Z)
                     _, loss_a_only = compute_weights(R_curr, return_loss=True, scale=s_iter)
                     robust_step_rel_deltas[n_iter] = min((loss_a_only - loss_before) / max(loss_before, 1.0), 0.0)
                 W_post, post_loss = compute_weights(R_curr, return_loss=True)
@@ -588,9 +601,9 @@ class AA:
                 B_full[:, coreset_idx] += B[:, B_col_idx]
             B = B_full
             if self.use_delta:
-                Z = np.dot(alpha[:, None] * B, X_raw)
+                Z = _matmul_fork_safe(alpha[:, None] * B, X_raw)
             else:
-                Z = np.dot(B, X_raw)
+                Z = _matmul_fork_safe(B, X_raw)
             A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
             if self.optim == "active_set":
                 A = _compute_A_active_set(
@@ -609,7 +622,7 @@ class AA:
         # Finalize robust convex projections A and weights W when max_iter == 0
         if self.weight and self.max_iter == 0:
             A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
-            W = np.asarray(compute_weights(X - np.dot(A, Z)), dtype=np.float32)
+            W = np.asarray(compute_weights(X - _matmul_fork_safe(A, Z)), dtype=np.float32)
 
         Z64_out = Z.astype(np.float64) * global_scale64 + feature_means64
         Z_out = np.ascontiguousarray(Z64_out, dtype=out_dtype)
@@ -626,7 +639,7 @@ class AA:
         # save the output (centered TSS per methods Eq. 39, evaluated in float64 on raw input)
         X_centered64 = X64_raw - X64_raw.mean(axis=0, keepdims=True)
         TSS = float(np.sum(X_centered64 * X_centered64))
-        diff_full64 = X64_raw - A_out.astype(np.float64) @ Z_out.astype(np.float64)
+        diff_full64 = X64_raw - _matmul_fork_safe(A_out.astype(np.float64), Z_out.astype(np.float64))
         RSS = float(np.sum(diff_full64 * diff_full64))
         self.RSS = RSS
         raw_scale_sq = float(np.sum(X64_raw * X64_raw))
@@ -700,6 +713,14 @@ class AA:
                 X_centered = np.where(far_mask, unit_dirs * max_rel_dist, X_centered)
         X_arr = np.ascontiguousarray(X_centered, dtype=np.float32)
         Z_arr = np.ascontiguousarray(Z_centered, dtype=np.float32)
+        n_query = X_arr.shape[0]
+        if n_query >= 2048 or X_arr.size >= 50_000:
+            max_blas_threads = 4 if (n_query >= 8192 or X_arr.size >= 200_000) else 2
+            with _capped_threadpool_limits(max_blas_threads):
+                return self._transform_dispatch(X_arr, Z_arr)
+        return self._transform_dispatch(X_arr, Z_arr)
+
+    def _transform_dispatch(self, X_arr: np.ndarray, Z_arr: np.ndarray) -> np.ndarray:
         n_query = X_arr.shape[0]
         A = _init_A(n_samples=n_query, n_archetypes=self.n_archetypes, seed=self.seed)
         if self.optim == "regularized_nnls":

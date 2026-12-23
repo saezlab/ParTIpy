@@ -848,7 +848,7 @@ def _prune_interior_points_exact(points: np.ndarray, *, min_points_for_pruning: 
             d0[0] = 1.0
         else:
             d0 = rng.standard_normal(dim)
-        v_indices = [int(np.argmax(pts64 @ d0))]
+        v_indices = [int(np.argmax(np.sum(pts64 * d0, axis=1)))]
         v0 = pts64[v_indices[0]]
         basis: list[np.ndarray] = []
 
@@ -866,7 +866,7 @@ def _prune_interior_points_exact(points: np.ndarray, *, min_points_for_pruning: 
                     break
                 dir_vec /= norm_d
 
-            proj = pts64 @ dir_vec
+            proj = np.sum(pts64 * dir_vec, axis=1)
             i_max = int(np.argmax(proj))
             i_min = int(np.argmin(proj))
             v0_proj = float(np.dot(v0, dir_vec))
@@ -892,7 +892,8 @@ def _prune_interior_points_exact(points: np.ndarray, *, min_points_for_pruning: 
             continue
         try:
             rel_pts = pts64[active_indices] - v0
-            bary_rest = np.linalg.solve(T, rel_pts.T).T
+            t_inv_t = np.linalg.solve(T, np.eye(dim, dtype=np.float64)).T
+            bary_rest = np.dot(rel_pts, t_inv_t)
         except np.linalg.LinAlgError:
             continue
 
