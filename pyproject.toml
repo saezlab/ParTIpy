@@ -18,11 +18,14 @@ classifiers = [
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
+  "anndata",
   "scanpy",
   "decoupler >= 2.0.0", # below 2.0.0 the vignettes won't run
   "dcor", # decoupler dependency
+  "docrep",
   "nbformat",
   "tqdm",
   "joblib",
@@ -31,7 +34,10 @@ dependencies = [
   "numba",
   "pandas",
   "scipy",
+  "scikit-learn",
+  "statsmodels",
   "plotnine",
+  "mizani",
   "matplotlib",
   "plotly",
   "pydantic",
@@ -58,11 +64,11 @@ optional-dependencies.test = [
   "coverage",
   "pytest-cov",
   "pytest-randomly",
-  "pytest-qt",
+  "pytest-qt; sys_platform == 'linux'",
   "pytest-xvfb; sys_platform == 'linux'",
   "ipytest",
   "hypothesis",
-  "PyQt5", # needed for hatch test!?
+  "PyQt5; sys_platform == 'linux'", # needed when pytest-qt is installed on Linux
   "tomli>=2.0.1; python_version < '3.11'",  # Only install on older Python
   "partipy[extra]", # Include extra dependencies
 ]
@@ -84,10 +90,10 @@ optional-dependencies.doc = [
   "partipy[extra]", # Include extra dependencies
 ]
 # https://docs.pypi.org/project_metadata/#project-urls
-urls.Homepage = "https://github.com/saezlab/partipy"
-urls.Source = "https://github.com/saezlab/partipy"
-urls.Bug = "https://github.com/saezlab/partipy/issues"
-urls.Changelog = "https://github.com/saezlab/partipy/CHANGELOG.md"
+urls.Homepage = "https://github.com/saezlab/ParTIpy"
+urls.Source = "https://github.com/saezlab/ParTIpy"
+urls.Bug = "https://github.com/saezlab/ParTIpy/issues"
+urls.Changelog = "https://github.com/saezlab/ParTIpy/blob/main/CHANGELOG.md"
 urls.Documentation = "https://partipy.readthedocs.io/en/latest/"
 
 # default environment that is used by hatch, installs the dev dependencies
@@ -114,7 +120,7 @@ scripts.run_all_tests = "pytest -v --cov=partipy --color=yes --durations=0"
 # test the lowest and highest supported Python versions with normal deps
 [[tool.hatch.envs.hatch-test.matrix]]
 deps = [ "stable" ]
-python = [ "3.10" ] # for now only testing in 3.10, from 3.12 onwards we get syntax errors from docstrings of leidenalg package
+python = [ "3.10", "3.12" ]
 
 # test the newest supported Python version also with pre-release deps (currently deactivated)
 # [[tool.hatch.envs.hatch-test.matrix]]

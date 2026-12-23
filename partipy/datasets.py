@@ -9,7 +9,6 @@ import anndata
 import numpy as np
 import pandas as pd
 import scanpy as sc
-from pybiomart import Dataset
 from sklearn.mixture import GaussianMixture
 
 EXPECTED_CHECKSUMS = {
@@ -170,7 +169,7 @@ def load_hepatocyte_data(
     )
 
     # Filter lowly expressed genes
-    adata = adata[:, adata.X.sum(axis=0) >= 20].copy()
+    adata = adata[:, np.asarray(adata.X).sum(axis=0) >= 20].copy()
 
     # Remove batches of likely non-hepatocytes
     adata = adata[~adata.obs["batch"].isin(["AB630", "AB631"])].copy()
@@ -251,7 +250,7 @@ def load_hepatocyte_data_2(use_cache=True, data_dir=Path(".") / DATA_PATH, verbo
 
     # Filter data
     adata = adata[(adata.obs["time_point"] == 0) & (adata.obs["cell_type"] == "Hep"), :].copy()
-    adata = adata[:, adata.X.sum(axis=0) >= 20].copy()
+    adata = adata[:, np.asarray(adata.X).sum(axis=0) >= 20].copy()
 
     # Save processed data for faster future loading
     if use_cache:
@@ -314,6 +313,8 @@ def load_fibroblast_data(use_cache=True, data_dir=Path(".") / DATA_PATH, verbose
         print("Processing data...")
 
     # translate to gene symbols
+    from pybiomart import Dataset
+
     dataset = Dataset(name="mmusculus_gene_ensembl", host="http://www.ensembl.org")
     df = dataset.query(attributes=["ensembl_gene_id", "external_gene_name"])
     id_to_symbol = dict(zip(df["Gene stable ID"], df["Gene name"], strict=False))
@@ -331,29 +332,26 @@ def load_fibroblast_data(use_cache=True, data_dir=Path(".") / DATA_PATH, verbose
         obs=pd.DataFrame(index=count_df.columns),
         var=pd.DataFrame(index=count_df.index),
     )
-    adata.layers["counts"] = adata.X.copy()
+    adata.layers["counts"] = np.asarray(adata.X).copy()
     sc.pp.normalize_total(adata)
     sc.pp.log1p(adata)
     sc.pp.highly_variable_genes(adata)
     sc.pp.pca(adata, mask_var="highly_variable", n_comps=20)
-    adata.obs["fibroblast_score"] = adata[:, ["Col1a1", "Pdgfra", "Lum"]].X.mean(axis=1)
+    adata.obs["fibroblast_score"] = np.asarray(adata[:, ["Col1a1", "Pdgfra", "Lum"]].X).mean(axis=1)
     gmm = GaussianMixture(n_components=2, covariance_type="full")
-    adata.obs["cluster"] = gmm.fit_predict(adata.obsm["X_pca"])
-    fibro_cluster = int(
-        adata.obs.groupby("cluster", as_index=False)["fibroblast_score"]
-        .mean()
-        .nlargest(1, "fibroblast_score")["cluster"]
-        .iat[0]
-    )
+    adata.obs["cluster"] = gmm.fit_predict(np.asarray(adata.obsm["X_pca"]))
+    assert isinstance(adata.obs, pd.DataFrame)
+    cluster_means = adata.obs.groupby("cluster")["fibroblast_score"].mean()
+    fibro_cluster = int(str(cluster_means.index[int(np.argmax(cluster_means.to_numpy()))]))
     adata = adata[adata.obs["cluster"] == fibro_cluster, :].copy()
     adata = anndata.AnnData(
-        X=adata.layers["counts"].copy(),
+        X=np.asarray(adata.layers["counts"]).copy(),
         obs=pd.DataFrame(index=adata.obs.index.copy()),
         var=pd.DataFrame(index=adata.var.index.copy()),
     )
     # some filtering
-    adata = adata[:, adata.X.sum(axis=0) >= 100].copy()
-    adata = adata[adata.X.sum(axis=1) >= 1000, :].copy()
+    adata = adata[:, np.asarray(adata.X).sum(axis=0) >= 100].copy()
+    adata = adata[np.asarray(adata.X).sum(axis=1) >= 1000, :].copy()
 
     # Save processed data for faster future loading
     if use_cache:
@@ -442,6 +440,7 @@ def load_ncM_lupus_data(use_cache=True, data_dir=Path(".") / DATA_PATH, verbose:
         "sex_ontology_term_id",
     ]
     # Only drop columns that actually exist
+    assert isinstance(adata.obs, pd.DataFrame)
     existing_columns = [col for col in columns_to_drop if col in adata.obs.columns]
     adata.obs.drop(columns=existing_columns, inplace=True)
 
@@ -466,6 +465,7 @@ def load_ncM_lupus_data(use_cache=True, data_dir=Path(".") / DATA_PATH, verbose:
         adata.X = adata.raw.X
 
     # use gene symbols instead of ensembl IDs
+    assert isinstance(adata.var, pd.DataFrame)
     if "feature_name" in adata.var.columns:
         assert len(adata.var["feature_name"]) == len(adata.var["feature_name"].unique())
         adata.var = adata.var.set_index("feature_name")
