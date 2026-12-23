@@ -12,6 +12,7 @@ sys.path.insert(0, str(HERE / "extensions"))
 # -- Project information -----------------------------------------------------
 info = metadata("partipy")
 project_name = info["Name"]
+project = "ParTIpy"
 version = info["Version"]
 release = info["Version"]
 urls = dict(pu.split(", ") for pu in info.get_all("Project-URL"))  # type: ignore[union-attr]
@@ -114,6 +115,8 @@ html_theme = "sphinx_book_theme"
 html_static_path = ["_static"]
 html_css_files = ["css/custom.css"]
 html_title = project_name
+# Search engines should index `latest` only, not every published version
+html_baseurl = "https://partipy.readthedocs.io/en/latest/"
 html_logo = "_static/images/logo_blue.png"
 html_favicon = "_static/images/logo_blue.png"
 

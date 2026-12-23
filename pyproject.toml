@@ -5,8 +5,23 @@ requires = [ "hatchling" ]
 [project]
 name = "partipy"
 version = "0.3.2"
-description = "Pareto Task Inference in Python"
+description = "Scalable archetypal analysis and Pareto task inference in Python"
 readme = "README.md"
+keywords = [
+  "archetypal analysis",
+  "archetypes",
+  "Pareto task inference",
+  "ParTI",
+  "PCHA",
+  "matrix factorization",
+  "dimensionality reduction",
+  "unsupervised learning",
+  "single-cell",
+  "scRNA-seq",
+  "spatial transcriptomics",
+  "AnnData",
+  "scverse",
+]
 license = { file = "LICENSE" }
 authors = [
     { name = "Philipp Sven Lars Schäfer", email = "philipp.schaefer@uni-heidelberg.de" },
@@ -14,6 +29,9 @@ authors = [
 ]
 requires-python = ">=3.10"
 classifiers = [
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.10",
   "Programming Language :: Python :: 3.11",
