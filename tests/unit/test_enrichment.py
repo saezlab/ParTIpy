@@ -97,7 +97,7 @@ def _make_quantile_enrichment_adata(n_cells: int = 200) -> anndata.AnnData:
     adata.obsm["X_pca"] = x
     adata.obs["score"] = 1.0 - x.ravel()
     adata.obs["label"] = np.where(np.arange(n_cells) < n_cells // 2, "A", "B")
-    adata.obs["is_A"] = adata.obs["label"] == "A"
+    adata.obs["is_A"] = np.asarray(adata.obs["label"] == "A", dtype=bool)
 
     adata.uns["AA_config"] = {"obsm_key": "X_pca", "n_dimensions": [0]}
     config = _create_config(n_archetypes=2, obsm_key="X_pca", n_dimensions=(0,), seed=42)

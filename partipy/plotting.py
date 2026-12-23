@@ -890,10 +890,11 @@ def plot_archetypes_2D(
             confidence_level=contours_confidence_level,
         )
 
+    obsm_2d: np.ndarray = np.asarray(adata.obsm[obsm_key])
     data_df = pd.DataFrame(
         {
-            f"{obsm_key}_{plot_dims[0]}": adata.obsm[obsm_key][:, plot_dims[0]],
-            f"{obsm_key}_{plot_dims[1]}": adata.obsm[obsm_key][:, plot_dims[1]],
+            f"{obsm_key}_{plot_dims[0]}": obsm_2d[:, plot_dims[0]],
+            f"{obsm_key}_{plot_dims[1]}": obsm_2d[:, plot_dims[1]],
         }
     )
     if color is not None:
@@ -1100,7 +1101,7 @@ def plot_archetypes_3D(
             confidence_level=contours_confidence_level,
         )
 
-    X = adata.obsm[obsm_key]
+    X: np.ndarray = np.asarray(adata.obsm[obsm_key])
     data_df = pd.DataFrame({f"{obsm_key}_{dim}": X[:, dim] for dim in plot_dims})
     if color is not None:
         color_vec = sc.get.obs_df(adata, keys=[color])[color].values
@@ -1221,31 +1222,66 @@ def plot_archetypes_3D(
     return fig
 
 
+def _melt_meta_enrichment(meta_enrich: pd.DataFrame) -> pd.DataFrame:
+    """Convert a ``(n_archetypes, n_categories)`` metadata enrichment table into ordered long format."""
+    if meta_enrich.shape[0] == 0 or meta_enrich.shape[1] == 0:
+        raise ValueError("`meta_enrich` must contain at least one archetype row and one metadata column.")
+    if not meta_enrich.index.is_unique:
+        raise ValueError("`meta_enrich.index` must contain unique archetype labels.")
+    if not meta_enrich.columns.is_unique:
+        raise ValueError("`meta_enrich.columns` must contain unique metadata category names.")
+
+    arch_labels = meta_enrich.index.tolist()
+    meta_cols = meta_enrich.columns.tolist()
+    n_arch = len(arch_labels)
+    n_meta = len(meta_cols)
+    values_f64 = meta_enrich.to_numpy(dtype=float)
+
+    return pd.DataFrame(
+        {
+            "archetype": pd.Categorical(
+                [arch_labels[i] for _ in range(n_meta) for i in range(n_arch)],
+                categories=arch_labels,
+                ordered=True,
+            ),
+            "Meta": pd.Categorical(
+                [meta_cols[j] for j in range(n_meta) for _ in range(n_arch)],
+                categories=meta_cols,
+                ordered=True,
+            ),
+            "Normalized_Enrichment": values_f64.T.ravel(),
+        }
+    )
+
+
 def barplot_meta_enrichment(meta_enrich: pd.DataFrame, meta: str = "Meta", color_map: None | dict = None):
     """
     Generate a stacked bar plot showing metadata enrichment across archetypes.
 
     Parameters
     ----------
-    meta_enrich: `pd.DataFrame`
+    meta_enrich : `pd.DataFrame`
         Output of `meta_enrichment()`, a DataFrame where rows are archetypes and columns are metadata categories,
         with values representing normalized enrichment scores.
     meta : str, default `"Meta"`
         Label to use for the metadata category legend in the plot. Default is "Meta".
+    color_map : dict | None, default `None`
+        Optional mapping from metadata category names to colors.
 
     Returns
     -------
     pn.ggplot.ggplot
         A stacked bar plot of metadata enrichment per archetype.
     """
-    # prepare data
-    meta_enrich = meta_enrich.reset_index().rename(columns={"index": "archetype"})
-    meta_enrich_long = meta_enrich.melt(id_vars=["archetype"], var_name="Meta", value_name="Normalized_Enrichment")
+    meta_enrich_long = _melt_meta_enrichment(meta_enrich)
 
     # get unique categories and assign colors
     if not color_map:
-        categories = meta_enrich_long["Meta"].unique()
-        sorted_categories = sorted(categories)
+        categories = meta_enrich.columns.tolist()
+        try:
+            sorted_categories = sorted(categories)
+        except TypeError:
+            sorted_categories = sorted(categories, key=str)
         colors = hue_pal()(len(sorted_categories))
         color_map = dict(zip(sorted_categories, colors, strict=False))
 
@@ -1253,7 +1289,7 @@ def barplot_meta_enrichment(meta_enrich: pd.DataFrame, meta: str = "Meta", color
     plot = (
         pn.ggplot(
             meta_enrich_long,
-            pn.aes(x="factor(archetype)", y="Normalized_Enrichment", fill="Meta"),
+            pn.aes(x="archetype", y="Normalized_Enrichment", fill="Meta"),
         )
         + pn.geom_bar(stat="identity", position="stack")
         + pn.theme_matplotlib()
@@ -1274,7 +1310,7 @@ def heatmap_meta_enrichment(meta_enrich: pd.DataFrame, meta: str | None = "Meta"
 
     Parameters
     ----------
-    meta_enrich: `pd.DataFrame`
+    meta_enrich : `pd.DataFrame`
         Output of `meta_enrichment()`, a DataFrame where rows are archetypes and columns are metadata categories,
         with values representing normalized enrichment scores.
     meta : str, default `"Meta"`
@@ -1285,9 +1321,7 @@ def heatmap_meta_enrichment(meta_enrich: pd.DataFrame, meta: str | None = "Meta"
     pn.ggplot.ggplot
         A heatmap of normalized enrichment scores per archetype and metadata category.
     """
-    # Prepare data
-    meta_enrich = meta_enrich.reset_index().rename(columns={"index": "archetype"})
-    meta_enrich_long = meta_enrich.melt(id_vars=["archetype"], var_name="Meta", value_name="Normalized_Enrichment")
+    meta_enrich_long = _melt_meta_enrichment(meta_enrich)
 
     # Create plot
     plot = (
@@ -1309,10 +1343,10 @@ def barplot_functional_enrichment(top_features: dict, show: bool = True):
     Parameters
     ----------
     top_features : dict
-        A dictionary where keys are archetype indices (0, 1,...) and values are pd.DataFrames
-        containing the data to plot. Each DataFrame should have a column for the feature ('Process') and a column
-        for the archetype (0, 1, ...)
-    show: bool, default `True`
+        A dictionary where keys are archetype identifiers and values are pd.DataFrames
+        containing the data to plot. Each DataFrame should have a column for the feature ('Process')
+        and a score column for the archetype.
+    show : bool, default `True`
         Whether to show the plots immediately. If False, the plots are created but not displayed.
 
     Returns
@@ -1324,19 +1358,38 @@ def barplot_functional_enrichment(top_features: dict, show: bool = True):
     # Loop through archetypes without mutating caller DataFrames
     for key, raw_df in top_features.items():
         data = raw_df.copy()
+        if "Process" not in data.columns:
+            raise KeyError(f"Expected column 'Process' in enrichment DataFrame for archetype '{key}'.")
+
+        score_col: Any = None
         if key in data.columns:
             score_col = key
         elif str(key) in data.columns:
             score_col = str(key)
         elif f"act_{key}" in data.columns:
             score_col = f"act_{key}"
-        else:
+        elif isinstance(key, (int, np.integer)) and not isinstance(key, bool):
+            act_cols = [c for c in data.columns if isinstance(c, str) and c.startswith("act_")]
+            arch_cols = [
+                c
+                for c in data.columns
+                if c not in {"Process", "specificity"}
+                and not (isinstance(c, str) and (c.startswith("act_") or c.startswith("pval_")))
+            ]
+            idx_pos = int(key)
+            if 0 <= idx_pos < len(act_cols):
+                score_col = act_cols[idx_pos]
+            elif 0 <= idx_pos < len(arch_cols):
+                score_col = arch_cols[idx_pos]
+
+        if score_col is None:
             raise KeyError(
                 f"Could not locate enrichment score column for archetype '{key}' in columns {list(data.columns)}."
             )
 
         # Order column
-        data["Process"] = pd.Categorical(data["Process"], categories=data["Process"].tolist(), ordered=True)
+        proc_list = data["Process"].tolist()
+        data["Process"] = pd.Categorical(proc_list, categories=proc_list, ordered=True)
         data["_enrichment_score"] = pd.to_numeric(data[score_col], errors="raise")
 
         # Create plot
@@ -1369,27 +1422,34 @@ def barplot_functional_enrichment(top_features: dict, show: bool = True):
 
 def barplot_enrichment_comparison(specific_processes_arch: pd.DataFrame):
     """
-    Plots a grouped bar plot comparing enrichment scores across archetypes for a given set of features.
+    Plot a grouped bar plot comparing enrichment scores across archetypes for a given set of features.
 
     Parameters
     ----------
     specific_processes_arch : `pd.DataFrame`
-            Output from `extract_specific_processes`. Must contain a 'Process' column, a 'specificity' score,
-            and one column per archetype with enrichment values.
+        Output from `extract_specific_processes`. Must contain a 'Process' column, a 'specificity' score,
+        and one column per archetype with enrichment values.
 
     Returns
     -------
     plotnine.ggplot.ggplot
-        A grouped bar plot visualizing the enrichment scores for the specified features across archetypes."
+        A grouped bar plot visualizing the enrichment scores for the specified features across archetypes.
     """
+    missing_cols = {"Process", "specificity"} - set(specific_processes_arch.columns)
+    if missing_cols:
+        raise ValueError(f"`specific_processes_arch` is missing required columns: {sorted(missing_cols)}.")
+
     # Subset the DataFrame to include only the archetype score columns (excluding act_* and pval_* metadata)
-    process_order = specific_processes_arch.sort_values("specificity", ascending=False)["Process"].to_list()
+    process_order = specific_processes_arch.sort_values("specificity", ascending=False)["Process"].tolist()
     arch_columns = [
         col
         for col in specific_processes_arch.columns
         if col not in {"Process", "specificity"}
         and not (isinstance(col, str) and (col.startswith("act_") or col.startswith("pval_")))
     ]
+    if not arch_columns:
+        raise ValueError("`specific_processes_arch` must contain at least one archetype score column.")
+
     plot_df = specific_processes_arch.melt(
         id_vars=["Process"], value_vars=arch_columns, var_name="Archetype", value_name="Enrichment"
     )
@@ -1398,7 +1458,8 @@ def barplot_enrichment_comparison(specific_processes_arch: pd.DataFrame):
         categories=[str(c) for c in arch_columns],
         ordered=True,
     )
-    plot_df["Process"] = pd.Categorical(plot_df["Process"], categories=process_order, ordered=True)
+    plot_df["Process"] = pd.Categorical(plot_df["Process"].tolist(), categories=process_order, ordered=True)
+    plot_df["Enrichment"] = pd.to_numeric(plot_df["Enrichment"], errors="raise")
 
     plot = (
         pn.ggplot(plot_df, pn.aes(x="Process", y="Enrichment", fill="Archetype"))
@@ -1419,74 +1480,96 @@ def barplot_enrichment_comparison(specific_processes_arch: pd.DataFrame):
 
 def radarplot_meta_enrichment(meta_enrich: pd.DataFrame, color_map: None | dict = None):
     """
+    Generate radar plots showing metadata enrichment across archetypes.
+
     Parameters
     ----------
-    meta_enrich: `pd.DataFrame`
-        Output of meta_enrichment(), a pd.DataFrame containing the enrichment of meta categories (columns) for all archetypes (rows).
-    color_map: None | dict, default `None`
-        A dictionary mapping meta categories to colors. If None, a default color palette is used.
+    meta_enrich : `pd.DataFrame`
+        Output of `compute_meta_enrichment()`, a DataFrame containing the enrichment of metadata categories
+        (columns) across archetypes (rows).
+    color_map : None | dict, default `None`
+        A dictionary mapping metadata categories to colors. If None, a default color palette is used.
 
     Returns
     -------
-    plt.pyplot.Figure
-        Radar plots for all archetypes.
+    matplotlib.figure.Figure
+        Figure containing one polar radar subplot per metadata feature.
     """
-    # prepare data
-    meta_enrich = meta_enrich.T.reset_index().rename(columns={"index": "Meta_feature"})
+    if meta_enrich.shape[0] == 0 or meta_enrich.shape[1] == 0:
+        raise ValueError("`meta_enrich` must contain at least one archetype row and one metadata column.")
+    if not meta_enrich.index.is_unique:
+        raise ValueError("`meta_enrich.index` must contain unique archetype labels.")
+    if not meta_enrich.columns.is_unique:
+        raise ValueError("`meta_enrich.columns` must contain unique metadata category names.")
+
+    arch_labels = meta_enrich.index.tolist()
+    meta_features = meta_enrich.columns.tolist()
+    # Transpose to shape (n_meta_features, n_archetypes)
+    values_mtx = meta_enrich.to_numpy(dtype=float).T
+
     if not color_map:
-        categories = meta_enrich["Meta_feature"].unique()
-        sorted_categories = sorted(categories)
+        try:
+            sorted_categories = sorted(meta_features)
+        except TypeError:
+            sorted_categories = sorted(meta_features, key=str)
         colors = hue_pal()(len(sorted_categories))
         color_map = dict(zip(sorted_categories, colors, strict=False))
-    color_list = [color_map[feat] for feat in meta_enrich["Meta_feature"]]
-    numeric_meta_enrich = meta_enrich.drop(columns=["Meta_feature"]).astype(float)
+    color_list = [color_map[feat] for feat in meta_features]
 
-    # function to create a radar plot for a given row
-    def make_radar(row, title, color):
-        # set number of meta categories
-        categories = list(numeric_meta_enrich.columns)
-        N = len(categories)
+    archetype_label = [
+        f"A{c}" if isinstance(c, (int, np.integer)) and not isinstance(c, bool) else str(c) for c in arch_labels
+    ]
+    n_arch = len(arch_labels)
+    angles = [n / float(n_arch) * 2 * np.pi for n in range(n_arch)]
+    angles += angles[:1]
+    is_row_normalized = bool(np.all(values_mtx >= -1e-9) and np.allclose(values_mtx.sum(axis=0), 1.0))
 
-        # calculate angles for the radar plot
-        angles = [n / float(N) * 2 * np.pi for n in range(N)]
-        angles += angles[:1]
+    # Initialize figure
+    my_dpi = 96
+    fig = plt.figure(figsize=(1000 / my_dpi, 1000 / my_dpi), dpi=my_dpi)
+    n_rows_grid = int(np.ceil(len(meta_features) / 2))
 
-        # initialise the radar plot
-        ax = plt.subplot(int(np.ceil(len(meta_enrich) / 2)), 2, row + 1, polar=True)
+    # function to create a radar plot for a given metadata feature row
+    def make_radar(row: int, title: str, color: Any) -> None:
+        ax: Any = fig.add_subplot(n_rows_grid, 2, row + 1, polar=True)
 
         # put first axis on top:
         ax.set_theta_offset(np.pi / 2)
         ax.set_theta_direction(-1)
 
         # axis labels
-        archetype_label = [f"A{i}" for i in range(len(categories))]
-        plt.xticks(angles[:-1], archetype_label, color="grey", size=8)
+        ax.set_xticks(angles[:-1])
+        ax.set_xticklabels(archetype_label, color="grey", size=8)
 
         # values for this radar
-        values = numeric_meta_enrich.loc[row].values.flatten().tolist()
+        values = values_mtx[row].tolist()
         values += values[:1]
 
         # y-axis handling
-        if np.allclose(numeric_meta_enrich.sum(axis=0), 1):
+        if is_row_normalized:
             ax.set_ylim(0, 1)
             ax.set_yticks([0, 0.25, 0.5, 0.75, 1])
             ax.set_yticklabels(["0", "0.25", "0.50", "0.75", "1.0"], color="grey", size=7)
         else:
+            raw_ymin = min(0.0, min(values))
             raw_ymax = max(values)
+            if raw_ymax <= raw_ymin:
+                raw_ymax = raw_ymin + 1.0
             locator = ticker.MaxNLocator(4)
-            yticks = locator.tick_values(0, raw_ymax)
-            ymax = yticks[-1]
+            yticks = locator.tick_values(raw_ymin, raw_ymax)
+            ymin, ymax = float(yticks[0]), float(yticks[-1])
+            span = abs(ymax - ymin)
 
-            if ymax < 0.1:
+            if span < 0.1:
                 ytick_labels = [f"{y:.2e}" for y in yticks]
-            elif ymax < 1:
+            elif span < 1:
                 ytick_labels = [f"{y:.2f}" for y in yticks]
-            elif ymax < 10:
+            elif span < 10:
                 ytick_labels = [f"{y:.1f}" for y in yticks]
             else:
-                ytick_labels = [f"{int(y)}" for y in yticks]
+                ytick_labels = [f"{int(round(y))}" for y in yticks]
 
-            ax.set_ylim(0, ymax)
+            ax.set_ylim(ymin, ymax)
             ax.set_yticks(yticks)
             ax.set_yticklabels(ytick_labels, color="grey", size=7)
 
@@ -1497,17 +1580,13 @@ def radarplot_meta_enrichment(meta_enrich: pd.DataFrame, color_map: None | dict 
         ax.fill(angles, values, color=color, alpha=0.4)
 
         # Add title
-        plt.title(title, size=11, color=color, y=1.065)
-
-    # Initialize figure
-    my_dpi = 96
-    fig = plt.figure(figsize=(1000 / my_dpi, 1000 / my_dpi), dpi=my_dpi)
+        ax.set_title(title, size=11, color=color, y=1.065)
 
     # Generate plots
-    for row, color in zip(range(len(meta_enrich.index)), color_list, strict=False):
+    for row, color in enumerate(color_list):
         make_radar(
             row=row,
-            title=f"Feature: {meta_enrich['Meta_feature'][row]}",
+            title=f"Feature: {meta_features[row]}",
             color=color,
         )
 
@@ -1515,25 +1594,68 @@ def radarplot_meta_enrichment(meta_enrich: pd.DataFrame, color_map: None | dict 
     return fig
 
 
-def plot_top_genes(archetype_expression, arch_idx, top_n=20):
-    """TODO"""
-    archetype_expression_long = archetype_expression.reset_index(names="archetype").melt(
-        id_vars="archetype", var_name="feature", value_name="expression"
-    )
-    top_features = (
-        archetype_expression_long.loc[archetype_expression_long["archetype"] == arch_idx, :]
-        .sort_values("expression")
-        .tail(top_n)
-        .loc[:, "feature"]
-        .tolist()
-    )
-    plot_df = archetype_expression_long.loc[archetype_expression_long["feature"].isin(top_features), :].copy()
+def plot_top_genes(
+    archetype_expression: pd.DataFrame,
+    arch_idx: Any,
+    top_n: int = 20,
+) -> pn.ggplot:
+    """
+    Plot the highest-expressed features of a target archetype compared across all archetypes.
 
-    feature_order = plot_df.loc[plot_df["archetype"] == arch_idx].sort_values("expression")["feature"].tolist()
-    archetype_order = list(range(len(plot_df["archetype"].unique())))
+    Parameters
+    ----------
+    archetype_expression : pd.DataFrame
+        DataFrame of shape ``(n_archetypes, n_features)`` containing weighted feature expression
+        profiles with archetypes as rows and features (e.g. genes) as columns, as returned by
+        :func:`~partipy.compute_archetype_expression`.
+    arch_idx : int | str
+        Row label in ``archetype_expression.index`` identifying the target archetype whose top
+        ``top_n`` features are selected and ordered.
+    top_n : int, default ``20``
+        Number of top features to display. Must be an integer ``>= 1``.
 
-    plot_df["archetype"] = pd.Categorical(plot_df["archetype"], categories=archetype_order)
-    plot_df["feature"] = pd.Categorical(plot_df["feature"], categories=feature_order)
+    Returns
+    -------
+    pn.ggplot
+        A horizontal grouped bar plot comparing expression of the top features across archetypes.
+    """
+    if isinstance(top_n, bool) or not isinstance(top_n, (int, np.integer)) or int(top_n) < 1:
+        raise ValueError("`top_n` must be an integer >= 1.")
+    if archetype_expression.shape[0] == 0 or archetype_expression.shape[1] == 0:
+        raise ValueError("`archetype_expression` must contain at least one archetype row and one feature column.")
+    if not archetype_expression.index.is_unique:
+        raise ValueError("`archetype_expression.index` must contain unique archetype labels.")
+    if not archetype_expression.columns.is_unique:
+        raise ValueError("`archetype_expression.columns` must contain unique feature names.")
+    if isinstance(arch_idx, bool) or arch_idx not in archetype_expression.index:
+        raise ValueError(
+            f"`arch_idx` ({arch_idx!r}) not found in `archetype_expression.index` "
+            f"({archetype_expression.index.tolist()})."
+        )
+
+    target_series = pd.to_numeric(archetype_expression.loc[arch_idx], errors="raise")
+    top_series = target_series.sort_values(kind="mergesort").tail(int(top_n))
+    feature_order = top_series.index.tolist()
+    archetype_order = archetype_expression.index.tolist()
+
+    sub_expr = archetype_expression.loc[:, feature_order].to_numpy(dtype=float)
+    n_arch = len(archetype_order)
+    n_feat = len(feature_order)
+    plot_df = pd.DataFrame(
+        {
+            "archetype": pd.Categorical(
+                [archetype_order[i] for _ in range(n_feat) for i in range(n_arch)],
+                categories=archetype_order,
+                ordered=True,
+            ),
+            "feature": pd.Categorical(
+                [feature_order[j] for j in range(n_feat) for _ in range(n_arch)],
+                categories=feature_order,
+                ordered=True,
+            ),
+            "expression": sub_expr.T.ravel(),
+        }
+    )
 
     p = (
         pn.ggplot(plot_df)
