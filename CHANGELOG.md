@@ -10,6 +10,35 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+## 0.3.2
+
+### Added
+- PEP 561 `partipy/py.typed` marker, explicit `__all__` in `partipy/__init__.py`, and root developer/coding-agent invariant guides (`AGENTS.md` and `CLAUDE.md`).
+- Polite shared-workstation parallelism (`n_jobs: int | None = None`) across `compute_archetypes`, `compute_selection_metrics`, `compute_bootstrap_variance`, `t_ratio_significance`, and `compute_shuffled_pca`: `None` caps default worker pools at `min(avail_cpus, 4, n_tasks)` while honoring `PARTIPY_N_JOBS`, `SLURM_CPUS_PER_TASK`, and `os.sched_getaffinity(0)`; `-1` uses all available cores; negative values `n_jobs < -1` follow `joblib`'s `max(1, avail_cpus + 1 + n_jobs)` convention; and `0`, booleans, or non-integers raise `ValueError`.
+
+### Changed
+- **Performance (Per-row curvature-preconditioned PCHA `A` solver)**:
+  - Replaced the matrix-wide shared-step-size PCHA `A` update with a unified per-row register-resident `float64` solver using local-plus-nearest-edge inverse-curvature preconditioning, exact Cauchy step seeding, strictly row-local residual early stopping, and 256-row parallel chunks (`N >= 8192`), accelerating PCHA `AA.fit` by 1.4×–2.4× and `AA.transform` by 1.4×–3.4× over `v0.3.1` while eliminating batch cross-talk across mixed normal/outlier rows.
+- **Performance (Parallel quantile gene enrichment & zero-copy shuffled PCA)**:
+  - Parallelized `compute_quantile_based_gene_enrichment` dense and CSC `@njit` kernels over cyclic 64-gene `prange` chunks with L2-resident buffers and two-stage size/thread gating (2.5×–2.9× faster at 4 threads with bit-identical outputs).
+  - Accelerated `compute_shuffled_pca` (2.6×–21.6× faster) via a SplitMix64 + Lemire divisionless Fisher–Yates `@njit` column-permutation kernel and zero-copy `ThreadPoolExecutor` execution with 1-thread worker BLAS (avoiding `loky` matrix pickling and dual-OpenBLAS spin contention on Linux wheels).
+- **Reproducibility & user-visible behavioral notes** (outputs for a fixed `seed` may differ slightly from `v0.3.0`/`v0.3.1` at equivalent fit quality):
+  - `compute_bootstrap_variance` now spawns independent per-replicate RNG streams via `np.random.SeedSequence([n_archetypes, seed_u64]).spawn(n_bootstrap)` so each replicate draws both an independent resample and a distinct solver initialization seed, and cached results for a given `K` are invariant to other `K` values in `n_archetypes_list`.
+  - `compute_shuffled_pca` uses the new SplitMix64/Lemire column-permutation generator (producing uniform, column-independent permutations with different draws for a given `seed` than `v0.3.1`).
+  - `AA.transform` initializes iterative solvers from the deterministic simplex barycenter `1 / K` rather than batch-position-dependent random Dirichlet draws, making `transform` row-order and slice invariant.
+  - `AA.fit` refreshes `self.A` against the final post-`B` archetypes `self.Z` before returning, and post-coreset full-data `A` projection now dispatches to the configured solver (`active_set`, `frank_wolfe`, or `projected_gradients`, with at least `200` inner iterations for iterative solvers).
+  - `extract_enriched_processes` and `extract_specific_processes` now key returned dictionaries by `est.index` archetype labels (preserving `0..K-1` integer keys when `est.index` is default `RangeIndex(K)`).
+  - Users running concurrent `AA.fit` calls directly inside a custom Python `ThreadPoolExecutor` or `joblib` `"threading"` backend on OpenBLAS should set `OPENBLAS_NUM_THREADS=1` before starting Python (ParTIpy's built-in parallel functions use process-based `loky` or pre-capped worker BLAS automatically).
+- **Packaging & CI**:
+  - Declared all eager runtime imports (`anndata`, `docrep`, `mizani`, `scikit-learn`, `statsmodels`) in `pyproject.toml`, deferred optional `pybiomart` import inside `load_fibroblast_data()`, fixed `project.urls.Changelog`, gated Linux-only `PyQt5`/`pytest-qt` test extras, and expanded CI to Python `3.10` and `3.12` (including `macos-latest` on `main`, scheduled, and manual runs).
+
+### Fixed
+- Fixed macOS `import partipy` before `import torch` crashing or hanging PyTorch in environments with separate `libomp.dylib` runtimes by setting `numba.config.THREADING_LAYER_PRIORITY = ["tbb", "workqueue", "omp"]` without eagerly starting Numba's OpenMP runtime at import time (also preserving post-import `numba.config.THREADING_LAYER` overrides).
+- Fixed `frank_wolfe`, `active_set`, and `projected_gradients` `A` updates stopping prematurely when *all* `K` archetypes lie simultaneously at `10^3×–10^6×` the bulk cell spread by bounding per-row stopping tolerances with each row's own reconstruction residual `||x_n - Z^T a_n||_2^2`, and scaled `active_set` `B`-step KKT tolerances and `float32` pricing thresholds by outlier-immune bulk cell spread.
+- Fixed `optim="regularized_nnls"` raising `RuntimeError` (SciPy 1.13–1.14) or returning suboptimal weights (SciPy 1.15) on Python 3.10 by verifying per-column NNLS KKT conditions and falling back to `scipy.optimize.lsq_linear(..., method="bvls")`.
+- Fixed `compute_archetype_weights` underflowing to `0/0 = NaN` on distant cells or small `length_scale` values via two-stage `float64` log-sum-exp normalization, added `length_scale` validation and zero-spread handling, and hardened sparse/view handling in `compute_archetype_expression`.
+- Fixed `AA` upfront input validation (`n_archetypes >= 2`, 2D `X`, `n_samples >= n_archetypes`, `n_features >= 1`, finite `X` and `Z` in `fit` and `transform`, and 0-row `transform` batches), `pd.DataFrame` `adata.obsm` slicing across `paretoti`, `enrichment`, and `plotting`, non-native/half-precision float casting (`float16`, `longdouble`, big-endian floats) in `compute_shuffled_pca`, and non-`0..K-1` / `K = 1` / empty-table archetype index handling across `enrichment` and `plotting` (plus a complete NumPy-style docstring for `plot_top_genes`).
+
 ## 0.3.1
 
 ### Changed
