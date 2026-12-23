@@ -6,7 +6,8 @@ from numba import jit, prange
 from partipy._threading import _can_use_numba_parallel
 
 from .stats import (
-    _center_XZ_stats_for_simplex_A,
+    _bulk_spread_sq,
+    _center_XZ_stats_with_row_norms,
     _compute_B_sufficient_stats_f64,
     _compute_fw_bulk_edge_scale,
 )
@@ -91,7 +92,9 @@ def _active_set_A_solve_chunk(
     start_n: int,
     end_n: int,
     A_out: np.ndarray,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> None:
+    rn_arr = np.full(end_n, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
     k_dim = XZT64.shape[1]
     active = np.empty(k_dim, dtype=np.int64)
     in_active = np.zeros(k_dim, dtype=np.uint8)
@@ -168,7 +171,15 @@ def _active_set_A_solve_chunk(
                     if fv < f_vertex:
                         f_vertex = fv
                 gap0 = dot_ag0 - g_min0
-                tol0 = 5e-6 * min(warm_tol_scale, f_vertex - 0.5 * (dot_ag0 - dot_ac0))
+                q_norm0 = dot_ag0 - dot_ac0
+                tol_scale0 = min(warm_tol_scale, f_vertex - 0.5 * q_norm0)
+                xn_sq = rn_arr[n]
+                if xn_sq < 1e300:
+                    xn_norm = xn_sq * inv_q_scale
+                    r_half0 = 0.5 * max(xn_norm + q_norm0, 1e-14 * (xn_norm + q_norm_max))
+                    if r_half0 < tol_scale0:
+                        tol_scale0 = r_half0
+                tol0 = 5e-6 * tol_scale0
                 if gap0 <= max(tol0, 1e-15 * q_norm_max):
                     for j in range(k_dim):
                         A_out[n, j] = A_init[n, j]
@@ -373,7 +384,12 @@ def _active_set_A_solve_chunk(
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_active_set_serial_jit(
-    XZT64: np.ndarray, Q64: np.ndarray, A_init: np.ndarray, use_warm_start: bool, max_steps: int
+    XZT64: np.ndarray,
+    Q64: np.ndarray,
+    A_init: np.ndarray,
+    use_warm_start: bool,
+    max_steps: int,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> np.ndarray:
     """Serial active-set A solver (isolated Numba disk cache entry from parallel variant)."""
     n_samples, k_dim = XZT64.shape
@@ -388,18 +404,26 @@ def _compute_A_active_set_serial_jit(
         return A_out
     inv_q_scale = 1.0 / q_scale
     Q_norm = Q64 * inv_q_scale
+    rn_arr = np.full(n_samples, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
     chunk_size = 256
     n_chunks = (n_samples + chunk_size - 1) // chunk_size
     for chunk_idx in range(n_chunks):
         start_n = chunk_idx * chunk_size
         end_n = min(start_n + chunk_size, n_samples)
-        _active_set_A_solve_chunk(XZT64, Q_norm, inv_q_scale, A_init, use_warm_start, max_steps, start_n, end_n, A_out)
+        _active_set_A_solve_chunk(
+            XZT64, Q_norm, inv_q_scale, A_init, use_warm_start, max_steps, start_n, end_n, A_out, rn_arr
+        )
     return A_out
 
 
 @jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_active_set_jit(
-    XZT64: np.ndarray, Q64: np.ndarray, A_init: np.ndarray, use_warm_start: bool, max_steps: int
+    XZT64: np.ndarray,
+    Q64: np.ndarray,
+    A_init: np.ndarray,
+    use_warm_start: bool,
+    max_steps: int,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> np.ndarray:
     """Parallel active-set A solver over 256-row chunks (isolated Numba disk cache entry)."""
     n_samples, k_dim = XZT64.shape
@@ -414,12 +438,15 @@ def _compute_A_active_set_jit(
         return A_out
     inv_q_scale = 1.0 / q_scale
     Q_norm = Q64 * inv_q_scale
+    rn_arr = np.full(n_samples, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
     chunk_size = 256
     n_chunks = (n_samples + chunk_size - 1) // chunk_size
     for chunk_idx in prange(n_chunks):
         start_n = chunk_idx * chunk_size
         end_n = min(start_n + chunk_size, n_samples)
-        _active_set_A_solve_chunk(XZT64, Q_norm, inv_q_scale, A_init, use_warm_start, max_steps, start_n, end_n, A_out)
+        _active_set_A_solve_chunk(
+            XZT64, Q_norm, inv_q_scale, A_init, use_warm_start, max_steps, start_n, end_n, A_out, rn_arr
+        )
     return A_out
 
 
@@ -434,7 +461,7 @@ def _compute_A_active_set(
 ) -> np.ndarray:
     """Update A on the unit simplex via Chen, Mairal & Harchaoui (CVPR 2014) active-set QP."""
     del line_search_max_iter, rel_tol_ls, rel_tol_conv
-    XZT64, Q64, _ = _center_XZ_stats_for_simplex_A(X, Z)
+    XZT64, Q64, _, xc_norms_sq = _center_XZ_stats_with_row_norms(X, Z)
     k_dim = Q64.shape[0]
     max_steps = max(int(derivative_max_iter), 4 * k_dim + 8)
     kernel = (
@@ -444,9 +471,11 @@ def _compute_A_active_set(
     )
     if A is None:
         A_dummy = np.empty((1, k_dim), dtype=np.float32)
-        return kernel(XZT64=XZT64, Q64=Q64, A_init=A_dummy, use_warm_start=False, max_steps=max_steps)
+        return kernel(
+            XZT64=XZT64, Q64=Q64, A_init=A_dummy, use_warm_start=False, max_steps=max_steps, xc_norms_sq=xc_norms_sq
+        )
     A_c = np.ascontiguousarray(A, dtype=np.float32)
-    return kernel(XZT64=XZT64, Q64=Q64, A_init=A_c, use_warm_start=True, max_steps=max_steps)
+    return kernel(XZT64=XZT64, Q64=Q64, A_init=A_c, use_warm_start=True, max_steps=max_steps, xc_norms_sq=xc_norms_sq)
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
@@ -585,6 +614,7 @@ def _project_point_onto_conv_X_active_set(
     act_len_in: int,
     max_support: int,
     in_work_scratch: np.ndarray,
+    bulk_sq: float = np.inf,
 ) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray]:
     """Two-level exact convex-hull projection onto conv(X_raw - x_mean64) without storing an N x D float64 dictionary."""
     n_samples, d_dim = X_raw.shape
@@ -594,7 +624,8 @@ def _project_point_onto_conv_X_active_set(
     for d in range(d_dim):
         t_norm_sq += target_c64[d] * target_c64[d]
     kkt_scale = max(1.0, np.sqrt(t_norm_sq * inv_x_scale))
-    kkt_tol = 1e-9 * kkt_scale
+    bulk_ratio = 1.0 if not (bulk_sq < x_scale) else max(bulk_sq * inv_x_scale, 0.0)
+    kkt_tol = max(1e-9 * bulk_ratio, 1e-15) * kkt_scale
 
     # Initial compact working set (fits in L1/L2 cache); dynamically expanded on demand if many clustered cells violate KKT
     max_work = min(n_samples, max_support + 384)
@@ -967,6 +998,7 @@ def _compute_B_active_set_jit(
     B: np.ndarray,
     alpha_vec: np.ndarray,
     n_sweeps: int,
+    bulk_sq: float = np.inf,
 ) -> np.ndarray:
     """Cyclic Gauss-Seidel convex-hull projection update for B with zero N x D float64 dictionary allocation."""
     n_samples, d_dim = X_raw.shape
@@ -997,8 +1029,12 @@ def _compute_B_active_set_jit(
             max_diag_ata = AT_A64[k, k]
     diag_tol = max(1e-12 * max_diag_ata, 1e-300)
     max_support = min(n_samples, max(3 * d_dim + 8, 32))
-    use_f32_pricing = (1e-20 <= x_scale <= 1e20) and (max_raw_norm_sq <= 4096.0 * x_scale)
+    eff_ref_sq = x_scale if not (bulk_sq < x_scale and bulk_sq > 0.0) else bulk_sq
+    use_f32_pricing = (1e-20 <= x_scale <= 1e20) and (max_raw_norm_sq <= 1024.0 * eff_ref_sq)
     max_raw_norm = np.sqrt(max_raw_norm_sq)
+    bulk_ratio = 1.0 if not (bulk_sq < x_scale) else max(bulk_sq / x_scale, 0.0)
+    kkt_base = max(1e-9 * bulk_ratio, 1e-15)
+    active_spread_floor = max(2e-7 * bulk_ratio, 1e-15)
 
     act_idx = np.zeros((k_dim, max_support), dtype=np.int64)
     act_w = np.zeros((k_dim, max_support), dtype=np.float64)
@@ -1067,7 +1103,7 @@ def _compute_B_active_set_jit(
                     Diff_all64[d, k] = dz
                     diff_sq_k += dz * dz
                 kkt_scale_k = max(1.0, np.sqrt(t_sq * inv_x_scale))
-                kkt_k = 1e-9 * kkt_scale_k
+                kkt_k = kkt_base * kkt_scale_k
                 ln = act_len[k]
                 g_min_a = 1e300
                 g_max_a = -1e300
@@ -1083,7 +1119,7 @@ def _compute_B_active_set_jit(
                     if gr > g_max_a:
                         g_max_a = gr
                 mu_k /= np.float64(ln)
-                if (g_max_a - g_min_a) <= 2.0 * max(2e-7, kkt_k):
+                if (g_max_a - g_min_a) <= 2.0 * max(active_spread_floor, kkt_k):
                     can_check_skip[k] = 1
                     any_to_check = True
                     thresh64[k] = mu_k - kkt_k
@@ -1185,6 +1221,7 @@ def _compute_B_active_set_jit(
                 int(act_len[k]),
                 max_support,
                 in_work_scratch,
+                bulk_sq,
             )
 
             obj_new = 0.0
@@ -1246,6 +1283,7 @@ def _compute_B_active_set(
     else:
         alpha_c = np.ascontiguousarray(alpha, dtype=np.float32)
     n_sweeps = 2 if B_c.shape[0] > 1 else 1
+    bulk_sq = _bulk_spread_sq(X_raw)
     return _compute_B_active_set_jit(
         X_raw=X_raw,
         x_mean64=x_mean64,
@@ -1257,4 +1295,5 @@ def _compute_B_active_set(
         B=B_c,
         alpha_vec=alpha_c,
         n_sweeps=n_sweeps,
+        bulk_sq=bulk_sq,
     )

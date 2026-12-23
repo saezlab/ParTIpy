@@ -1,9 +1,32 @@
 """Regularized nonnegative least-squares solver (Cutler & Breiman, Technometrics 1994)."""
 
 import numpy as np
-from scipy.optimize import nnls
+from scipy.optimize import lsq_linear, nnls
 
 from partipy.schema import LAMBDA
+
+
+def _solve_nnls_checked(M: np.ndarray, b: np.ndarray, maxiter: int) -> np.ndarray:
+    """Solve min_{x >= 0} ||M x - b||_2 with KKT verification and BVLS fallback for SciPy < 1.16 nnls defects."""
+    sol: np.ndarray | None = None
+    try:
+        cand = nnls(A=M, b=b, maxiter=maxiter)[0]
+        if np.all(np.isfinite(cand)) and float(np.min(cand)) >= 0.0:
+            r = b - M @ cand
+            w = M.T @ r
+            abs_M_T = np.abs(M).T
+            kkt_tol_vec = 1e-8 * (abs_M_T @ np.abs(r)) + 1e-12 * (abs_M_T @ np.abs(b)) + 1e-300
+            active = cand > 0.0
+            dual_ok = bool(np.all(w <= kkt_tol_vec))
+            compl_ok = (not bool(np.any(active))) or bool(np.all(np.abs(w[active]) <= kkt_tol_vec[active]))
+            if dual_ok and compl_ok:
+                sol = cand
+    except RuntimeError:
+        sol = None
+    if sol is None:
+        res = lsq_linear(M, b, bounds=(0.0, np.inf), method="bvls", tol=1e-12, max_iter=max(maxiter * 4, 200))
+        sol = np.maximum(np.asarray(res.x, dtype=np.float64), 0.0)
+    return sol
 
 
 def _compute_A_regularized_nnls(
@@ -39,7 +62,7 @@ def _compute_A_regularized_nnls(
         Zt_pad[n_feat, :] = lam_n
         b_pad[:n_feat] = X64[n]
         b_pad[n_feat] = lam_n
-        sol = nnls(A=Zt_pad, b=b_pad, maxiter=max_nnls_iter)[0]
+        sol = _solve_nnls_checked(M=Zt_pad, b=b_pad, maxiter=max_nnls_iter)
         rsum = float(sol.sum())
         if rsum > 0.0:
             A_out[n, :] = sol / rsum
@@ -95,7 +118,7 @@ def _compute_B_regularized_nnls(
         Xt_pad[n_feat, :] = lam_k
         b_pad[:n_feat] = zk_c
         b_pad[n_feat] = lam_k
-        sol = nnls(A=Xt_pad, b=b_pad, maxiter=max_nnls_iter)[0]
+        sol = _solve_nnls_checked(M=Xt_pad, b=b_pad, maxiter=max_nnls_iter)
         rsum = float(sol.sum())
         if rsum > 0.0:
             B_out[k, :] = sol / rsum

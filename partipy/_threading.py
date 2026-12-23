@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import numbers
 import os
 import sys
 import threading
@@ -47,23 +48,14 @@ if hasattr(os, "register_at_fork"):
 
 def _init_macos_numba_threading_layer() -> None:
     """Prevent macOS dual-libomp SIGSEGV when PyTorch's wheel-bundled libomp.dylib coexists with Numba."""
-    global _THREADING_LAYER_INITIALIZED
     if sys.platform != "darwin" or _probe_numba_layer() is not None:
         return
-    cfg_layer = str(getattr(numba.config, "THREADING_LAYER", "default"))
-    if cfg_layer not in ("default", "threadsafe"):
+    if os.environ.get("NUMBA_THREADING_LAYER_PRIORITY", "").strip():
         return
-    if "torch" in sys.modules:
-        has_torch_bundled_omp = any(
-            "/torch/" in str(getattr(lib_ctl, "filepath", "")).replace("\\", "/")
-            for lib_ctl in ThreadpoolController().lib_controllers
-            if getattr(lib_ctl, "user_api", None) == "openmp"
-        )
-        if has_torch_bundled_omp:
-            numba.config.THREADING_LAYER_PRIORITY = ["tbb", "workqueue", "omp"]
-            return
-    numba.get_num_threads()
-    _THREADING_LAYER_INITIALIZED = True
+    cfg_layer = str(getattr(numba.config, "THREADING_LAYER", "default"))
+    if cfg_layer != "default":
+        return
+    numba.config.THREADING_LAYER_PRIORITY = ["tbb", "workqueue", "omp"]  # type: ignore[attr-defined]
 
 
 _init_macos_numba_threading_layer()
@@ -160,3 +152,59 @@ def _capped_threadpool_limits(max_threads: int) -> Iterator[None]:
             _TLS.controlled = []
             _TLS.ext_min = None
             _TLS.saved_nb = None
+
+
+def _available_cpu_count() -> int:
+    """Return scheduler- and affinity-aware available logical CPU count (>= 1)."""
+    if hasattr(os, "sched_getaffinity"):
+        try:
+            avail = len(os.sched_getaffinity(0))
+        except OSError:
+            avail = os.cpu_count() or 1
+    else:
+        avail = os.cpu_count() or 1
+    slurm_raw = os.environ.get("SLURM_CPUS_PER_TASK", "").strip()
+    if slurm_raw:
+        try:
+            slurm_cpus = int(slurm_raw)
+            if slurm_cpus >= 1:
+                avail = min(avail, slurm_cpus)
+        except ValueError:
+            pass
+    return max(int(avail), 1)
+
+
+def _resolve_n_jobs(n_jobs: int | None, n_tasks: int, *, default_cap: int = 4) -> int:
+    """Resolve ``n_jobs`` into a polite, task-bounded worker count in ``[1, max(n_tasks, 1)]``.
+
+    - ``n_jobs=None``: respects ``PARTIPY_N_JOBS`` if set, else caps automatic parallelism at
+      ``default_cap`` (4) to avoid flooding shared multi-user workstations with worker processes.
+    - ``n_jobs=-1``: explicit opt-in to use all affinity/scheduler-available CPUs (bounded by ``n_tasks``).
+    - ``n_jobs<-1``: joblib convention ``max(1, avail_cpus + 1 + n_jobs)`` (e.g. ``-2`` uses all CPUs except one).
+    - ``n_jobs>=1``: uses ``min(n_jobs, n_tasks)`` workers.
+    """
+    avail = _available_cpu_count()
+    bound = max(int(n_tasks), 1)
+
+    effective_spec: int
+    if n_jobs is None:
+        env_raw = os.environ.get("PARTIPY_N_JOBS", "").strip()
+        if env_raw:
+            try:
+                env_val = int(env_raw)
+            except ValueError as err:
+                raise ValueError(f"Invalid PARTIPY_N_JOBS={env_raw!r}; expected non-zero integer.") from err
+            if env_val == 0:
+                raise ValueError(f"Invalid PARTIPY_N_JOBS={env_raw!r}; expected non-zero integer.")
+            effective_spec = max(1, avail + 1 + env_val) if env_val < 0 else min(env_val, avail)
+        else:
+            effective_spec = min(avail, max(int(default_cap), 1))
+    else:
+        if isinstance(n_jobs, bool) or not isinstance(n_jobs, numbers.Integral):
+            raise ValueError(f"`n_jobs` must be None or a non-zero integer, got {n_jobs!r}.")
+        n_jobs_int = int(n_jobs)
+        if n_jobs_int == 0:
+            raise ValueError("`n_jobs` must be None or a non-zero integer, got 0.")
+        effective_spec = max(1, avail + 1 + n_jobs_int) if n_jobs_int < 0 else n_jobs_int
+
+    return max(1, min(effective_spec, bound))

@@ -142,7 +142,10 @@ class AA:
     ):
         normalized_optim = canonicalize_optim(optim)
 
-        self.n_archetypes = n_archetypes
+        if isinstance(n_archetypes, bool) or not isinstance(n_archetypes, int | np.integer) or int(n_archetypes) < 2:
+            raise ValueError(f"n_archetypes must be an integer >= 2, got {n_archetypes!r}.")
+
+        self.n_archetypes = int(n_archetypes)
         self.init = init
         self.optim = normalized_optim
         self.weight = weight
@@ -214,9 +217,18 @@ class AA:
         self : AA
             The instance of the AA class, with computed archetypes and RSS stored as attributes.
         """
-        max_blas_threads = 4 if (X.shape[0] >= 8192 or (X.shape[0] * X.shape[1]) >= 200_000) else 2
+        X_in_arr = np.asarray(X)
+        if X_in_arr.ndim != 2:
+            raise ValueError(
+                f"Expected 2D input matrix X with shape (n_samples, n_features), got shape {X_in_arr.shape}."
+            )
+        if X_in_arr.shape[1] < 1:
+            raise ValueError("Input X must have at least 1 feature (n_features >= 1).")
+        if X_in_arr.shape[0] < self.n_archetypes:
+            raise ValueError(f"n_samples ({X_in_arr.shape[0]}) must be >= n_archetypes ({self.n_archetypes}).")
+        max_blas_threads = 4 if (X_in_arr.shape[0] >= 8192 or (X_in_arr.shape[0] * X_in_arr.shape[1]) >= 200_000) else 2
         with _capped_threadpool_limits(max_blas_threads):
-            return self._fit_impl(X)
+            return self._fit_impl(X_in_arr)
 
     def _fit_impl(self, X: np.ndarray):
         self.n_samples, self.n_features = X.shape
@@ -260,6 +272,8 @@ class AA:
         X_in_arr = np.asarray(X)
         out_dtype = np.float32 if X_in_arr.dtype == np.float32 else np.float64
         X64_raw = np.asarray(X_in_arr, dtype=np.float64)
+        if not bool(np.isfinite(X64_raw).all()):
+            raise ValueError("Input X contains NaN or Inf values.")
         X64_work = X64_raw.copy()
         self.RSS_trace = np.zeros(self.max_iter, dtype=np.float32)
 
@@ -596,28 +610,40 @@ class AA:
             print(message)
 
         if self.coreset_algorithm:
+            Z_f32 = _matmul_BX_f32(B, X, alpha=alpha if self.use_delta else None)
             B_full = np.zeros((self.n_archetypes, self.n_samples), dtype=np.float32)
-            for B_col_idx, coreset_idx in enumerate(coreset_indices):
-                B_full[:, coreset_idx] += B[:, B_col_idx]
+            np.add.at(B_full.T, coreset_indices, B.T)
             B = B_full
-            if self.use_delta:
-                Z = _matmul_fork_safe(alpha[:, None] * B, X_raw)
-            else:
-                Z = _matmul_fork_safe(B, X_raw)
+            Z = Z_f32
             A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
             if self.optim == "active_set":
                 A = _compute_A_active_set(
-                    X=X_raw.astype(np.float32),
-                    Z=Z.astype(np.float32),
-                    A=A.astype(np.float32),
+                    X=X_raw,
+                    Z=Z_f32,
+                    A=A,
+                    **self.optim_kwargs,
+                )
+            elif self.optim == "frank_wolfe":
+                fw_kwargs = dict(self.optim_kwargs)
+                fw_kwargs["derivative_max_iter"] = max(int(fw_kwargs.get("derivative_max_iter", 200)), 200)
+                A = _compute_A_frank_wolfe(
+                    X=X_raw,
+                    Z=Z_f32,
+                    A=A,
+                    **fw_kwargs,
                 )
             else:
+                pg_kwargs = dict(self.optim_kwargs)
+                pg_kwargs["derivative_max_iter"] = max(int(pg_kwargs.get("derivative_max_iter", 200)), 200)
                 A = _compute_A_projected_gradients(
-                    X=X_raw.astype(np.float32),
-                    Z=Z.astype(np.float32),
-                    A=A.astype(np.float32),
-                    derivative_max_iter=200,  # put this sufficiently high
+                    X=X_raw,
+                    Z=Z_f32,
+                    A=A,
+                    **pg_kwargs,
                 )
+        elif (not self.weight) and self.max_iter > 0:
+            # Refresh A against the final post-B archetypes Z so returned A and Z are mutually consistent
+            A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
 
         # Finalize robust convex projections A and weights W when max_iter == 0
         if self.weight and self.max_iter == 0:
@@ -688,6 +714,12 @@ class AA:
             raise ValueError(
                 f"Expected 2D input X with {Z64.shape[1]} features matching fitted archetypes, got shape {X64.shape}."
             )
+        if not bool(np.isfinite(X64).all()):
+            raise ValueError("Input X contains NaN or Inf values.")
+        if not bool(np.isfinite(Z64).all()):
+            raise ValueError("Fitted archetypes Z contain NaN or Inf values.")
+        if X64.shape[0] == 0:
+            return np.empty((0, self.n_archetypes), dtype=np.float32)
         # Center and scale relative to Z in float64 before float32 solver dispatch for translation/scale invariance
         z_mean = Z64.mean(axis=0, keepdims=True)
         Z_centered = Z64 - z_mean
@@ -722,7 +754,7 @@ class AA:
 
     def _transform_dispatch(self, X_arr: np.ndarray, Z_arr: np.ndarray) -> np.ndarray:
         n_query = X_arr.shape[0]
-        A = _init_A(n_samples=n_query, n_archetypes=self.n_archetypes, seed=self.seed)
+        A = np.full((n_query, self.n_archetypes), 1.0 / float(self.n_archetypes), dtype=np.float32)
         if self.optim == "regularized_nnls":
             return _compute_A_regularized_nnls(X=X_arr, Z=Z_arr, A=A)
         elif self.optim == "projected_gradients":

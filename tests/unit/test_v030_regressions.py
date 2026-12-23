@@ -752,7 +752,9 @@ def test_pr42_codex_review_regressions() -> None:
     p_vals = []
     for s_factor in (0.125, 8.0):
         X_s = X_perm_base * s_factor
-        ad_s = anndata.AnnData(X=X_s, obsm={"first": X_s.copy(), "second": X_s * 0.1})
+        ad_s = anndata.AnnData(X=X_s)
+        ad_s.obsm["first"] = X_s.copy()
+        ad_s.obsm["second"] = X_s * 0.1
         pt.set_obsm(ad_s, "first", 2)
         sel_df = pt.compute_selection_metrics(
             ad_s, n_archetypes_list=[3], n_restarts=1, n_jobs=1, max_iter=20, weight="huber", return_result=True
@@ -786,7 +788,8 @@ def test_pr43_codex_review_regressions() -> None:
 
     # M4: Legacy v0.2.0 18-argument positional call to compute_selection_metrics works (save_to_anndata=False, return_result=True)
     X_pos = np.random.default_rng(0).normal(size=(30, 2))
-    ad_pos = anndata.AnnData(X=X_pos, obsm={"X_pca": X_pos.copy()})
+    ad_pos = anndata.AnnData(X=X_pos)
+    ad_pos.obsm["X_pca"] = X_pos.copy()
     pt.set_obsm(ad_pos, "X_pca", 2)
     df_pos = pt.compute_selection_metrics(
         ad_pos, None, None, [3], 1, None, None, None, 20, True, 1e-4, None, 0.1, None, 0.0, 42, False, True, n_jobs=1
@@ -811,10 +814,11 @@ def test_pr44_codex_review_regressions() -> None:
 
     def _make_1d_aa_adata(expr_mtx: np.ndarray | sp.spmatrix) -> anndata.AnnData:
         ad_tmp = anndata.AnnData(expr_mtx)
-        ad_tmp.obsm["X_pca"] = np.arange(ad_tmp.n_obs, dtype=float)[:, None]
+        x_pca_1d = np.arange(ad_tmp.n_obs, dtype=float)[:, None]
+        ad_tmp.obsm["X_pca"] = x_pca_1d
         ad_tmp.uns["AA_config"] = {"obsm_key": "X_pca", "n_dimensions": [0]}
         cfg_tmp = ArchetypeConfig(n_dimensions=(0,), n_archetypes=2, optim_kwargs={})
-        ad_tmp.uns["AA_results"] = {cfg_tmp: {"Z": ad_tmp.obsm["X_pca"][[0, -1]]}}
+        ad_tmp.uns["AA_results"] = {cfg_tmp: {"Z": x_pca_1d[[0, -1]]}}
         return ad_tmp
 
     # C1: Non-canonical CSC and CSR matrices with 2 and 21 duplicate entries on a 20x1 matrix match summed dense without mutating input
@@ -973,7 +977,8 @@ def test_v031_audit_regressions_distant_cell_int_pca_nnls_scale_and_tiny_varexpl
         far_dir = rng.normal(size=(1, 10))
         far_dir /= np.linalg.norm(far_dir)
         X_far = np.vstack([X_bulk, far_dir * (mult * typical_radius)]).astype(np.float32)
-        adata_far = anndata.AnnData(X=np.zeros((1000, 2), dtype=np.float32), obsm={"X_pca": X_far})
+        adata_far = anndata.AnnData(X=np.zeros((1000, 2), dtype=np.float32))
+        adata_far.obsm["X_pca"] = X_far
         pt.set_obsm(adata_far, "X_pca", 10)
         A_far, _, Z_far, _, _ = pt.compute_archetypes(
             adata_far, n_archetypes=5, n_restarts=5, seed=7, n_jobs=1, return_result=True, archetypes_only=False
@@ -1244,14 +1249,15 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
         _step_and_normalize_rows_into_parallel,
     )
 
-    for ser_fn, par_fn in (
+    pcha_as_pairs: tuple[tuple[object, object], ...] = (
         (_step_and_normalize_rows_into, _step_and_normalize_rows_into_parallel),
         (_project_grad_A_inplace, _project_grad_A_inplace_parallel),
         (_compute_A_active_set_serial_jit, _compute_A_active_set_jit),
-    ):
-        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name
-        assert not ser_fn.targetoptions.get("parallel", False)
-        assert par_fn.targetoptions.get("parallel", False)
+    )
+    for ser_fn, par_fn in pcha_as_pairs:
+        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name  # type: ignore[attr-defined]
+        assert not ser_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
+        assert par_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
 
     # M1: Outer user threadpool_limits(limits=1) is honored, AND fresh-process small fit never leaks lowered OpenMP limits
     import os
@@ -1459,13 +1465,14 @@ def test_v031_fast_frank_wolfe_and_active_set_parity() -> None:
     )
 
     # 1. Numba .nbi disk-cache index isolation for new FW serial/parallel @jit(cache=True) dispatchers
-    for ser_fn, par_fn in (
+    fw_pairs: tuple[tuple[object, object], ...] = (
         (_compute_A_frank_wolfe_serial_jit, _compute_A_frank_wolfe_parallel_jit),
         (_tiled_argmin_X_MT_serial, _tiled_argmin_X_MT_parallel),
-    ):
-        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name
-        assert not ser_fn.targetoptions.get("parallel", False)
-        assert par_fn.targetoptions.get("parallel", False)
+    )
+    for ser_fn, par_fn in fw_pairs:
+        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name  # type: ignore[attr-defined]
+        assert not ser_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
+        assert par_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
 
     # 2. Tiled argmin serial vs parallel exact index parity across 4096-tile boundaries
     rng = np.random.default_rng(51)
