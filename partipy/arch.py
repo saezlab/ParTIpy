@@ -230,6 +230,24 @@ class AA:
         with _capped_threadpool_limits(max_blas_threads):
             return self._fit_impl(X_in_arr)
 
+    def fit_transform(self, X: np.ndarray) -> np.ndarray:
+        """
+        Computes the archetypes from the data X and returns the archetype weights of X.
+
+        Equivalent to calling `fit(X)` and reading the attribute `A`. The archetypes are stored in the attribute `Z`.
+
+        Parameters
+        ----------
+        X : `np.ndarray`
+            Data matrix with shape (n_samples, n_features).
+
+        Returns
+        -------
+        np.ndarray
+            The matrix A with shape (n_samples, n_archetypes).
+        """
+        return self.fit(X).A
+
     def _fit_impl(self, X: np.ndarray):
         self.n_samples, self.n_features = X.shape
 
