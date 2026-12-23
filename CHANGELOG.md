@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+## 0.3.1
+
 ### Changed
 - **Architecture (Modular `partipy._optim` solver layout)**:
   - Split the monolithic `partipy/optim.py` solver file into single-algorithm internal submodules under `partipy/_optim/` (`stats.py`, `nnls.py`, `pcha.py`, `frank_wolfe.py`, and `active_set.py`), preserving `partipy.optim` as a backwards-compatible re-export facade.
