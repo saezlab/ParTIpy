@@ -1,15 +1,74 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import anndata
 import numpy as np
 import pandas as pd
 import plotnine as pn
-from joblib import Parallel, delayed
+from numba import jit, prange
 from scipy.sparse import issparse
 from sklearn.decomposition import PCA
 from tqdm import tqdm
 
-from ._threading import _capped_threadpool_limits
+from ._threading import _can_use_numba_parallel, _capped_threadpool_limits, _resolve_n_jobs
+
+_SHUFFLE_PARALLEL_MIN_WORK = 200_000
+_MULTITHREAD_BLAS_MIN_WORK = 40_000_000
+
+
+@jit(nopython=True, inline="always", nogil=True)  # pragma: no cover
+def _shuffle_one_column(X_src: np.ndarray, X_dst: np.ndarray, col: int, seed: np.uint64) -> None:
+    """Copy column `col` and apply unbiased Lemire-2019 Fisher-Yates shuffle seeded by `(seed, col)`."""
+    n_rows = X_src.shape[0]
+    for r in range(n_rows):
+        X_dst[r, col] = X_src[r, col]
+    c1 = np.uint64(0x9E3779B97F4A7C15)
+    c2 = np.uint64(0xBF58476D1CE4E5B9)
+    c3 = np.uint64(0x94D049BB133111EB)
+    two32 = np.uint64(0x100000000)
+    mask32 = np.uint64(0xFFFFFFFF)
+
+    init = seed + np.uint64(col) * c1
+    init = (init ^ (init >> np.uint64(30))) * c2
+    init = (init ^ (init >> np.uint64(27))) * c3
+    state = init ^ (init >> np.uint64(31))
+
+    for i in range(n_rows - 1, 0, -1):
+        s = np.uint64(i + 1)
+        state = state + c1
+        z = state
+        z = (z ^ (z >> np.uint64(30))) * c2
+        z = (z ^ (z >> np.uint64(27))) * c3
+        x = (z ^ (z >> np.uint64(31))) >> np.uint64(32)
+        m = x * s
+        low = m & mask32
+        if low < s:
+            t = (two32 - s) % s
+            while low < t:
+                state = state + c1
+                z = state
+                z = (z ^ (z >> np.uint64(30))) * c2
+                z = (z ^ (z >> np.uint64(27))) * c3
+                x = (z ^ (z >> np.uint64(31))) >> np.uint64(32)
+                m = x * s
+                low = m & mask32
+        j = int(m >> np.uint64(32))
+        tmp = X_dst[i, col]
+        X_dst[i, col] = X_dst[j, col]
+        X_dst[j, col] = tmp
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _shuffle_columns_serial(X_src: np.ndarray, X_dst: np.ndarray, seed: np.uint64) -> None:
+    for col in range(X_src.shape[1]):
+        _shuffle_one_column(X_src, X_dst, col, seed)
+
+
+@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+def _shuffle_columns_parallel(X_src: np.ndarray, X_dst: np.ndarray, seed: np.uint64) -> None:
+    for col in prange(X_src.shape[1]):
+        _shuffle_one_column(X_src, X_dst, col, seed)
 
 
 def compute_shuffled_pca(
@@ -20,7 +79,7 @@ def compute_shuffled_pca(
     n_shuffle: int = 50,
     seed: int | None = 42,
     save_to_anndata: bool = True,
-    n_jobs: int = 1,
+    n_jobs: int | None = None,
     **pca_kwargs,
 ) -> None | pd.DataFrame:
     """
@@ -42,8 +101,9 @@ def compute_shuffled_pca(
         Random seed for reproducibility.
     save_to_anndata : bool, default `True`
         If True, save the results to adata.uns["AA_pca"]. If False, return a DataFrame.
-    n_jobs : int, default `1`
-        Number of parallel jobs used across shuffled PCA fits (`-1` uses all available cores).
+    n_jobs : int | None, default `None`
+        Number of parallel workers used across shuffled PCA fits (`None` politely uses up to 4
+        available CPU cores, `1` runs serially, and `-1` uses all available CPU cores).
     **pca_kwargs : keyword arguments
         Additional keyword arguments to pass to the PCA constructor.
 
@@ -61,18 +121,19 @@ def compute_shuffled_pca(
         raise ValueError("n_components must be at least 1.")
     if n_shuffle < 2:
         raise ValueError("n_shuffle must be at least 2.")
+    eff_jobs = _resolve_n_jobs(n_jobs, n_shuffle)
     if n_components > adata.shape[1]:
         raise ValueError(
             f"n_components ({n_components}) cannot be larger than the number of features ({adata.shape[1]})."
         )
     if mask_var:
-        mask_vec = adata.var[mask_var].copy()
+        mask_vec: Any = adata.var[mask_var].copy()
     else:
         mask_vec = adata.var.index.copy()
-    if layer_key is None:
-        X = adata[:, mask_vec].X.copy()
-    else:
-        X = adata[:, mask_vec].layers[layer_key].copy()
+    X_raw: Any = adata[:, mask_vec].X if layer_key is None else adata[:, mask_vec].layers[layer_key]
+    if X_raw is None:
+        raise ValueError("Selected expression matrix in AnnData is None.")
+    X: Any = X_raw.copy()
     n_samples, n_features = X.shape
     if n_components > min(n_samples, n_features):
         raise ValueError(
@@ -82,12 +143,11 @@ def compute_shuffled_pca(
     # if we center the data, we can anyway densify it!
     if issparse(X):
         X = X.toarray()
-    if not np.issubdtype(X.dtype, np.floating):
+    if X.dtype not in (np.dtype(np.float32), np.dtype(np.float64)):
         X = X.astype(np.float64, copy=False)
     feature_means = X.mean(axis=0)
     X -= feature_means
-    # total_variance = np.sum(X**2) / n_samples # same for X_perm, since permutation corresponds to mulitplication with orthogonal matrix
-    X_f = np.asfortranarray(X)
+
     rng = np.random.default_rng(seed)
     seeds = rng.choice(a=int(1e9), size=n_shuffle, replace=False)
 
@@ -104,42 +164,59 @@ def compute_shuffled_pca(
         unshuffled_rs = explicit_rs
         iter_pca_rs = [explicit_rs for _ in range(n_shuffle)]
 
-    with _capped_threadpool_limits(4):
-        pca_unshuffled = PCA(n_components=n_components, random_state=unshuffled_rs, **base_pca_kwargs).fit(X)
+    n_work = n_samples * n_features
+    serial_blas_cap = 4 if n_work >= _MULTITHREAD_BLAS_MIN_WORK else 1
+
+    unshuffled_pca_kwargs = dict(base_pca_kwargs)
+    unshuffled_pca_kwargs["copy"] = True
+    with _capped_threadpool_limits(serial_blas_cap):
+        pca_unshuffled = PCA(n_components=n_components, random_state=unshuffled_rs, **unshuffled_pca_kwargs).fit(X)
     variance_unshuffled = pca_unshuffled.explained_variance_
 
+    X_f = np.asfortranarray(X)
+    del X
+
+    shuffle_pca_kwargs = dict(base_pca_kwargs)
+    shuffle_pca_kwargs.setdefault("copy", False)
+
     variance_shuffled = np.zeros((n_shuffle, n_components), dtype=np.float32)
-    if n_jobs == 1:
+    if eff_jobs == 1:
         X_perm = np.empty_like(X_f)
         pbar = tqdm(iterable=enumerate(seeds), total=n_shuffle)
         with _capped_threadpool_limits(4):
+            use_par_shuffle = n_features > 1 and _can_use_numba_parallel(n_work, min_work=_SHUFFLE_PARALLEL_MIN_WORK)
             for shuffle_iter, seed_value in pbar:
-                rng_inner = np.random.default_rng(seed=int(seed_value))
-                for col_idx in range(n_features):
-                    X_perm[:, col_idx] = X_f[:, col_idx]
-                    rng_inner.shuffle(X_perm[:, col_idx])
-                pca_shuffled = PCA(
-                    n_components=n_components, random_state=iter_pca_rs[shuffle_iter], **base_pca_kwargs
-                ).fit(X_perm)
+                seed_u64 = np.uint64(int(seed_value))
+                if use_par_shuffle:
+                    _shuffle_columns_parallel(X_f, X_perm, seed_u64)
+                else:
+                    _shuffle_columns_serial(X_f, X_perm, seed_u64)
+                with _capped_threadpool_limits(serial_blas_cap):
+                    pca_shuffled = PCA(
+                        n_components=n_components,
+                        random_state=iter_pca_rs[shuffle_iter],
+                        **shuffle_pca_kwargs,
+                    ).fit(X_perm)
                 variance_shuffled[shuffle_iter, :] = pca_shuffled.explained_variance_
     else:
+        tls = threading.local()
 
-        def _single_shuffle_pca(seed_value: int, pca_rs_val: Any) -> np.ndarray:
+        def _single_shuffle_pca(shuffle_iter: int) -> np.ndarray:
             with _capped_threadpool_limits(1):
-                rng_inner = np.random.default_rng(seed=int(seed_value))
-                X_perm_local = np.empty_like(X_f)
-                for col_idx in range(n_features):
-                    X_perm_local[:, col_idx] = X_f[:, col_idx]
-                    rng_inner.shuffle(X_perm_local[:, col_idx])
-                pca_shuffled = PCA(n_components=n_components, random_state=pca_rs_val, **base_pca_kwargs).fit(
-                    X_perm_local
-                )
+                buf: np.ndarray | None = getattr(tls, "buf", None)
+                if buf is None:
+                    buf = np.empty_like(X_f)
+                    tls.buf = buf
+                _shuffle_columns_serial(X_f, buf, np.uint64(int(seeds[shuffle_iter])))
+                pca_shuffled = PCA(
+                    n_components=n_components,
+                    random_state=iter_pca_rs[shuffle_iter],
+                    **shuffle_pca_kwargs,
+                ).fit(buf)
                 return np.asarray(pca_shuffled.explained_variance_, dtype=np.float32)
 
-        pairs = list(zip((int(s) for s in seeds), iter_pca_rs, strict=True))
-        rows = Parallel(n_jobs=n_jobs)(
-            delayed(_single_shuffle_pca)(s_val, rs_val) for s_val, rs_val in tqdm(pairs, total=n_shuffle)
-        )
+        with _capped_threadpool_limits(1), ThreadPoolExecutor(max_workers=eff_jobs) as pool:
+            rows = list(tqdm(pool.map(_single_shuffle_pca, range(n_shuffle)), total=n_shuffle))
         variance_shuffled[:, :] = np.vstack(rows)
 
     variance_shuffled_mean = variance_shuffled.mean(axis=0)

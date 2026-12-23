@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+from typing import Any
+
+import anndata
+import numba
+import numpy as np
+import pandas as pd
+import partipy as pt
+import pytest
+import scipy.sparse as sp
+from partipy._enrichment_jit import (
+    _compute_gene_enrichment_csc_jit,
+    _compute_gene_enrichment_csc_parallel_jit,
+    _compute_gene_enrichment_csc_serial_jit,
+    _compute_gene_enrichment_dense_jit,
+    _compute_gene_enrichment_dense_parallel_jit,
+    _compute_gene_enrichment_dense_serial_jit,
+)
+from partipy._threading import _available_cpu_count as _available_cpus
+from partipy._threading import _capped_threadpool_limits, _resolve_n_jobs
+from partipy.decomposition import (
+    _shuffle_columns_parallel,
+    _shuffle_columns_serial,
+)
+from partipy.enrichment import compute_quantile_based_gene_enrichment
+from partipy.simulate import simulate_archetypes
+from scipy.stats import chisquare
+from threadpoolctl import threadpool_info, threadpool_limits
+
+
+@pytest.mark.github_actions
+def test_v032_numba_cache_isolation_enrichment_and_shuffle() -> None:
+    pairs: tuple[tuple[Any, Any], ...] = (
+        (_compute_gene_enrichment_csc_serial_jit, _compute_gene_enrichment_csc_parallel_jit),
+        (_compute_gene_enrichment_dense_serial_jit, _compute_gene_enrichment_dense_parallel_jit),
+        (_shuffle_columns_serial, _shuffle_columns_parallel),
+    )
+    for ser_fn, par_fn in pairs:
+        assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name
+        assert not ser_fn.targetoptions.get("parallel", False)
+        assert par_fn.targetoptions.get("parallel", False)
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize("use_wilcox", [True, False])
+@pytest.mark.parametrize("alt_code", [0, 1, 2])
+@pytest.mark.parametrize("use_median_bin_stat", [False, True])
+def test_v032_enrichment_kernels_bit_exact_serial_vs_parallel(
+    use_wilcox: bool,
+    alt_code: int,
+    use_median_bin_stat: bool,
+) -> None:
+    rng = np.random.default_rng(2026032)
+    # 600 * 560 = 336,000 (~210,000 CSC nonzeros >= 200,000; 9 chunks of 64 genes, partial tail chunk)
+    n_cells, n_genes, n_archetypes, n_bins = 600, 560, 4, 10
+
+    bin_ids = np.empty((n_archetypes, n_cells), dtype=np.int32)
+    bin_counts = np.empty((n_archetypes, n_bins), dtype=np.int64)
+    for k in range(n_archetypes):
+        perm = rng.permutation(n_cells)
+        bid = np.minimum((perm * n_bins) // n_cells, n_bins - 1).astype(np.int32)
+        bin_ids[k] = bid
+        bin_counts[k] = np.bincount(bid, minlength=n_bins)[:n_bins]
+
+    # Dense matrix with ties, zeros, negative values, all-zero column, constant column, NaN, and +-Inf
+    expr = rng.choice([-2.5, -1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 5.5], size=(n_cells, n_genes)).astype(np.float64)
+    expr[:, 0] = 0.0
+    expr[:, 1] = 3.25
+    expr[4, 7] = np.nan
+    expr[9, 71] = np.inf
+    expr[12, 205] = -np.inf
+    expr_f = np.asfortranarray(expr)
+
+    res_dense_ser = _compute_gene_enrichment_dense_serial_jit(
+        expr_f, bin_ids, bin_counts, use_wilcox, alt_code, True, use_median_bin_stat
+    )
+    with _capped_threadpool_limits(4):
+        res_dense_par = _compute_gene_enrichment_dense_parallel_jit(
+            expr_f, bin_ids, bin_counts, use_wilcox, alt_code, True, use_median_bin_stat
+        )
+        res_dense_disp = _compute_gene_enrichment_dense_jit(
+            expr_f, bin_ids, bin_counts, use_wilcox, alt_code, True, use_median_bin_stat
+        )
+    for a_ser, a_par, a_disp in zip(res_dense_ser, res_dense_par, res_dense_disp, strict=True):
+        np.testing.assert_array_equal(a_ser, a_par)
+        np.testing.assert_array_equal(a_ser, a_disp)
+
+    # CSC sparse matrix including explicit stored 0.0, NaN/+-Inf columns, and non-canonical duplicate row index
+    csc = sp.csc_matrix(expr)
+    csc_data = np.ascontiguousarray(csc.data, dtype=np.float64)
+    csc_indices = np.ascontiguousarray(csc.indices, dtype=np.int32)
+    csc_indptr = np.ascontiguousarray(csc.indptr, dtype=np.int64)
+    # Inject an explicit stored 0.0 in column 2
+    col2_start, col2_end = int(csc_indptr[2]), int(csc_indptr[3])
+    if col2_end > col2_start:
+        csc_data[col2_start] = 0.0
+    # Inject duplicate row index in column 130 to exercise fallback detection across chunks
+    col130_start, col130_end = int(csc_indptr[130]), int(csc_indptr[131])
+    if col130_end - col130_start >= 2:
+        csc_indices[col130_start + 1] = csc_indices[col130_start]
+
+    res_csc_ser = _compute_gene_enrichment_csc_serial_jit(
+        csc_data,
+        csc_indices,
+        csc_indptr,
+        n_cells,
+        bin_ids,
+        bin_counts,
+        use_wilcox,
+        alt_code,
+        True,
+        use_median_bin_stat,
+    )
+    with _capped_threadpool_limits(4):
+        res_csc_par = _compute_gene_enrichment_csc_parallel_jit(
+            csc_data,
+            csc_indices,
+            csc_indptr,
+            n_cells,
+            bin_ids,
+            bin_counts,
+            use_wilcox,
+            alt_code,
+            True,
+            use_median_bin_stat,
+        )
+        res_csc_disp = _compute_gene_enrichment_csc_jit(
+            csc_data,
+            csc_indices,
+            csc_indptr,
+            n_cells,
+            bin_ids,
+            bin_counts,
+            use_wilcox,
+            alt_code,
+            True,
+            use_median_bin_stat,
+        )
+    assert res_csc_ser[-1][7] == 1 and res_csc_ser[-1][71] == 1 and res_csc_ser[-1][130] == 1
+    for a_ser, a_par, a_disp in zip(res_csc_ser, res_csc_par, res_csc_disp, strict=True):
+        np.testing.assert_array_equal(a_ser, a_par)
+        np.testing.assert_array_equal(a_ser, a_disp)
+
+
+@pytest.mark.github_actions
+def test_v032_enrichment_end_to_end_1thread_vs_4thread_and_zero_gene_edges() -> None:
+    rng = np.random.default_rng(32)
+    n_cells, n_genes, n_pcs, k = 800, 600, 3, 3
+    X_pca, _, _ = simulate_archetypes(n_samples=n_cells, n_archetypes=k, n_dimensions=n_pcs, noise_std=0.05, seed=32)
+    expr_dense = rng.choice([0.0, 0.0, 0.0, -1.0, 1.5, 3.0], size=(n_cells, n_genes)).astype(np.float64)
+    expr_dense[:, 0] = 0.0
+    expr_dense[5, 11] = np.nan
+
+    adata_dense = anndata.AnnData(X=expr_dense.copy(), obsm={"X_pca": X_pca.copy()})
+    adata_dense.var_names = [f"g_{i}" for i in range(n_genes)]
+    pt.set_obsm(adata_dense, "X_pca", n_pcs)
+    pt.compute_archetypes(adata_dense, n_archetypes=k, n_restarts=1, n_jobs=1, seed=32)
+
+    adata_sparse = adata_dense.copy()
+    adata_sparse.X = sp.csr_matrix(expr_dense)
+
+    nb_before = int(numba.get_num_threads())
+    blas_before = [(i.get("filepath"), int(i.get("num_threads", 1))) for i in threadpool_info()]
+
+    for test_kind in ("wilcox", "ttest"):
+        for ad in (adata_dense, adata_sparse):
+            with threadpool_limits(limits=1):
+                df_1t = compute_quantile_based_gene_enrichment(ad, test=test_kind)  # type: ignore[arg-type]
+            with _capped_threadpool_limits(4):
+                df_4t = compute_quantile_based_gene_enrichment(ad, test=test_kind)  # type: ignore[arg-type]
+            pd.testing.assert_frame_equal(df_1t, df_4t, check_exact=True)
+
+    assert int(numba.get_num_threads()) == nb_before
+    assert [(i.get("filepath"), int(i.get("num_threads", 1))) for i in threadpool_info()] == blas_before
+
+    # Zero-gene direct kernel safety
+    empty_f = np.asfortranarray(np.empty((20, 0), dtype=np.float64))
+    bid_small = np.tile(np.arange(20, dtype=np.int32) % 2, (2, 1))
+    bcnt_small = np.full((2, 2), 10, dtype=np.int64)
+    out_empty_d = _compute_gene_enrichment_dense_parallel_jit(empty_f, bid_small, bcnt_small, True, 0, True, False)
+    assert out_empty_d[0].shape == (0,) and out_empty_d[-1].shape == (0,)
+    out_empty_c = _compute_gene_enrichment_csc_parallel_jit(
+        np.empty(0, dtype=np.float64),
+        np.empty(0, dtype=np.int32),
+        np.zeros(1, dtype=np.int64),
+        20,
+        bid_small,
+        bcnt_small,
+        True,
+        0,
+        True,
+        False,
+    )
+    assert out_empty_c[0].shape == (0,) and out_empty_c[-1].shape == (0,)
+
+
+@pytest.mark.github_actions
+def test_v032_shuffle_columns_uniformity_independence_and_bit_parity() -> None:
+    rng = np.random.default_rng(77)
+    for dtype in (np.float32, np.float64):
+        X_src = np.asfortranarray(rng.standard_normal((520, 410)).astype(dtype))
+        X_orig = X_src.copy()
+        Y_ser = np.empty_like(X_src)
+        Y_par = np.empty_like(X_src)
+        _shuffle_columns_serial(X_src, Y_ser, np.uint64(987654321))
+        with _capped_threadpool_limits(4):
+            _shuffle_columns_parallel(X_src, Y_par, np.uint64(987654321))
+        np.testing.assert_array_equal(X_src, X_orig)
+        np.testing.assert_array_equal(Y_ser, Y_par)
+        np.testing.assert_array_equal(np.sort(Y_ser, axis=0), np.sort(X_src, axis=0))
+
+    # Edge cases: 0 rows and 1 row
+    for n_r in (0, 1):
+        X_edge = np.asfortranarray(np.arange(n_r * 3, dtype=np.float64).reshape(n_r, 3))
+        Y_edge = np.empty_like(X_edge)
+        _shuffle_columns_serial(X_edge, Y_edge, np.uint64(1))
+        np.testing.assert_array_equal(X_edge, Y_edge)
+
+    # Chi-squared uniformity over all 4! = 24 permutations and cross-column independence
+    X4 = np.asfortranarray(np.tile(np.arange(4, dtype=np.float64)[:, None], (1, 3)))
+    Y4 = np.empty_like(X4)
+    perm_to_id: dict[tuple[int, ...], int] = {}
+    counts_col = np.zeros((3, 24), dtype=np.int64)
+    joint_01 = np.zeros((24, 24), dtype=np.int64)
+    n_trials = 4800
+    for s in range(n_trials):
+        _shuffle_columns_serial(X4, Y4, np.uint64(10_000 + s))
+        ids = []
+        for c in range(3):
+            key = tuple(int(v) for v in Y4[:, c])
+            pid = perm_to_id.setdefault(key, len(perm_to_id))
+            counts_col[c, pid] += 1
+            ids.append(pid)
+        joint_01[ids[0], ids[1]] += 1
+
+    assert len(perm_to_id) == 24
+    for c in range(3):
+        _, pval = chisquare(counts_col[c])
+        assert float(pval) > 0.01
+    # Marginal expected count per cell in 24x24 joint table is 4800 / 576 = 8.33
+    _, pval_joint = chisquare(joint_01.ravel())
+    assert float(pval_joint) > 0.01
+
+
+@pytest.mark.github_actions
+def test_v032_shuffled_pca_resolve_n_jobs_and_solver_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PARTIPY_N_JOBS", raising=False)
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
+
+    avail = _available_cpus()
+    assert _resolve_n_jobs(None, 50) == min(avail, 4, 50)
+    assert _resolve_n_jobs(None, 2) == min(avail, 2)
+    assert _resolve_n_jobs(-1, 50) == min(avail, 50)
+    assert _resolve_n_jobs(-2, 50) == min(max(1, avail - 1), 50)
+    assert _resolve_n_jobs(-(avail + 10), 50) == 1
+    assert _resolve_n_jobs(1, 50) == 1
+    assert _resolve_n_jobs(3, 2) == 2
+
+    for bad_jobs in (0, True, False):
+        with pytest.raises(ValueError, match="n_jobs"):
+            _resolve_n_jobs(bad_jobs, 10)  # type: ignore[arg-type]
+
+    monkeypatch.setenv("PARTIPY_N_JOBS", "2")
+    assert _resolve_n_jobs(None, 50) == min(2, avail, 50)
+    monkeypatch.setenv("PARTIPY_N_JOBS", "1")
+    assert _resolve_n_jobs(None, 50) == 1
+    monkeypatch.setenv("PARTIPY_N_JOBS", "-1")
+    assert _resolve_n_jobs(None, 50) == min(avail, 50)
+    monkeypatch.setenv("PARTIPY_N_JOBS", "invalid")
+    with pytest.raises(ValueError, match="PARTIPY_N_JOBS"):
+        _resolve_n_jobs(None, 50)
+    monkeypatch.delenv("PARTIPY_N_JOBS")
+
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", "1")
+    assert _resolve_n_jobs(None, 50) == 1
+    assert _resolve_n_jobs(-1, 50) == 1
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK")
+
+    # End-to-end parity across default n_jobs=None, n_jobs=1, n_jobs=2, n_jobs=-1, solvers, and copy=False
+    X, _, _ = simulate_archetypes(n_samples=260, n_archetypes=4, n_dimensions=25, noise_std=0.03, seed=42)
+    adata = anndata.AnnData(X=X.astype(np.float32))
+    adata.layers["raw_f64"] = X.astype(np.float64)
+    adata.var["keep"] = np.array([i < 20 for i in range(25)], dtype=bool)
+
+    nb_before = int(numba.get_num_threads())
+    blas_before = [(i.get("filepath"), int(i.get("num_threads", 1))) for i in threadpool_info()]
+
+    df_default = pt.compute_shuffled_pca(adata, n_components=10, n_shuffle=6, seed=123, save_to_anndata=False)
+    df_1 = pt.compute_shuffled_pca(adata, n_components=10, n_shuffle=6, seed=123, n_jobs=1, save_to_anndata=False)
+    df_2 = pt.compute_shuffled_pca(adata, n_components=10, n_shuffle=6, seed=123, n_jobs=2, save_to_anndata=False)
+    df_all = pt.compute_shuffled_pca(adata, n_components=10, n_shuffle=6, seed=123, n_jobs=-1, save_to_anndata=False)
+    assert df_default is not None and df_1 is not None and df_2 is not None and df_all is not None
+    assert int(df_default["included"].sum()) == 3
+    pd.testing.assert_frame_equal(df_default, df_1, rtol=1e-5, atol=1e-6)
+    pd.testing.assert_frame_equal(df_default, df_2, rtol=1e-5, atol=1e-6)
+    pd.testing.assert_frame_equal(df_default, df_all, rtol=1e-5, atol=1e-6)
+
+    for solver in ("full", "covariance_eigh", "randomized", "arpack"):
+        df_s1 = pt.compute_shuffled_pca(
+            adata,
+            layer_key="raw_f64",
+            mask_var="keep",
+            n_components=8,
+            n_shuffle=4,
+            seed=9,
+            n_jobs=1,
+            save_to_anndata=False,
+            svd_solver=solver,
+            copy=False,
+        )
+        df_s2 = pt.compute_shuffled_pca(
+            adata,
+            layer_key="raw_f64",
+            mask_var="keep",
+            n_components=8,
+            n_shuffle=4,
+            seed=9,
+            n_jobs=2,
+            save_to_anndata=False,
+            svd_solver=solver,
+            copy=False,
+        )
+        assert df_s1 is not None and df_s2 is not None
+        pd.testing.assert_frame_equal(df_s1, df_s2, rtol=1e-6, atol=1e-7)
+
+    with pytest.raises(ValueError, match="n_jobs"):
+        pt.compute_shuffled_pca(adata, n_components=5, n_shuffle=4, n_jobs=0)
+
+    # Verify float16, longdouble, and big-endian float inputs cast cleanly to native float64
+    X_small_counts = np.random.default_rng(0).poisson(2.0, size=(80, 18)).astype(np.float64)
+    for dt in (np.dtype("f2"), np.dtype(">f4"), np.dtype(">f8"), np.dtype(np.longdouble)):
+        ad_dt = anndata.AnnData(X=np.zeros((80, 18), dtype=np.float32))
+        ad_dt.layers["custom_dt"] = X_small_counts.astype(dt)
+        df_dt = pt.compute_shuffled_pca(
+            ad_dt, layer_key="custom_dt", n_components=3, n_shuffle=2, n_jobs=1, save_to_anndata=False
+        )
+        assert df_dt is not None and df_dt.shape[0] == 3
+
+    assert int(numba.get_num_threads()) == nb_before
+    assert [(i.get("filepath"), int(i.get("num_threads", 1))) for i in threadpool_info()] == blas_before
