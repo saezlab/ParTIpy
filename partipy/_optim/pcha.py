@@ -6,10 +6,9 @@ from numba import jit, prange
 from partipy._threading import _can_use_numba_parallel
 
 from .stats import (
-    _center_XZ_stats_for_simplex_A,
+    _center_XZ_stats_with_row_norms,
     _centered_mean_sq_f64,
     _compute_B_sufficient_stats_f64,
-    _eval_quad_A,
     _eval_quad_Z,
     _matmul_BX_f32_jit,
 )
@@ -236,11 +235,10 @@ def _compute_A_projected_gradients(
     rel_tol_ls = np.float32(rel_tol_ls)
     rel_tol_conv = np.float32(rel_tol_conv)
 
-    XZT64, ZZT64, norm_X_sq = _center_XZ_stats_for_simplex_A(X, Z)
+    XZT64, ZZT64, norm_X_sq, xc_norms_sq = _center_XZ_stats_with_row_norms(X, Z)
     A_arr = np.ascontiguousarray(A, dtype=np.float32)
 
-    if A_arr.shape[0] >= 8192:
-        use_par = _can_use_numba_parallel(A_arr.shape[0], min_work=8192)
+    if A_arr.shape[0] >= 8192 and _can_use_numba_parallel(A_arr.shape[0], min_work=8192):
         return _compute_A_projected_gradients_parallel_jit(
             XZT64=XZT64,
             ZZT64=ZZT64,
@@ -250,7 +248,8 @@ def _compute_A_projected_gradients(
             line_search_max_iter=line_search_max_iter,
             rel_tol_ls=rel_tol_ls,
             rel_tol_conv=rel_tol_conv,
-            use_parallel=use_par,
+            use_parallel=True,
+            xc_norms_sq=xc_norms_sq,
         )
 
     return _compute_A_projected_gradients_jit(
@@ -262,10 +261,11 @@ def _compute_A_projected_gradients(
         line_search_max_iter=line_search_max_iter,
         rel_tol_ls=rel_tol_ls,
         rel_tol_conv=rel_tol_conv,
+        xc_norms_sq=xc_norms_sq,
     )
 
 
-@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_projected_gradients_jit(
     XZT64: np.ndarray,
     ZZT64: np.ndarray,
@@ -275,79 +275,387 @@ def _compute_A_projected_gradients_jit(
     line_search_max_iter: np.int32,
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> np.ndarray:
-    k_arch = ZZT64.shape[0]
-    c_trace = np.float64(0.0)
-    for i in range(k_arch):
-        c_trace += ZZT64[i, i]
-    mean_z_sq = c_trace / np.float64(max(k_arch, 1))
-    mu = np.float32(1.0)
-    if mean_z_sq > 1e-35 and mean_z_sq < 0.1:
-        mu = np.float32(min(max(1.0 / mean_z_sq, 1e-30), 1e30))
-    min_mu = np.float32(1e-35)
-    rss_floor = max(np.float64(1e-9) * norm_X_sq, np.float64(1e-300))
+    """Solve independent row-simplex PCHA subproblems in float64 registers with curvature preconditioning."""
+    _ = norm_X_sq  # Kept for signature compatibility; per-row solves are strictly batch-independent
+    n_rows, k_dim = A.shape
+    A_out = np.empty((n_rows, k_dim), dtype=np.float32)
+    if n_rows == 0 or k_dim == 0:
+        return A_out
 
-    XZT = XZT64.astype(np.float32)
-    ZZT = ZZT64.astype(np.float32)
+    q_max = 0.0
+    for k in range(k_dim):
+        if ZZT64[k, k] > q_max:
+            q_max = ZZT64[k, k]
 
-    A_curr = A.copy()
-    A_cand = np.empty_like(A_curr)
-    prev_q = _eval_quad_A(A_curr, XZT64, ZZT64)
-    prev_RSS = max(norm_X_sq + prev_q, np.float64(0.0))
+    s_k_arr = np.empty(k_dim, dtype=np.float64)
+    degenerate = q_max <= 1e-300
+    s_Z = 1.0
+    if not degenerate:
+        pos_tol = max(1e-30 * q_max, 1e-300)
+        s_min = 1e300
+        any_found = False
+        for k in range(k_dim):
+            best_k = 1e300
+            found_k = False
+            qkk = ZZT64[k, k]
+            for ell in range(k_dim):
+                if ell != k:
+                    d2 = qkk - 2.0 * ZZT64[k, ell] + ZZT64[ell, ell]
+                    if d2 > pos_tol and d2 < best_k:
+                        best_k = d2
+                        found_k = True
+            if found_k:
+                s_k_arr[k] = best_k
+                if best_k < s_min:
+                    s_min = best_k
+                any_found = True
+            else:
+                s_k_arr[k] = 0.0
+        if not any_found:
+            degenerate = True
+            s_Z = q_max
+            for k in range(k_dim):
+                s_k_arr[k] = q_max
+        else:
+            s_Z = s_min
+            for k in range(k_dim):
+                if s_k_arr[k] <= 0.0:
+                    s_k_arr[k] = s_min
+    else:
+        for k in range(k_dim):
+            s_k_arr[k] = 1.0
+
+    max_iters = int(derivative_max_iter)
+    ls_iters = max(int(line_search_max_iter), 0)
+    eff_iters = 0 if (degenerate or max_iters <= 0 or ls_iters <= 0) else max_iters
+
+    min_mu = 1e-35
     rel_tol_ls64 = np.float64(rel_tol_ls)
     rel_tol_conv64 = np.float64(rel_tol_conv)
+    e_tol_rel = 0.05 * rel_tol_conv64 if rel_tol_conv64 > 0.0 else 0.0
+    step_tol_rel = 0.1 * rel_tol_conv64 if rel_tol_conv64 > 0.0 else 0.0
+    e_floor = 1e-15 * q_max
+    rn_arr = np.full(n_rows, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
 
-    for _ in range(derivative_max_iter):
-        # H starts as A @ ZZT (N x K), then becomes tangent-projected gradient G in-place
-        H = np.dot(A_curr, ZZT)
-        _project_grad_A_inplace(A_curr, H, XZT)
+    a_row = np.empty(k_dim, dtype=np.float64)
+    a_cand = np.empty(k_dim, dtype=np.float64)
+    a_half = np.empty(k_dim, dtype=np.float64)
+    c_row = np.empty(k_dim, dtype=np.float64)
+    h_row = np.empty(k_dim, dtype=np.float64)
+    g_row = np.empty(k_dim, dtype=np.float64)
+    p_row = np.empty(k_dim, dtype=np.float64)
+    d_row = np.empty(k_dim, dtype=np.float64)
+    cand_f32 = np.empty(k_dim, dtype=np.float32)
 
-        accepted = False
-        accepted_mu = mu
-        cand_q = prev_q
-        q_bound = prev_q + rel_tol_ls64 * prev_RSS
-        for _ in range(line_search_max_iter):
-            _step_and_normalize_rows_into(A_curr, H, mu, A_cand)
-            cand_q = _eval_quad_A(A_cand, XZT64, ZZT64)
-            if cand_q <= q_bound:
-                accepted_mu = mu
-                mu *= np.float32(1.2)
-                accepted = True
-                break
+    for i in range(n_rows):
+        xn_sq = rn_arr[i]
+        has_xn = xn_sq < 1e300
+        q_vertex = 1e300
+        for k in range(k_dim):
+            ck = XZT64[i, k]
+            c_row[k] = ck
+            qv = ZZT64[k, k] - 2.0 * ck
+            if qv < q_vertex:
+                q_vertex = qv
+
+        # Initialize simplex-feasible float64 row a_row from A[i]
+        s_init = 0.0
+        has_neg = False
+        n_pos = 0
+        for k in range(k_dim):
+            v_raw = A[i, k]
+            if v_raw < np.float32(0.0):
+                has_neg = True
+            v = np.float64(v_raw)
+            if v > 0.0:
+                a_row[k] = v
+                s_init += v
+                n_pos += 1
             else:
-                mu *= np.float32(0.5)
+                a_row[k] = 0.0
+
+        init_feasible = (not has_neg) and (abs(s_init - 1.0) <= 1e-6)
+        if s_init > 0.0:
+            if abs(s_init - 1.0) > 1e-12:
+                inv_s = 1.0 / s_init
+                for k in range(k_dim):
+                    a_row[k] *= inv_s
+        else:
+            uni = 1.0 / float(k_dim)
+            for k in range(k_dim):
+                a_row[k] = uni
+            n_pos = k_dim
+
+        prev_q = 0.0
+        dot_ah = 0.0
+        if eff_iters > 0:
+            for k in range(k_dim):
+                hk = 0.0
+                for ell in range(k_dim):
+                    al = a_row[ell]
+                    if al > 0.0:
+                        hk += ZZT64[k, ell] * al
+                h_row[k] = hk
+                ak = a_row[k]
+                dot_ah += ak * hk
+                prev_q += ak * (hk - 2.0 * c_row[k])
+        q_init64 = prev_q
+
+        mu = 1.0
+        mu_initialized = False
+        prev_n_pos = n_pos
+        moved = False
+
+        for _ in range(eff_iters):
+            dot_ag = 0.0
+            for k in range(k_dim):
+                gk_raw = 2.0 * (h_row[k] - c_row[k])
+                g_row[k] = gk_raw
+                dot_ag += a_row[k] * gk_raw
+
+            gp_free = 0.0
+            sum_p_free = 0.0
+            cur_n_pos = 0
+            for k in range(k_dim):
+                gk = g_row[k] - dot_ag
+                g_row[k] = gk
+                ak = a_row[k]
+                if ak > 0.0:
+                    cur_n_pos += 1
+                # Translation-invariant local + nearest-edge curvature preconditioner
+                curv_k = ZZT64[k, k] - 2.0 * h_row[k] + dot_ah
+                if s_k_arr[k] > curv_k:
+                    curv_k = s_k_arr[k]
+                pk = (s_Z / curv_k) * gk
+                p_row[k] = pk
+                if ak > 0.0 or gk < 0.0:
+                    gp_free += gk * pk
+                    sum_p_free += pk
+
+            energy_dec = (0.5 / s_Z) * gp_free
+            gain_v = q_vertex - prev_q
+            r_curr = max(xn_sq + prev_q, 1e-14 * (xn_sq + q_max)) if has_xn else np.inf
+            stop_scale = s_Z if not (r_curr < s_Z) else r_curr
+            ref_scale = stop_scale if (gain_v > stop_scale) else gain_v
+            if ref_scale > 0.0:
+                tol_e = e_tol_rel * ref_scale
+                if tol_e < e_floor:
+                    tol_e = e_floor
+            else:
+                tol_e = e_floor
+            if gp_free <= 0.0 or energy_dec <= tol_e:
+                break
+
+            # Exact Cauchy initial step size along preconditioned simplex tangent velocity (re-seeded on support drop)
+            if (not mu_initialized) or (cur_n_pos < prev_n_pos):
+                for k in range(k_dim):
+                    ak = a_row[k]
+                    gk = g_row[k]
+                    wk_pk = p_row[k] if (ak > 0.0 or gk < 0.0) else 0.0
+                    d_row[k] = wk_pk - sum_p_free * ak
+                curv_d = 0.0
+                for k in range(k_dim):
+                    dk = d_row[k]
+                    if dk != 0.0:
+                        qdk = 0.0
+                        for ell in range(k_dim):
+                            qdk += ZZT64[k, ell] * d_row[ell]
+                        curv_d += dk * qdk
+                if curv_d > 1e-300:
+                    mu_cauchy = gp_free / (2.0 * curv_d)
+                    if not mu_initialized:
+                        mu = min(max(mu_cauchy, 1e-30), 1e30)
+                    elif mu_cauchy > 4.0 * mu:
+                        mu = min(mu_cauchy, 1e30)
+                mu_initialized = True
+            prev_n_pos = cur_n_pos
+
+            row_rss_floor = max(1e-12 * stop_scale, e_floor, 1e-300)
+            ls_scale = energy_dec
+            if gain_v > ls_scale:
+                ls_scale = gain_v
+            if stop_scale < ls_scale and prev_q <= q_vertex:
+                ls_scale = stop_scale
+            if ls_scale < row_rss_floor:
+                ls_scale = row_rss_floor
+
+            q_bound = prev_q + rel_tol_ls64 * ls_scale
+            accepted = False
+            accepted_mu = mu
+            cand_q = prev_q
+            cand_dot_ah = dot_ah
+
+            for _ in range(ls_iters):
+                rsum = 0.0
+                for k in range(k_dim):
+                    val = a_row[k] - mu * p_row[k]
+                    if val > 0.0:
+                        a_cand[k] = val
+                        rsum += val
+                    else:
+                        a_cand[k] = 0.0
+                if rsum > 0.0:
+                    inv_r = 1.0 / rsum
+                    for k in range(k_dim):
+                        a_cand[k] *= inv_r
+                else:
+                    for k in range(k_dim):
+                        a_cand[k] = a_row[k]
+
+                cand_q = 0.0
+                cand_dot_ah = 0.0
+                for k in range(k_dim):
+                    hk = 0.0
+                    for ell in range(k_dim):
+                        acl = a_cand[ell]
+                        if acl > 0.0:
+                            hk += ZZT64[k, ell] * acl
+                    h_row[k] = hk
+                    ack = a_cand[k]
+                    cand_dot_ah += ack * hk
+                    cand_q += ack * (hk - 2.0 * c_row[k])
+
+                if cand_q <= q_bound:
+                    accepted_mu = mu
+                    mu *= 1.2
+                    accepted = True
+                    break
+                else:
+                    mu *= 0.5
+                    if mu < min_mu:
+                        break
+
+            if not accepted:
                 if mu < min_mu:
                     break
+                for k in range(k_dim):
+                    hk = 0.0
+                    for ell in range(k_dim):
+                        al = a_row[ell]
+                        if al > 0.0:
+                            hk += ZZT64[k, ell] * al
+                    h_row[k] = hk
+                continue
 
-        if not accepted:
-            if mu < min_mu:
+            moved = True
+            delta_q = abs(prev_q - cand_q)
+            r_cand = max(xn_sq + cand_q, 1e-14 * (xn_sq + q_max)) if has_xn else np.inf
+            stop_scale_cand = s_Z if not (r_cand < s_Z) else r_cand
+            cand_rss_floor = max(1e-12 * stop_scale_cand, e_floor, 1e-300)
+            conv_denom = q_vertex - cand_q
+            if stop_scale_cand < conv_denom:
+                conv_denom = stop_scale_cand
+            if energy_dec > conv_denom:
+                conv_denom = energy_dec
+            if conv_denom < cand_rss_floor:
+                conv_denom = cand_rss_floor
+
+            if step_tol_rel > 0.0 and cand_q <= q_vertex and (delta_q / conv_denom) < step_tol_rel:
+                half_mu = 0.5 * accepted_mu
+                if half_mu >= min_mu:
+                    rsum_h = 0.0
+                    for k in range(k_dim):
+                        vh = a_row[k] - half_mu * p_row[k]
+                        if vh > 0.0:
+                            a_half[k] = vh
+                            rsum_h += vh
+                        else:
+                            a_half[k] = 0.0
+                    if rsum_h > 0.0:
+                        inv_rh = 1.0 / rsum_h
+                        for k in range(k_dim):
+                            a_half[k] *= inv_rh
+                    else:
+                        for k in range(k_dim):
+                            a_half[k] = a_row[k]
+                    half_q = 0.0
+                    half_dot_ah = 0.0
+                    for k in range(k_dim):
+                        hk = 0.0
+                        for ell in range(k_dim):
+                            ahl = a_half[ell]
+                            if ahl > 0.0:
+                                hk += ZZT64[k, ell] * ahl
+                        ahk = a_half[k]
+                        half_dot_ah += ahk * hk
+                        half_q += ahk * (hk - 2.0 * c_row[k])
+                    if half_q < cand_q and (abs(prev_q - half_q) / conv_denom) >= step_tol_rel:
+                        for k in range(k_dim):
+                            a_row[k] = a_half[k]
+                        for k in range(k_dim):
+                            hk = 0.0
+                            for ell in range(k_dim):
+                                ahl = a_row[ell]
+                                if ahl > 0.0:
+                                    hk += ZZT64[k, ell] * ahl
+                            h_row[k] = hk
+                        prev_q = half_q
+                        dot_ah = half_dot_ah
+                        mu = half_mu
+                        continue
+                for k in range(k_dim):
+                    a_row[k] = a_cand[k]
+                prev_q = cand_q
+                dot_ah = cand_dot_ah
                 break
+
+            for k in range(k_dim):
+                a_row[k] = a_cand[k]
+            prev_q = cand_q
+            dot_ah = cand_dot_ah
+
+        if (not moved) and init_feasible:
+            for k in range(k_dim):
+                A_out[i, k] = A[i, k]
             continue
 
-        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
-        delta_RSS = abs(prev_q - cand_q)
-        if (delta_RSS / denom) < rel_tol_conv64:
-            half_mu = np.float32(0.5) * accepted_mu
-            if half_mu >= min_mu:
-                A_half = np.empty_like(A_curr)
-                _step_and_normalize_rows_into(A_curr, H, half_mu, A_half)
-                half_q = _eval_quad_A(A_half, XZT64, ZZT64)
-                if half_q < cand_q and (abs(prev_q - half_q) / denom) >= rel_tol_conv64:
-                    A_curr = A_half
-                    prev_q = half_q
-                    prev_RSS = max(norm_X_sq + half_q, np.float64(0.0))
-                    mu = half_mu
-                    continue
-            A_curr, A_cand = A_cand, A_curr
-            break
+        # Single float32 simplex cast at row exit
+        s64 = 0.0
+        for k in range(k_dim):
+            if a_row[k] < 0.0:
+                a_row[k] = 0.0
+            s64 += a_row[k]
+        inv64 = 1.0 / s64 if s64 > 0.0 else 0.0
+        s32 = 0.0
+        for k in range(k_dim):
+            c32 = np.float32(a_row[k] * inv64)
+            cand_f32[k] = c32
+            s32 += np.float64(c32)
+        if s32 > 0.0:
+            inv32 = 1.0 / s32
+            for k in range(k_dim):
+                cand_f32[k] = np.float32(np.float64(cand_f32[k]) * inv32)
+        else:
+            uni32 = np.float32(1.0 / float(k_dim))
+            for k in range(k_dim):
+                cand_f32[k] = uni32
 
-        A_curr, A_cand = A_cand, A_curr
-        prev_q = cand_q
-        prev_RSS = max(norm_X_sq + cand_q, np.float64(0.0))
-    return A_curr
+        # Guarantee float32 rounding never degrades centered float64 objective relative to feasible A[i]
+        if moved and init_feasible:
+            q_new32 = 0.0
+            for k1 in range(k_dim):
+                an_1 = np.float64(cand_f32[k1])
+                if an_1 > 0.0:
+                    qn = 0.0
+                    for k2 in range(k_dim):
+                        an_2 = np.float64(cand_f32[k2])
+                        if an_2 > 0.0:
+                            qn += ZZT64[k1, k2] * an_2
+                    q_new32 += an_1 * (qn - 2.0 * c_row[k1])
+            if q_new32 >= q_init64:
+                for k in range(k_dim):
+                    A_out[i, k] = A[i, k]
+                continue
+
+        for k in range(k_dim):
+            A_out[i, k] = cand_f32[k]
+
+    return A_out
 
 
-@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_projected_gradients_parallel_jit(
     XZT64: np.ndarray,
     ZZT64: np.ndarray,
@@ -358,103 +666,41 @@ def _compute_A_projected_gradients_parallel_jit(
     rel_tol_ls: np.float32,
     rel_tol_conv: np.float32,
     use_parallel: bool = True,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> np.ndarray:
-    n_rows, k_arch = A.shape
-    c_trace = np.float64(0.0)
-    for i in range(k_arch):
-        c_trace += ZZT64[i, i]
-    mean_z_sq = c_trace / np.float64(max(k_arch, 1))
-    mu = np.float32(1.0)
-    if mean_z_sq > 1e-35 and mean_z_sq < 0.1:
-        mu = np.float32(min(max(1.0 / mean_z_sq, 1e-30), 1e30))
-    min_mu = np.float32(1e-35)
-    rss_floor = max(np.float64(1e-9) * norm_X_sq, np.float64(1e-300))
-
-    XZT = XZT64.astype(np.float32)
-    ZZT = ZZT64.astype(np.float32)
-
-    A_curr = A.copy()
-    A_cand = np.empty_like(A_curr)
-    G_buf = np.empty_like(A_curr)
-    n_chunks = (n_rows + 4095) // 4096
-    part_ATA = np.empty((n_chunks, k_arch, k_arch), dtype=np.float64)
-    part_lin = np.empty(n_chunks, dtype=np.float64)
-
-    prev_q = (
-        _eval_quad_A_parallel_into(A_curr, XZT64, ZZT64, part_ATA, part_lin)
-        if use_parallel
-        else _eval_quad_A_serial_into(A_curr, XZT64, ZZT64, part_ATA, part_lin)
-    )
-    prev_RSS = max(norm_X_sq + prev_q, np.float64(0.0))
-    rel_tol_ls64 = np.float64(rel_tol_ls)
-    rel_tol_conv64 = np.float64(rel_tol_conv)
-    use_fused_grad = k_arch <= 32
-
-    for _ in range(derivative_max_iter):
-        if use_fused_grad:
-            if use_parallel:
-                _fused_grad_A_parallel(A_curr, ZZT, XZT, G_buf)
-            else:
-                _fused_grad_A_serial(A_curr, ZZT, XZT, G_buf)
-            H = G_buf
-        else:
-            H = np.dot(A_curr, ZZT)
-            if use_parallel:
-                _project_grad_A_inplace_parallel(A_curr, H, XZT)
-            else:
-                _project_grad_A_inplace(A_curr, H, XZT)
-
-        accepted = False
-        accepted_mu = mu
-        cand_q = prev_q
-        q_bound = prev_q + rel_tol_ls64 * prev_RSS
-        for _ in range(line_search_max_iter):
-            if use_parallel:
-                _step_and_normalize_rows_into_parallel(A_curr, H, mu, A_cand)
-                cand_q = _eval_quad_A_parallel_into(A_cand, XZT64, ZZT64, part_ATA, part_lin)
-            else:
-                _step_and_normalize_rows_into(A_curr, H, mu, A_cand)
-                cand_q = _eval_quad_A_serial_into(A_cand, XZT64, ZZT64, part_ATA, part_lin)
-            if cand_q <= q_bound:
-                accepted_mu = mu
-                mu *= np.float32(1.2)
-                accepted = True
-                break
-            else:
-                mu *= np.float32(0.5)
-                if mu < min_mu:
-                    break
-
-        if not accepted:
-            if mu < min_mu:
-                break
-            continue
-
-        denom = prev_RSS if prev_RSS > rss_floor else rss_floor
-        delta_RSS = abs(prev_q - cand_q)
-        if (delta_RSS / denom) < rel_tol_conv64:
-            half_mu = np.float32(0.5) * accepted_mu
-            if half_mu >= min_mu:
-                A_half = np.empty_like(A_curr)
-                if use_parallel:
-                    _step_and_normalize_rows_into_parallel(A_curr, H, half_mu, A_half)
-                    half_q = _eval_quad_A_parallel_into(A_half, XZT64, ZZT64, part_ATA, part_lin)
-                else:
-                    _step_and_normalize_rows_into(A_curr, H, half_mu, A_half)
-                    half_q = _eval_quad_A_serial_into(A_half, XZT64, ZZT64, part_ATA, part_lin)
-                if half_q < cand_q and (abs(prev_q - half_q) / denom) >= rel_tol_conv64:
-                    A_curr = A_half
-                    prev_q = half_q
-                    prev_RSS = max(norm_X_sq + half_q, np.float64(0.0))
-                    mu = half_mu
-                    continue
-            A_curr, A_cand = A_cand, A_curr
-            break
-
-        A_curr, A_cand = A_cand, A_curr
-        prev_q = cand_q
-        prev_RSS = max(norm_X_sq + cand_q, np.float64(0.0))
-    return A_curr
+    """Parallel per-row PCHA A solver over deterministic 256-row chunks (bit-for-bit identical to serial)."""
+    n_rows, k_dim = A.shape
+    rn_arr = np.full(n_rows, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
+    if not use_parallel:
+        return _compute_A_projected_gradients_jit(
+            XZT64,
+            ZZT64,
+            norm_X_sq,
+            A,
+            derivative_max_iter,
+            line_search_max_iter,
+            rel_tol_ls,
+            rel_tol_conv,
+            rn_arr,
+        )
+    A_out = np.empty((n_rows, k_dim), dtype=np.float32)
+    chunk = 256
+    n_chunks = (n_rows + chunk - 1) // chunk
+    for c_idx in prange(n_chunks):
+        s = c_idx * chunk
+        e = min(s + chunk, n_rows)
+        A_out[s:e] = _compute_A_projected_gradients_jit(
+            XZT64[s:e],
+            ZZT64,
+            norm_X_sq,
+            A[s:e],
+            derivative_max_iter,
+            line_search_max_iter,
+            rel_tol_ls,
+            rel_tol_conv,
+            rn_arr[s:e],
+        )
+    return A_out
 
 
 @jit(nopython=True, inline="always", nogil=True)  # pragma: no cover

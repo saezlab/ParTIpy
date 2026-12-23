@@ -197,11 +197,11 @@ def _eval_quad_Z(Z: np.ndarray, AT_A64: np.ndarray, AT_WX64: np.ndarray) -> np.f
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
-def _center_XZ_stats_blocked_jit(
+def _center_XZ_stats_with_row_norms_jit(
     X: np.ndarray,
     Z: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.float64]:
-    """L2-blocked float64 centering and Gram formation without N x D float64 heap allocations."""
+) -> tuple[np.ndarray, np.ndarray, np.float64, np.ndarray]:
+    """L2-blocked float64 centering, Gram formation, and per-row ||X_i - z_mean||_2^2 without N x D float64 heap allocations."""
     n_rows, d_dim = X.shape
     k_dim = Z.shape[0]
     z_mean = np.zeros(d_dim, dtype=np.float64)
@@ -218,6 +218,7 @@ def _center_XZ_stats_blocked_jit(
             ZcT[d, k] = np.float64(Z[k, d]) - z_mean[d]
     ZZT64 = np.ascontiguousarray(np.dot(ZcT.T, ZcT))
     XZT64 = np.empty((n_rows, k_dim), dtype=np.float64)
+    xc_norms_sq = np.empty(n_rows, dtype=np.float64)
 
     blk = 4096
     Xc_buf = np.empty((min(blk, max(n_rows, 1)), d_dim), dtype=np.float64)
@@ -235,16 +236,34 @@ def _center_XZ_stats_blocked_jit(
                 v = np.float64(X[row, d]) - z_mean[d]
                 buf[i, d] = v
                 acc += v * v
+            xc_norms_sq[row] = acc
             norm_sq += acc
         XZT64[s:e] = np.dot(buf, ZcT)
+    return XZT64, ZZT64, norm_sq, xc_norms_sq
+
+
+def _center_XZ_stats_blocked_jit(
+    X: np.ndarray,
+    Z: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.float64]:
+    """L2-blocked float64 centering and Gram formation without N x D float64 heap allocations."""
+    XZT64, ZZT64, norm_sq, _ = _center_XZ_stats_with_row_norms_jit(X, Z)
     return XZT64, ZZT64, norm_sq
+
+
+def _center_XZ_stats_with_row_norms(
+    X: np.ndarray, Z: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.float64, np.ndarray]:
+    """Translate X and Z by the float64 centroid of Z and form float64 sufficient statistics plus per-row ||X_i - z_mean||_2^2."""
+    X_arr = X if (isinstance(X, np.ndarray) and X.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(X)
+    Z_arr = Z if (isinstance(Z, np.ndarray) and Z.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(Z)
+    return _center_XZ_stats_with_row_norms_jit(X_arr, Z_arr)
 
 
 def _center_XZ_stats_for_simplex_A(X: np.ndarray, Z: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.float64]:
     """Translate X and Z by the float64 centroid of Z and form float64 sufficient statistics."""
-    X_arr = X if (isinstance(X, np.ndarray) and X.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(X)
-    Z_arr = Z if (isinstance(Z, np.ndarray) and Z.flags["C_CONTIGUOUS"]) else np.ascontiguousarray(Z)
-    return _center_XZ_stats_blocked_jit(X_arr, Z_arr)
+    XZT64, ZZT64, norm_sq, _ = _center_XZ_stats_with_row_norms(X, Z)
+    return XZT64, ZZT64, norm_sq
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
@@ -340,6 +359,24 @@ def _eval_rss_from_b_stats(
     if raw_rss64 <= 1e-10 * max(norm_wx_sq, 1e-30):
         return float(_compute_RSS_AZ(X=WX, A=A_target, Z=Z32))
     return float(np.float32(raw_rss64))
+
+
+def _bulk_spread_sq(X: np.ndarray, max_rows: int = 2048) -> float:
+    """Outlier-immune, shift-invariant bulk cell spread (median squared distance to coordinate median)."""
+    n_rows = int(X.shape[0])
+    if n_rows <= 1:
+        return 0.0 if n_rows == 1 else np.inf
+    step = max(1, n_rows // max_rows)
+    S = np.asarray(X[::step], dtype=np.float64)
+    diff = S - np.median(S, axis=0)
+    sq_dists = np.einsum("ij,ij->i", diff, diff)
+    med_sq = float(np.median(sq_dists))
+    if med_sq > 0.0:
+        return med_sq
+    nz = sq_dists[sq_dists > 0.0]
+    if nz.size > 0:
+        return float(np.median(nz))
+    return 0.0 if n_rows <= 16 else np.inf
 
 
 @jit(nopython=True, inline="always", nogil=True)  # pragma: no cover

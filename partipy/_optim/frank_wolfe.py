@@ -6,7 +6,7 @@ from numba import jit, prange
 from partipy._threading import _can_use_numba_parallel
 
 from .stats import (
-    _center_XZ_stats_for_simplex_A,
+    _center_XZ_stats_with_row_norms,
     _compute_B_sufficient_stats_f64,
     _compute_fw_bulk_edge_scale,
     _eval_quad_Z,
@@ -27,9 +27,15 @@ def _fw_solve_row_chunk(
     start_i: int,
     end_i: int,
     A_out: np.ndarray,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> None:
     """Solve independent row-simplex subproblems via register-resident float64 Away-Step Frank-Wolfe."""
     k_dim = XZT64.shape[1]
+    q_max = 0.0
+    for k in range(k_dim):
+        if ZZT64[k, k] > q_max:
+            q_max = ZZT64[k, k]
+    rn_arr = np.full(end_i, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
     a_row = np.empty(k_dim, dtype=np.float64)
     h_row = np.empty(k_dim, dtype=np.float64)
     c_row = np.empty(k_dim, dtype=np.float64)
@@ -110,9 +116,16 @@ def _fw_solve_row_chunk(
                     j_max = k
 
             # Simplex Frank-Wolfe duality gap upper-bounds q(a_i) - q(a_i*);
-            # bound gap relative to row i's objective gain over its best single archetype vertex (immune to outlier-only edges)
+            # bound gap relative to row i's vertex gain and row i's own squared residual ||x_i - Z^T a_i||_2^2
             gap_fw = 2.0 * (dot_ag - min_g)
-            tol_i = min(row_gap_tol, rel_gap * (q_vertex - (2.0 * dot_ag - dot_ah)))
+            q_curr = 2.0 * dot_ag - dot_ah
+            xn_sq = rn_arr[i]
+            tol_i = min(row_gap_tol, rel_gap * (q_vertex - q_curr))
+            if xn_sq < 1e300:
+                r_curr = max(xn_sq + q_curr, 1e-14 * (xn_sq + q_max))
+                tol_r = rel_gap * r_curr
+                if tol_r < tol_i:
+                    tol_i = tol_r
             if gap_fw <= max(tol_i, gap_floor):
                 break
 
@@ -248,6 +261,7 @@ def _compute_A_frank_wolfe_serial_jit(
     A: np.ndarray,
     derivative_max_iter: np.int32,
     rel_tol_conv: np.float32,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> np.ndarray:
     """Serial register-resident Away-Step Frank-Wolfe for A (isolated Numba disk cache index)."""
     n_rows, k_dim = A.shape
@@ -263,7 +277,8 @@ def _compute_A_frank_wolfe_serial_jit(
     gap_floor = 1e-15 * q_max
     curv_tol = max(1e-18 * scale, 1e-300)
     eff_iters = 0 if (degenerate or int(derivative_max_iter) <= 0) else int(derivative_max_iter)
-    _fw_solve_row_chunk(XZT64, ZZT64, A, eff_iters, row_gap_tol, rel_gap, gap_floor, curv_tol, 0, n_rows, A_out)
+    rn_arr = np.full(n_rows, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
+    _fw_solve_row_chunk(XZT64, ZZT64, A, eff_iters, row_gap_tol, rel_gap, gap_floor, curv_tol, 0, n_rows, A_out, rn_arr)
     return A_out
 
 
@@ -274,6 +289,7 @@ def _compute_A_frank_wolfe_parallel_jit(
     A: np.ndarray,
     derivative_max_iter: np.int32,
     rel_tol_conv: np.float32,
+    xc_norms_sq: np.ndarray | None = None,
 ) -> np.ndarray:
     """Parallel register-resident Away-Step Frank-Wolfe for A over 512-row chunks (isolated Numba disk cache index)."""
     n_rows, k_dim = A.shape
@@ -289,12 +305,13 @@ def _compute_A_frank_wolfe_parallel_jit(
     gap_floor = 1e-15 * q_max
     curv_tol = max(1e-18 * scale, 1e-300)
     eff_iters = 0 if (degenerate or int(derivative_max_iter) <= 0) else int(derivative_max_iter)
+    rn_arr = np.full(n_rows, np.inf, dtype=np.float64) if xc_norms_sq is None else xc_norms_sq
     chunk = 512
     n_chunks = (n_rows + chunk - 1) // chunk
     for c_idx in prange(n_chunks):
         s = c_idx * chunk
         e = min(s + chunk, n_rows)
-        _fw_solve_row_chunk(XZT64, ZZT64, A, eff_iters, row_gap_tol, rel_gap, gap_floor, curv_tol, s, e, A_out)
+        _fw_solve_row_chunk(XZT64, ZZT64, A, eff_iters, row_gap_tol, rel_gap, gap_floor, curv_tol, s, e, A_out, rn_arr)
     return A_out
 
 
@@ -313,7 +330,7 @@ def _compute_A_frank_wolfe(
     derivative_max_iter_i32 = np.int32(derivative_max_iter)
     rel_tol_conv_f32 = np.float32(rel_tol_conv)
 
-    XZT64, ZZT64, _ = _center_XZ_stats_for_simplex_A(X, Z)
+    XZT64, ZZT64, _, xc_norms_sq = _center_XZ_stats_with_row_norms(X, Z)
     A_arr = np.ascontiguousarray(A, dtype=np.float32)
 
     if _can_use_numba_parallel(A_arr.shape[0], min_work=4096):
@@ -323,6 +340,7 @@ def _compute_A_frank_wolfe(
             A=A_arr,
             derivative_max_iter=derivative_max_iter_i32,
             rel_tol_conv=rel_tol_conv_f32,
+            xc_norms_sq=xc_norms_sq,
         )
     return _compute_A_frank_wolfe_serial_jit(
         XZT64=XZT64,
@@ -330,6 +348,7 @@ def _compute_A_frank_wolfe(
         A=A_arr,
         derivative_max_iter=derivative_max_iter_i32,
         rel_tol_conv=rel_tol_conv_f32,
+        xc_norms_sq=xc_norms_sq,
     )
 
 

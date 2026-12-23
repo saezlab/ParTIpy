@@ -14,7 +14,7 @@ from scipy.spatial.distance import cdist
 from tqdm import tqdm
 
 from ._docs import docs
-from ._threading import _capped_threadpool_limits
+from ._threading import _capped_threadpool_limits, _resolve_n_jobs
 from .arch import AA
 from .io import ensure_archetype_config_keys
 from .schema import (
@@ -66,7 +66,7 @@ def set_obsm(adata: anndata.AnnData, obsm_key: str, n_dimensions: int | list[int
     if obsm_key not in adata.obsm:
         raise ValueError(f"'{obsm_key}' not found in adata.obsm. Available keys are: {list(adata.obsm.keys())}")
 
-    available_dim = adata.obsm[obsm_key].shape[1]
+    available_dim = int(np.asarray(adata.obsm[obsm_key]).shape[1])
 
     if isinstance(n_dimensions, int):
         if n_dimensions < 1:
@@ -158,7 +158,7 @@ def _validate_aa_config(adata: anndata.AnnData) -> None:
     if obsm_key not in adata.obsm:
         raise ValueError(f"'{obsm_key}' not found in `adata.obsm`. Available keys: {list(adata.obsm.keys())}")
 
-    available_dim = adata.obsm[obsm_key].shape[1]
+    available_dim = int(np.asarray(adata.obsm[obsm_key]).shape[1])
     if len(n_dimensions) == 0:
         raise ValueError(f"Configured `n_dimensions` for `adata.obsm['{obsm_key}']` must not be empty.")
     if min(n_dimensions) < 0 or max(n_dimensions) >= available_dim:
@@ -275,7 +275,7 @@ def compute_selection_metrics(
     verbose: bool = False,
     force_recompute: bool = False,
     *,
-    n_jobs: int = -1,
+    n_jobs: int | None = None,
     **optim_kwargs,
 ) -> None | pd.DataFrame:
     """
@@ -317,6 +317,8 @@ def compute_selection_metrics(
         Whether to run AA in verbose mode.
     force_recompute : bool, default `False`
         Recompute metrics even if cached results for the configuration exist.
+    n_jobs : int | None, default `None`
+        Number of parallel restart workers. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
     **optim_kwargs :
         Additional keyword arguments forwarded to the `AA` class.
 
@@ -330,6 +332,7 @@ def compute_selection_metrics(
 
     if n_restarts < 1:
         raise ValueError("`n_restarts` must be at least 1.")
+    _resolve_n_jobs(n_jobs, n_restarts)
 
     n_archetypes_seq = _validate_n_archetype_list(
         min_k=min_k,
@@ -340,7 +343,7 @@ def compute_selection_metrics(
 
     obsm_key = adata.uns["AA_config"]["obsm_key"]
     n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X = adata.obsm[obsm_key][:, n_dimensions].astype(np.float32)
+    X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
 
     init = _normalize_init_literal(init)
     optim = _normalize_optim_literal(optim)
@@ -568,7 +571,7 @@ def compute_bootstrap_variance(
     seed: int = 42,
     save_to_anndata: bool = True,
     return_result: bool = False,
-    n_jobs: int = -1,
+    n_jobs: int | None = None,
     verbose: bool = False,
     force_recompute: bool = False,
     **optim_kwargs,
@@ -594,8 +597,8 @@ def compute_bootstrap_variance(
     %(seed)s
     save_to_anndata : bool, default `True`
         Whether to save the results to `adata.uns["AA_bootstrap"]`. If `False`, the result is returned.
-    n_jobs : int, default `-1`
-        The number of jobs to run in parallel. `-1` uses all available cores.
+    n_jobs : int | None, default `None`
+        Number of parallel workers. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
     verbose : bool, default `False`
         Whether to print the progress
     force_recompute : bool, default `False`
@@ -616,6 +619,9 @@ def compute_bootstrap_variance(
     """
     # input validation
     _validate_aa_config(adata=adata)
+    if n_bootstrap < 1:
+        raise ValueError("`n_bootstrap` must be at least 1.")
+    eff_jobs = _resolve_n_jobs(n_jobs, n_bootstrap)
 
     n_archetypes_list = _validate_n_archetype_list(
         min_k=None,
@@ -626,11 +632,11 @@ def compute_bootstrap_variance(
 
     obsm_key = adata.uns["AA_config"]["obsm_key"]
     n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
 
     n_samples, n_features = X.shape
-    rng = np.random.default_rng(seed)
 
+    bootstrap_store: dict[Any, Any] | None = None
     if save_to_anndata:
         ensure_archetype_config_keys(adata, uns_keys=("AA_bootstrap",))
         if "AA_bootstrap" not in adata.uns.keys():
@@ -710,11 +716,18 @@ def compute_bootstrap_variance(
             **optim_kwargs,
         )
 
-        idx_bootstrap = rng.choice(n_samples, size=(n_bootstrap, n_samples), replace=True)
+        seed_u64 = int(seed) & ((1 << 64) - 1)
+        child_seqs = np.random.SeedSequence([int(n_archetypes), seed_u64]).spawn(n_bootstrap)
+        boot_seed_pairs = [
+            (int(st[0]), int(st[1])) for cs in child_seqs for st in (cs.generate_state(2, dtype=np.uint32),)
+        ]
 
-        def compute_bootstrap_z(idx, n_archetypes=n_archetypes):
-            thread_cap = 1 if n_jobs != 1 else (2 if (n_samples * n_features) < 200_000 else 4)
+        def compute_bootstrap_z(seed_pair: tuple[int, int], n_archetypes: int = n_archetypes) -> np.ndarray:
+            resample_seed, fit_seed = seed_pair
+            thread_cap = 1 if eff_jobs != 1 else (2 if (n_samples * n_features) < 200_000 else 4)
             with _capped_threadpool_limits(thread_cap):
+                rng_boot = np.random.default_rng(resample_seed)
+                idx = rng_boot.choice(n_samples, size=n_samples, replace=True)
                 return (
                     AA(
                         n_archetypes=n_archetypes,
@@ -728,27 +741,27 @@ def compute_bootstrap_variance(
                         coreset_fraction=coreset_fraction if coreset_fraction is not None else 0.1,
                         coreset_size=coreset_size,
                         delta=delta,
-                        seed=seed,
+                        seed=fit_seed,
                         **optim_kwargs,
                     )
                     .fit(X[idx, :])
                     .Z
                 )
 
-        if n_jobs == 1:
-            iter_indices = (
-                tqdm(idx_bootstrap, total=n_bootstrap, desc=f"Testing {n_archetypes} Archetypes")
+        if eff_jobs == 1:
+            iter_seeds = (
+                tqdm(boot_seed_pairs, total=n_bootstrap, desc=f"Testing {n_archetypes} Archetypes")
                 if verbose
-                else idx_bootstrap
+                else boot_seed_pairs
             )
-            Z_list = [compute_bootstrap_z(idx) for idx in iter_indices]
+            Z_list = [compute_bootstrap_z(sp) for sp in iter_seeds]
         elif verbose:
-            Z_list = Parallel(n_jobs=n_jobs)(
-                delayed(compute_bootstrap_z)(idx)
-                for idx in tqdm(idx_bootstrap, total=n_bootstrap, desc=f"Testing {n_archetypes} Archetypes")
+            Z_list = Parallel(n_jobs=eff_jobs)(
+                delayed(compute_bootstrap_z)(sp)
+                for sp in tqdm(boot_seed_pairs, total=n_bootstrap, desc=f"Testing {n_archetypes} Archetypes")
             )
         else:
-            Z_list = Parallel(n_jobs=n_jobs)(delayed(compute_bootstrap_z)(idx) for idx in idx_bootstrap)
+            Z_list = Parallel(n_jobs=eff_jobs)(delayed(compute_bootstrap_z)(sp) for sp in boot_seed_pairs)
 
         Z_list = [_align_archetypes(ref_arch=ref_Z.copy(), query_arch=query_Z.copy()) for query_Z in Z_list]
 
@@ -780,7 +793,7 @@ def compute_bootstrap_variance(
         archetype_variance_map = dict(zip(np.arange(n_archetypes), var_per_archetype, strict=False))
         bootstrap_df["variance_per_archetype"] = bootstrap_df["archetype"].astype(int).map(archetype_variance_map)
 
-        if save_to_anndata:
+        if save_to_anndata and bootstrap_store is not None:
             bootstrap_store[archetype_config] = bootstrap_df
 
         if return_result:
@@ -847,20 +860,21 @@ def _prune_interior_points_exact(points: np.ndarray, *, min_points_for_pruning: 
             d0 = np.zeros(dim, dtype=np.float64)
             d0[0] = 1.0
         else:
-            d0 = rng.standard_normal(dim)
+            d0 = rng.standard_normal(size=(dim,))
         v_indices = [int(np.argmax(np.sum(pts64 * d0, axis=1)))]
         v0 = pts64[v_indices[0]]
         basis: list[np.ndarray] = []
 
         for step in range(dim):
+            dir_vec: np.ndarray
             if step == 0:
                 dir_vec = -(pts64[v_indices[0]] - pts64.mean(axis=0))
                 if np.linalg.norm(dir_vec) <= 1e-12:
-                    dir_vec = rng.standard_normal(dim)
+                    dir_vec = rng.standard_normal(size=(dim,))
             else:
-                dir_vec = rng.standard_normal(dim)
+                dir_vec = rng.standard_normal(size=(dim,))
                 for b_vec in basis:
-                    dir_vec = dir_vec - np.dot(dir_vec, b_vec) * b_vec
+                    dir_vec = dir_vec - float(np.dot(dir_vec, b_vec)) * b_vec
                 norm_d = float(np.linalg.norm(dir_vec))
                 if norm_d <= 1e-12:
                     break
@@ -1014,7 +1028,7 @@ def compute_t_ratio(
     n_dimensions = list(config.n_dimensions)
     if obsm_key not in adata.obsm:
         raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
 
     Z = payload["Z"]
     if Z.shape[0] <= 2:
@@ -1041,7 +1055,7 @@ def t_ratio_significance(
     *,
     n_iter: int = 100,
     seed: int = 42,
-    n_jobs: int = -1,
+    n_jobs: int | None = None,
     max_hull_dim: int | None = 8,
     save_permutation_results: bool = False,
     result_filters: Mapping[str, Any] | None = None,
@@ -1057,8 +1071,8 @@ def t_ratio_significance(
     n_iter : int, default `100`
         Number of randomized datasets to generate.
     %(seed)s
-    n_jobs : int, default `-1`
-        Number of jobs for parallelization. Use -1 to use all available cores.
+    n_jobs : int | None, default `None`
+        Number of jobs for parallelization. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
     result_filters : Mapping[str, Any] | None, optional
         Filters forwarded to :func:`~partipy.get_aa_result` to select which cached AA result is evaluated when multiple
         configurations are present.
@@ -1070,6 +1084,9 @@ def t_ratio_significance(
     """
     # input validation
     _validate_aa_config(adata=adata)
+    if n_iter < 1:
+        raise ValueError("`n_iter` must be at least 1.")
+    eff_jobs = _resolve_n_jobs(n_jobs, n_iter)
 
     t_ratio = compute_t_ratio(
         adata,
@@ -1085,7 +1102,7 @@ def t_ratio_significance(
     n_dimensions = list(config.n_dimensions)
     if obsm_key not in adata.obsm:
         raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
 
     rss_full_val = payload.get("RSS_full")
     if rss_full_val is not None:
@@ -1125,7 +1142,7 @@ def t_ratio_significance(
     rng_list = [np.random.default_rng(rng_master.integers(int(1e9))) for _ in range(n_iter)]
 
     def compute_randomized_metrics(rng_inner):
-        thread_cap = 1 if n_jobs != 1 else 4
+        thread_cap = 1 if eff_jobs != 1 else 4
         with _capped_threadpool_limits(thread_cap):
             X_perm = np.empty_like(X, order="F")
             for col_idx in range(n_features):
@@ -1138,10 +1155,10 @@ def t_ratio_significance(
             t_ratio_perm = _compute_t_ratio(X_perm, Z_perm, max_hull_dim=max_hull_dim)
             return t_ratio_perm, rss_perm
 
-    if n_jobs == 1:
+    if eff_jobs == 1:
         results = [compute_randomized_metrics(rng) for rng in tqdm(rng_list, desc="Randomizing")]
     else:
-        results = Parallel(n_jobs=n_jobs)(
+        results = Parallel(n_jobs=eff_jobs)(
             delayed(compute_randomized_metrics)(rng) for rng in tqdm(rng_list, desc="Randomizing")
         )
 
@@ -1208,7 +1225,7 @@ def compute_archetypes(
     delta: float = 0.0,
     verbose: bool | None = None,
     seed: int = 42,
-    n_jobs: int = -1,
+    n_jobs: int | None = None,
     save_to_anndata: bool = True,
     return_result: bool = False,
     archetypes_only: bool = False,
@@ -1243,8 +1260,8 @@ def compute_archetypes(
     %(delta)s
     %(verbose)s
     %(seed)s
-    n_jobs : int, default `-1`
-        Number of jobs for parallel computation. `-1` uses all available cores.
+    n_jobs : int | None, default `None`
+        Number of jobs for parallel computation. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
     save_to_anndata : bool, default `True`
         Whether to save the results to the AnnData object. If False, the results are returned as a tuple. If
         `adata` is not an AnnData object, this is ignored.
@@ -1286,6 +1303,9 @@ def compute_archetypes(
     """
     # Input validation
     _validate_aa_config(adata=adata)
+    if n_restarts < 1:
+        raise ValueError("`n_restarts` must be at least 1.")
+    eff_jobs = _resolve_n_jobs(n_jobs, n_restarts)
 
     rng = np.random.default_rng(seed)
     seeds = rng.choice(a=int(1e9), size=n_restarts, replace=False)
@@ -1303,8 +1323,7 @@ def compute_archetypes(
     # Extract the data matrix used to fit the archetypes
     obsm_key = adata.uns["AA_config"]["obsm_key"]
     n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X = adata.obsm[obsm_key][:, n_dimensions]
-    X = X.astype(np.float32)
+    X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
 
     # Generate hash for the optimization and data parameters
     archetype_config = ArchetypeConfig(
@@ -1354,7 +1373,7 @@ def compute_archetypes(
 
     # ------------------ compute (cache miss or forced) ------------------
     def _compute_archetypes_single(seed_val: int):
-        thread_cap = 1 if n_jobs != 1 else (2 if X.size < 200_000 else 4)
+        thread_cap = 1 if eff_jobs != 1 else (2 if X.size < 200_000 else 4)
         with _capped_threadpool_limits(thread_cap):
             model = AA(
                 n_archetypes=n_archetypes,
@@ -1383,10 +1402,10 @@ def compute_archetypes(
                 "seed": seed_val,
             }
 
-    if n_jobs == 1:
+    if eff_jobs == 1:
         results_list = [_compute_archetypes_single(seed_val=s) for s in seeds]
     else:
-        results_list = Parallel(n_jobs=n_jobs)(delayed(_compute_archetypes_single)(seed_val=s) for s in seeds)
+        results_list = Parallel(n_jobs=eff_jobs)(delayed(_compute_archetypes_single)(seed_val=s) for s in seeds)
 
     # Select the best restart (lowest final robust M-estimator loss when weighted, highest R^2 otherwise)
     if weight is not None:

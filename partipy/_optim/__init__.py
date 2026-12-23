@@ -34,6 +34,7 @@ from .frank_wolfe import (
 from .nnls import (
     _compute_A_regularized_nnls,
     _compute_B_regularized_nnls,
+    _solve_nnls_checked,
 )
 from .pcha import (
     _b_commit_accepted_parallel,
@@ -70,8 +71,11 @@ from .pcha import (
     _step_and_normalize_rows_into_parallel,
 )
 from .stats import (
+    _bulk_spread_sq,
     _center_XZ_stats_blocked_jit,
     _center_XZ_stats_for_simplex_A,
+    _center_XZ_stats_with_row_norms,
+    _center_XZ_stats_with_row_norms_jit,
     _centered_mean_sq_f64,
     _compute_alpha,
     _compute_alpha_jit,
@@ -106,8 +110,11 @@ __all__ = [
     "_b_ls_trial_tiled_parallel",
     "_b_ls_trial_tiled_serial",
     "_build_unit_linf_MT_f32",
+    "_bulk_spread_sq",
     "_center_XZ_stats_blocked_jit",
     "_center_XZ_stats_for_simplex_A",
+    "_center_XZ_stats_with_row_norms",
+    "_center_XZ_stats_with_row_norms_jit",
     "_centered_mean_sq_f64",
     "_compute_A_active_set",
     "_compute_A_active_set_jit",
@@ -157,6 +164,7 @@ __all__ = [
     "_project_point_onto_conv_X_active_set",
     "_select_top_neg_candidates_f32",
     "_select_top_neg_candidates_f64",
+    "_solve_nnls_checked",
     "_solve_spd_two_rhs",
     "_step_and_normalize_one_row",
     "_step_and_normalize_rows",
