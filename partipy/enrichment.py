@@ -18,6 +18,17 @@ from .io import ensure_archetype_config_keys
 from .paretoti import _resolve_aa_result, _validate_aa_config, _validate_aa_results, get_aa_cell_weights
 
 
+def _extract_obsm_matrix(adata: anndata.AnnData, obsm_key: str, n_dimensions: list[int]) -> np.ndarray:
+    """Extract selected embedding dimensions from ``adata.obsm[obsm_key]`` as a dense 2D float64 array."""
+    obsm_raw = adata.obsm[obsm_key]
+    if sp.issparse(obsm_raw):
+        obsm_sp: Any = obsm_raw
+        obsm_arr = np.asarray(obsm_sp.toarray(), dtype=np.float64)
+    else:
+        obsm_arr = np.asarray(obsm_raw, dtype=np.float64)
+    return obsm_arr[:, n_dimensions]
+
+
 def compute_archetype_weights(
     adata: anndata.AnnData,
     mode: str = "automatic",
@@ -59,28 +70,78 @@ def compute_archetype_weights(
 
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X_arr = _extract_obsm_matrix(adata, obsm_key, n_dimensions)
     Z = payload.get("Z")
     if Z is None:
         raise ValueError("Matched AA payload does not contain 'Z'.")
+    Z_arr = np.asarray(Z, dtype=np.float64)
+
+    if X_arr.shape[0] == 0 or Z_arr.shape[0] == 0:
+        raise ValueError("Input coordinates `X` and archetype coordinates `Z` must be non-empty.")
+    if not (np.all(np.isfinite(X_arr)) and np.all(np.isfinite(Z_arr))):
+        raise ValueError("Input coordinates `X` and archetype coordinates `Z` must contain only finite values.")
 
     # Calculate or validate length_scale based on mode
     if mode == "automatic":
-        centroid = np.mean(X, axis=0).reshape(1, -1)
-        length_scale = np.median(cdist(centroid, Z)) / 2
+        centroid = np.mean(X_arr, axis=0, keepdims=True)
+        ls_val = float(np.median(cdist(centroid, Z_arr)) / 2.0)
     elif mode == "manual":
         if length_scale is None:
             raise ValueError("For 'manual' mode, 'length_scale' must be provided.")
+        if (
+            isinstance(length_scale, bool)
+            or not isinstance(length_scale, (int, float, np.number))
+            or not np.isfinite(length_scale)
+            or float(length_scale) <= 0.0
+        ):
+            raise ValueError("`length_scale` must be a finite positive number.")
+        ls_val = float(length_scale)
     else:
         raise ValueError("Mode must be either 'automatic' or 'manual'.")
-    print(f"Applied length scale is {length_scale:.2f}.")
+    print(f"Applied length scale is {ls_val:.2f}.")
 
-    # Weight calculation
-    euclidean_dist = cdist(X, Z)
-    weights = np.exp(-(euclidean_dist**2) / (2 * length_scale**2))  # type: ignore[operator]
-    weights /= weights.sum(axis=1, keepdims=True)  # weights per cell sum to 1
-    weights /= weights.sum(axis=0, keepdims=True)  # weights per archetype sum to 1
-    weights = weights.astype(np.float32)
+    # Weight calculation with two-stage log-sum-exp stabilization in float64
+    n_cells = X_arr.shape[0]
+    n_arch = Z_arr.shape[0]
+    if not np.isfinite(ls_val) or ls_val <= 0.0:
+        # Degenerate zero-spread automatic mode: uniform 1/K row affinities -> 1/N after column normalization
+        weights = np.full((n_cells, n_arch), 1.0 / float(n_cells), dtype=np.float32)
+    else:
+        euclidean_dist = cdist(X_arr, Z_arr)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            d_min = np.min(euclidean_dist, axis=1, keepdims=True)
+            diff_scaled = (euclidean_dist - d_min) / ls_val
+            sum_scaled = (euclidean_dist + d_min) / ls_val
+            log_affinities = np.where(
+                euclidean_dist <= d_min,
+                0.0,
+                -0.5 * diff_scaled * sum_scaled,
+            )
+            row_affinities = np.exp(log_affinities)
+            row_sums = row_affinities.sum(axis=1, keepdims=True)
+            log_row_weights = log_affinities - np.log(row_sums)
+
+            col_max = np.max(log_row_weights, axis=0, keepdims=True)
+            finite_col = np.isfinite(col_max)
+            shifted_col = np.where(finite_col, log_row_weights - col_max, -np.inf)
+            col_weights = np.exp(shifted_col)
+
+            if not np.all(finite_col):
+                delta_sq = (euclidean_dist - d_min) * (euclidean_dist + d_min)
+                for k_idx in np.where(~finite_col[0])[0]:
+                    min_delta = np.min(delta_sq[:, k_idx])
+                    if np.isfinite(min_delta):
+                        col_weights[:, k_idx] = (delta_sq[:, k_idx] <= min_delta).astype(np.float64)
+                    else:
+                        col_weights[:, k_idx] = 1.0
+
+            col_sums = col_weights.sum(axis=0, keepdims=True)
+            weights_f64 = np.where(
+                col_sums > 0.0,
+                col_weights / np.where(col_sums > 0.0, col_sums, 1.0),
+                1.0 / float(n_cells),
+            )
+        weights = weights_f64.astype(np.float32)
 
     if save_to_anndata:
         ensure_archetype_config_keys(adata, uns_keys=("AA_cell_weights",))
@@ -124,8 +185,8 @@ def compute_archetype_expression(
         A DataFrame of shape (n_archetypes, n_genes) with weighted pseudobulk expression profiles.
     """
     filters = dict(result_filters or {})
-    cfg, weights = get_aa_cell_weights(adata, return_config=True, **filters)
-    weights = weights.T
+    _, weights = get_aa_cell_weights(adata, return_config=True, **filters)
+    weights_t = np.asarray(weights).T
 
     if layer is None:
         expr = adata.X
@@ -134,12 +195,100 @@ def compute_archetype_expression(
     else:
         expr = adata.layers[layer]
 
-    pseudobulk = weights @ expr
+    if expr is None:
+        raise ValueError("Expression matrix is None.")
+    if weights_t.shape[1] != expr.shape[0]:
+        raise ValueError(
+            f"Cached cell weights have {weights_t.shape[1]} cells, which does not match "
+            f"the expression matrix ({expr.shape[0]} cells)."
+        )
+
+    if sp.issparse(expr):
+        expr_sp: Any = expr
+        pseudobulk = np.asarray(weights_t @ expr_sp)
+    else:
+        expr_arr = np.asarray(expr)
+        if expr_arr.dtype == np.float16:
+            expr_arr = expr_arr.astype(np.float32)
+        pseudobulk = np.asarray(weights_t @ expr_arr)
 
     pseudobulk_df = pd.DataFrame(pseudobulk, columns=adata.var_names)
     pseudobulk_df.columns.name = None
 
     return pseudobulk_df
+
+
+def _prepare_process_enrichment_tables(
+    est: pd.DataFrame,
+    pval: pd.DataFrame,
+    n: int,
+    p_threshold: float,
+) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray, list[Any], list[Any]]:
+    """Validate process enrichment inputs and return transposed float64 tables with resolved keys."""
+    if not ((p_threshold > 0.0) and (p_threshold <= 1.0)):
+        raise ValueError("`p_threshold` must be a valid p value")
+    if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or int(n) < 1:
+        raise ValueError("`n` must be an integer >= 1.")
+    if est.shape != pval.shape:
+        raise ValueError("`est` and `pval` must have the same shape.")
+    if not est.index.is_unique or not pval.index.is_unique:
+        raise ValueError("`est` and `pval` must have unique archetype index labels.")
+    if not est.columns.is_unique or not pval.columns.is_unique:
+        raise ValueError("`est` and `pval` must have unique process column names.")
+
+    if not est.index.equals(pval.index):
+        if set(est.index.tolist()) != set(pval.index.tolist()):
+            raise ValueError("`est` and `pval` must have matching archetype index labels.")
+        pval = pval.loc[est.index]
+    if not est.columns.equals(pval.columns):
+        if set(est.columns.tolist()) != set(pval.columns.tolist()):
+            raise ValueError("`est` and `pval` must have matching process column names.")
+        pval = pval.loc[:, est.columns]
+
+    archetype_columns = est.index.tolist()
+    if any(col in {"Process", "specificity"} for col in archetype_columns):
+        raise ValueError("Archetype index labels must not use reserved names 'Process' or 'specificity'.")
+
+    proc_index = pd.Index(est.columns.tolist()) if isinstance(est.columns, pd.CategoricalIndex) else est.columns.copy()
+    arch_index = pd.Index(archetype_columns)
+
+    est_vals = est.to_numpy(dtype=np.float64)
+    pval_vals = pval.to_numpy(dtype=np.float64)
+    est_t = pd.DataFrame(est_vals.T, index=proc_index, columns=arch_index)
+    pval_t = pd.DataFrame(pval_vals.T, index=proc_index, columns=arch_index)
+
+    n_arch = len(archetype_columns)
+    is_default_zero_based = archetype_columns == list(range(n_arch)) or archetype_columns == [
+        str(i) for i in range(n_arch)
+    ]
+    result_keys: list[Any] = list(range(n_arch)) if is_default_zero_based else list(archetype_columns)
+    return est_t, pval_t, pval_vals, archetype_columns, result_keys
+
+
+def _build_archetype_process_df(
+    est_t: pd.DataFrame,
+    pval_t: pd.DataFrame,
+    sig_mask: np.ndarray,
+    archetype_column: Any,
+    archetype_columns: list[Any],
+) -> pd.DataFrame:
+    """Construct the filtered process table with specificity, ``act_*``, and ``pval_*`` columns for one archetype."""
+    top_processes = est_t.loc[sig_mask].copy()
+    top_processes_pval = pval_t.loc[sig_mask]
+
+    arch_z_score = top_processes[[archetype_column]].to_numpy(dtype=np.float64)
+    other_cols = [c for c in archetype_columns if c != archetype_column]
+    if other_cols:
+        other_z_scores = top_processes[other_cols].to_numpy(dtype=np.float64)
+        top_processes["specificity"] = (arch_z_score - other_z_scores).min(axis=1)
+    else:
+        top_processes["specificity"] = arch_z_score[:, 0]
+
+    for col in archetype_columns:
+        top_processes[f"act_{col}"] = top_processes[col]
+        top_processes[f"pval_{col}"] = top_processes_pval[col]
+
+    return top_processes
 
 
 def extract_enriched_processes(
@@ -148,7 +297,7 @@ def extract_enriched_processes(
     order: str = "desc",
     n: int = 20,
     p_threshold: float = 0.05,
-) -> dict[int, pd.DataFrame]:
+) -> dict[Any, pd.DataFrame]:
     """
     Extract top enriched biological processes for each archetype based on significance and enrichment score.
 
@@ -178,8 +327,9 @@ def extract_enriched_processes(
 
     Returns
     -------
-    dict[int, pd.DataFrame]
-        A dictionary mapping each archetype index to a DataFrame of the top `n` enriched processes.
+    dict[Any, pd.DataFrame]
+        A dictionary mapping each archetype key (`0..K-1` for default `0..K-1` / `"0".."K-1"` indices,
+        or the custom label in `est.index` otherwise) to a DataFrame of the top `n` enriched processes.
         Each DataFrame has the following columns:
         - "Process": Name of the biological process.
         - "{archetype indices}": Enrichment score for that process.
@@ -187,40 +337,34 @@ def extract_enriched_processes(
         - "pval_{archetype indices}": P-values corresponding to each enrichment score.
         - "specificity": A score indicating how uniquely enriched the process is in the given archetype.
     """
-    # Validate input
-    if not ((p_threshold > 0.0) and (p_threshold <= 1.0)):
-        raise ValueError("`p_threshold` must be a valid p value")
-    if est.shape != pval.shape:
-        raise ValueError("`est` and `pval` must have the same shape.")
-
     if order not in ["desc", "asc"]:
         raise ValueError("`order` must be either 'desc' or 'asc'.")
 
-    results = {}
-    for arch_idx in range(est.shape[0]):
-        # Filter processes based on p-value threshold
-        significant_processes = pval.columns[pval.iloc[arch_idx] < p_threshold]
+    est_t, pval_t, pval_vals, archetype_columns, result_keys = _prepare_process_enrichment_tables(
+        est=est,
+        pval=pval,
+        n=n,
+        p_threshold=p_threshold,
+    )
 
-        # compute specificity score
-        top_processes = est[significant_processes].T
-        top_processes_pval = pval[significant_processes].T
-        archetype_column = est.index[arch_idx]
-        archetype_columns = top_processes.columns.to_list()
+    results: dict[Any, pd.DataFrame] = {}
+    n_int = int(n)
+    for arch_idx, archetype_column in enumerate(archetype_columns):
+        sig_mask = pval_vals[arch_idx] < p_threshold
+        top_processes = _build_archetype_process_df(
+            est_t=est_t,
+            pval_t=pval_t,
+            sig_mask=sig_mask,
+            archetype_column=archetype_column,
+            archetype_columns=archetype_columns,
+        )
 
-        arch_z_score = top_processes[[archetype_column]].values
-        other_z_scores = top_processes[[c for c in top_processes.columns if c != archetype_column]].values
-        top_processes["specificity"] = (arch_z_score - other_z_scores).min(axis=1)
-        for col in archetype_columns:
-            top_processes[f"act_{col}"] = top_processes[col]
-            top_processes[f"pval_{col}"] = top_processes_pval[col]
-
-        # filter
         if order == "desc":
-            top_processes = top_processes.nlargest(n=n, columns=archetype_column).reset_index(names="Process")
+            top_processes = top_processes.nlargest(n=n_int, columns=archetype_column).reset_index(names="Process")
         else:
-            top_processes = top_processes.nsmallest(n=n, columns=archetype_column).reset_index(names="Process")
+            top_processes = top_processes.nsmallest(n=n_int, columns=archetype_column).reset_index(names="Process")
 
-        results[arch_idx] = top_processes
+        results[result_keys[arch_idx]] = top_processes
 
     return results
 
@@ -230,7 +374,7 @@ def extract_specific_processes(
     pval: pd.DataFrame,
     n: int = 20,
     p_threshold: float = 0.05,
-) -> dict[int, pd.DataFrame]:
+) -> dict[Any, pd.DataFrame]:
     """
     Extract the top biological processes that are uniquely enriched in each archetype.
 
@@ -255,8 +399,9 @@ def extract_specific_processes(
 
     Returns
     -------
-    dict : [int, pd.DataFrame]
-        A dictionary mapping each archetype index to a DataFrame containing the top `n` processes
+    dict[Any, pd.DataFrame]
+        A dictionary mapping each archetype key (`0..K-1` for default `0..K-1` / `"0".."K-1"` indices,
+        or the custom label in `est.index` otherwise) to a DataFrame containing the top `n` processes
         specific to that archetype. Each DataFrame includes:
         - "Process": Name of the biological process.
         - "{archetype indices}": Enrichment score in the given archetype.
@@ -264,32 +409,26 @@ def extract_specific_processes(
         - "pval_{archetype indices}": P-values corresponding to each enrichment score.
         - "specificity": Score indicating how uniquely enriched the process is compared to other archetypes.
     """
-    # Validate input
-    if not ((p_threshold > 0.0) and (p_threshold <= 1.0)):
-        raise ValueError("`p_threshold` must be a valid p value")
-    if est.shape != pval.shape:
-        raise ValueError("`est` and `pval` must have the same shape.")
+    est_t, pval_t, pval_vals, archetype_columns, result_keys = _prepare_process_enrichment_tables(
+        est=est,
+        pval=pval,
+        n=n,
+        p_threshold=p_threshold,
+    )
 
-    results = {}
-    for arch_idx in range(est.shape[0]):
-        # Filter processes based on p-value threshold
-        significant_processes = pval.columns[pval.iloc[arch_idx] < p_threshold]
-
-        # compute specificity score
-        top_processes = est[significant_processes].T
-        top_processes_pval = pval[significant_processes].T
-        archetype_column = est.index[arch_idx]
-        archetype_columns = top_processes.columns.to_list()
-
-        arch_z_score = top_processes[[archetype_column]].values
-        other_z_scores = top_processes[[c for c in top_processes.columns if c != archetype_column]].values
-        top_processes["specificity"] = (arch_z_score - other_z_scores).min(axis=1)
-        for col in archetype_columns:
-            top_processes[f"act_{col}"] = top_processes[col]
-            top_processes[f"pval_{col}"] = top_processes_pval[col]
-        top_processes = top_processes.nlargest(n=n, columns="specificity").reset_index(names="Process")
-
-        results[arch_idx] = top_processes.copy()
+    results: dict[Any, pd.DataFrame] = {}
+    n_int = int(n)
+    for arch_idx, archetype_column in enumerate(archetype_columns):
+        sig_mask = pval_vals[arch_idx] < p_threshold
+        top_processes = _build_archetype_process_df(
+            est_t=est_t,
+            pval_t=pval_t,
+            sig_mask=sig_mask,
+            archetype_column=archetype_column,
+            archetype_columns=archetype_columns,
+        )
+        top_processes = top_processes.nlargest(n=n_int, columns="specificity").reset_index(names="Process")
+        results[result_keys[arch_idx]] = top_processes.copy()
 
     return results
 
@@ -340,7 +479,7 @@ def compute_meta_enrichment(
     """
     if meta_col not in adata.obs:
         raise ValueError("Metadata column does not exist")
-    metadata = adata.obs[meta_col]
+    metadata: pd.Series[Any] = pd.Series(adata.obs[meta_col])
     _, weights = get_aa_cell_weights(adata, return_config=True, **dict(result_filters or {}))
     weights = np.array(weights.T, dtype=float, copy=True)
 
@@ -349,7 +488,6 @@ def compute_meta_enrichment(
             mode = "categorical"
         elif pd.api.types.is_numeric_dtype(metadata):
             mode = "continuous"
-            metadata = metadata.to_numpy(dtype="float")
         elif pd.api.types.is_string_dtype(metadata) or pd.api.types.is_object_dtype(metadata):
             mode = "categorical"
         else:
@@ -377,13 +515,13 @@ def compute_meta_enrichment(
         weighted_meta_df = pd.DataFrame(weighted_meta, columns=df_encoded.columns)
 
     elif mode == "continuous":
-        metadata = np.asarray(metadata, dtype=float).reshape(-1, 1)
+        meta_vals = metadata.to_numpy(dtype=float).reshape(-1, 1)
         row_sums = weights.sum(axis=1, keepdims=True)
         row_sums = np.where(row_sums > 0.0, row_sums, 1.0)
         weights = weights / row_sums  # ensure weights sum to 1 for the archetypes
 
         # Compute weighted enrichment
-        weighted_meta = np.einsum("ij,jk->ik", weights, metadata)
+        weighted_meta = np.einsum("ij,jk->ik", weights, meta_vals)
 
         weighted_meta_df = pd.DataFrame(weighted_meta, columns=[meta_col])
 
@@ -576,7 +714,7 @@ def compute_quantile_based_gene_enrichment(
 
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X = _extract_obsm_matrix(adata, obsm_key, n_dimensions)
 
     Z = payload.get("Z")
     if Z is None:
@@ -588,6 +726,9 @@ def compute_quantile_based_gene_enrichment(
         expr = adata.layers[layer]
     else:
         raise ValueError(f"Invalid layer: {layer}")
+
+    if expr is None:
+        raise ValueError("Expression matrix is None.")
 
     # distances: (n_cells, n_archetypes)
     euclidean_dist = cdist(X, Z)
@@ -628,14 +769,17 @@ def compute_quantile_based_gene_enrichment(
     use_wilcox = test == "wilcox"
     use_median_bin_stat = max_in_bin0_stat == "median"
     is_sparse_expr = sp.issparse(expr)
+    expr_csc: Any = None
+    expr_dense: np.ndarray | None = None
     if is_sparse_expr:
-        expr_csc = expr.tocsc()
+        expr_sp: Any = expr
+        expr_csc = expr_sp.tocsc()
         if not expr_csc.has_canonical_format:
             expr_csc = expr_csc.copy()
             expr_csc.sum_duplicates()
             expr_csc.sort_indices()
     else:
-        expr_csc = None
+        expr_dense = np.asarray(expr)
 
     can_use_fast_jit = (not use_wilcox) or (min_group_size > 8 and n_cells > 16)
 
@@ -669,7 +813,8 @@ def compute_quantile_based_gene_enrichment(
                 use_median_bin_stat=use_median_bin_stat,
             )
         else:
-            expr_f = np.asfortranarray(expr, dtype=np.float64)
+            assert expr_dense is not None
+            expr_f = np.asfortranarray(expr_dense, dtype=np.float64)
             (
                 stat_arr,
                 pval_or_df,
@@ -699,7 +844,8 @@ def compute_quantile_based_gene_enrichment(
                 assert expr_csc is not None
                 gene_vec = np.asarray(expr_csc[:, g_idx].todense()).ravel()
             else:
-                gene_vec = np.asarray(expr[:, g_idx]).ravel()
+                assert expr_dense is not None
+                gene_vec = np.asarray(expr_dense[:, g_idx]).ravel()
             for arch_idx in range(n_archetypes):
                 out_pos = arch_idx * n_genes + int(g_idx)
                 (
@@ -737,7 +883,8 @@ def compute_quantile_based_gene_enrichment(
                 assert expr_csc is not None
                 gene_vec = np.asarray(expr_csc[:, g_idx].todense()).ravel()
             else:
-                gene_vec = np.asarray(expr[:, g_idx]).ravel()
+                assert expr_dense is not None
+                gene_vec = np.asarray(expr_dense[:, g_idx]).ravel()
             for arch_idx in range(n_archetypes):
                 out_pos = arch_idx * n_genes + g_idx
                 (
@@ -903,7 +1050,7 @@ def compute_quantile_based_continuous_enrichment(
 
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X = _extract_obsm_matrix(adata, obsm_key, n_dimensions)
     Z = payload.get("Z")
     if Z is None:
         raise ValueError("Matched AA payload does not contain 'Z'.")
@@ -1170,7 +1317,7 @@ def compute_quantile_based_categorical_enrichment(
 
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
-    X = adata.obsm[obsm_key][:, n_dimensions]
+    X = _extract_obsm_matrix(adata, obsm_key, n_dimensions)
     Z = payload.get("Z")
     if Z is None:
         raise ValueError("Matched AA payload does not contain 'Z'.")
@@ -1235,7 +1382,7 @@ def compute_quantile_based_categorical_enrichment(
                 )
 
             if isinstance(obs_series.dtype, pd.CategoricalDtype):
-                categories = obs_series.cat.categories
+                categories: Any = obs_series.cat.categories
             else:
                 categories = pd.unique(obs_vec)
 
