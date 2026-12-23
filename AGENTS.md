@@ -1,0 +1,40 @@
+# AGENTS.md — ParTIpy Developer & Invariant Guide
+
+`partipy` implements scalable Archetypal Analysis (AA) and Pareto Task Inference (ParTI) for `AnnData` / `scverse` workflows.
+
+## Verification Gates
+
+Run all four checks before opening or updating a PR:
+
+```bash
+ruff check partipy tests
+ruff format --check partipy tests
+mypy partipy tests
+MPLBACKEND=agg pytest -m "github_actions"   # fast CI gate (~1-2 min)
+MPLBACKEND=agg pytest                       # full suite (~2,100+ tests)
+```
+
+- **Wheel / dual-OpenMP parity (macOS):** run `PYTEST_ADDOPTS="-p no:xvfb" uvx hatch run hatch-test.py3.12-stable:pytest` when changing `partipy/_threading.py`, `partipy/__init__.py`, or `pyproject.toml`. PyPI wheels bundle `torch/lib/libomp.dylib` separately from Numba's OpenMP runtime, unlike unified conda environments.
+- **Performance changes:** benchmark with interleaved paired `ABBA` runs across `1`-thread (restart/bootstrap worker regime) and `4`-thread regimes, from `N = 500` to `N >= 100,000`. Keep complexity only when empirical speedups are substantial and small-`N` / `1`-thread latency does not regress.
+
+## Architectural Invariants & Non-Obvious Landmines
+
+### 1. Mathematical Methods Synchronization (`docs/methods/methods.tex`)
+- `docs/methods/methods.tex` and `docs/methods/methods.pdf` are the exact mathematical specification of the code (algorithms, centering/scaling, stopping tolerances, penalty constants, robust IRLS, and enrichment formulas).
+- Every change to solver equations, tolerances, initialization, model-selection penalties, or enrichment rules requires updating `docs/methods/methods.tex` and recompiling `docs/methods/methods.pdf` (`tectonic -X compile docs/methods/methods.tex` or `latexmk -pdf`) in the same PR.
+
+### 2. Modular Solver Layout & Numba Cache Invalidation (`partipy/_optim/`)
+- `partipy/optim.py` is a backwards-compatible re-export facade over `partipy/_optim/{stats,nnls,pcha,frank_wolfe,active_set}.py`. Preserve existing symbols re-exported from `partipy/optim.py`.
+- **Cross-module Numba cache hazard:** `@jit(..., cache=True)` in `pcha.py`, `frank_wolfe.py`, and `active_set.py` inlines helpers from `partipy/_optim/stats.py`, and Numba does **not** automatically invalidate cached callers when an imported `@jit` helper changes. After editing `partipy/_optim/stats.py` (or any cross-module `@jit` helper), delete `partipy/_optim/__pycache__/*.nbi` and `*.nbc` before running manual Python scripts (`tests/conftest.py` purges `__pycache__` automatically at `pytest` startup).
+- **Thread-count determinism:** parallel (`prange`) and serial solver paths must produce deterministic, thread-count-invariant results (`threads = 1, 2, 4` and `n_jobs = 1` vs `2` agree). Avoid thread-dependent floating-point reduction orders; use per-row independent loops or fixed-size chunked summation trees shared across serial and parallel execution.
+
+### 3. Threading, OpenMP, and POSIX `fork()` Safety (`partipy/_threading.py`)
+- **macOS `torch` / Numba dual-OpenMP safety:** `_init_macos_numba_threading_layer()` sets `numba.config.THREADING_LAYER_PRIORITY = ["tbb", "workqueue", "omp"]` on macOS when `THREADING_LAYER == "default"` and `NUMBA_THREADING_LAYER_PRIORITY` is unset, **without** eagerly starting Numba's OpenMP runtime at `import partipy` time. Never call `numba.get_num_threads()` during module import (which breaks `import partipy, torch` on macOS environments with separate `libomp.dylib` runtimes and prevents user `numba.config.THREADING_LAYER` overrides).
+- **Parallel dispatch guard:** gate every `@jit(parallel=True)` kernel with `_can_use_numba_parallel(n_work, min_work=...)`. It disables `prange` below `min_work`, when `numba.get_num_threads() == 1`, on non-main threads under Numba's non-threadsafe `workqueue` layer, and inside post-`os.fork()` child processes (`_FORKED_AFTER_PARALLEL_INIT`).
+- **Linux/OpenBLAS thread-control ownership:** `libscipy_openblas` binds `openblas_set_num_threads` control to the main thread; `_capped_threadpool_limits` intentionally mutates `user_api == "blas"` controllers only on `threading.main_thread()` while tracking OpenMP and Numba limits per thread in `threading.local()`. Users running concurrent `AA.fit` calls directly inside their own Python `ThreadPoolExecutor` or `joblib` `"threading"` backend on OpenBLAS should set `OPENBLAS_NUM_THREADS=1` before launching Python.
+- **macOS Apple Accelerate `fork()` hazard:** avoid 1-row/1-column `np.dot` (`cblas_xgemv`) in post-fit Python paths via `_matmul_fork_safe`. Legacy `optim="regularized_nnls"` calls LAPACK `np.linalg.lstsq`, which is not fork-safe on Apple Accelerate (use `"spawn"` multiprocessing if parallelizing `regularized_nnls` on macOS).
+- **Polite workstation parallelism (`_resolve_n_jobs`):** high-level parallel APIs default to `n_jobs=None`, capping automatic worker pools at `min(avail_cpus, 4, n_tasks)` (overridable via `PARTIPY_N_JOBS`, `SLURM_CPUS_PER_TASK`, explicit `n_jobs=-1`, or joblib negative conventions `n_jobs < -1`). Keep single-fit `AA.fit` capped via `_capped_threadpool_limits(2 or 4)` and multi-worker restarts/bootstraps capped to `1` thread per worker to prevent oversubscription.
+
+### 4. Public API & `AnnData` Cache Compatibility
+- `partipy` ships `partipy/py.typed` (PEP 561). Keep `partipy/__init__.py` `__all__` synchronized with all top-level exports.
+- Cached `adata.uns` stores (`AA_results`, `AA_selection_metrics`, `AA_cell_weights`, `AA_bootstrap`, `AA_t_ratio`, `AA_permutation`) are keyed by frozen `ArchetypeConfig` instances (`partipy/schema.py`) and serialized to JSON-prefixed `"ArchetypeConfig::..."` strings by `partipy/io.py` (`write_h5ad` / `read_h5ad`). Preserve backwards-compatible deserialization when adding or modifying `ArchetypeConfig` fields.
