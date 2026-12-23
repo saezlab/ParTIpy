@@ -1387,19 +1387,307 @@ def _compute_B_projected_gradients_parallel_jit(
     return B_curr
 
 
-@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _add_argmins_per_row(mtx, argmins, mu):
-    for idx in range(len(argmins)):
-        mtx[idx, argmins[idx]] += mu
-    return mtx
+@jit(nopython=True, inline="always", nogil=True)  # pragma: no cover
+def _fw_solve_row_chunk(
+    XZT64: np.ndarray,
+    ZZT64: np.ndarray,
+    A_init: np.ndarray,
+    max_iter: int,
+    row_gap_tol: float,
+    rel_gap: float,
+    gap_floor: float,
+    curv_tol: float,
+    start_i: int,
+    end_i: int,
+    A_out: np.ndarray,
+) -> None:
+    """Solve independent row-simplex subproblems via register-resident float64 Away-Step Frank-Wolfe."""
+    k_dim = XZT64.shape[1]
+    a_row = np.empty(k_dim, dtype=np.float64)
+    h_row = np.empty(k_dim, dtype=np.float64)
+    c_row = np.empty(k_dim, dtype=np.float64)
+    cand_f32 = np.empty(k_dim, dtype=np.float32)
+
+    for i in range(start_i, end_i):
+        q_vertex = 1e300
+        for k in range(k_dim):
+            ck = XZT64[i, k]
+            c_row[k] = ck
+            qv = ZZT64[k, k] - 2.0 * ck
+            if qv < q_vertex:
+                q_vertex = qv
+
+        # Initialize simplex-feasible float64 row a_row from A_init[i]
+        s_init = 0.0
+        has_neg = False
+        n_pos = 0
+        only_j = 0
+        for k in range(k_dim):
+            v_raw = A_init[i, k]
+            if v_raw < np.float32(0.0):
+                has_neg = True
+            v = np.float64(v_raw)
+            if v > 0.0:
+                a_row[k] = v
+                s_init += v
+                n_pos += 1
+                only_j = k
+            else:
+                a_row[k] = 0.0
+
+        init_feasible = (not has_neg) and (abs(s_init - 1.0) <= 1e-6)
+        if s_init > 0.0:
+            if abs(s_init - 1.0) > 1e-12:
+                inv_s = 1.0 / s_init
+                for k in range(k_dim):
+                    a_row[k] *= inv_s
+        else:
+            uni = 1.0 / np.float64(k_dim)
+            for k in range(k_dim):
+                a_row[k] = uni
+            n_pos = k_dim
+
+        if max_iter > 0:
+            # Initial h_row = ZZT64 @ a_row (O(K) if 1-hot vertex, else O(K * n_pos))
+            if n_pos == 1:
+                for k in range(k_dim):
+                    h_row[k] = ZZT64[only_j, k]
+            else:
+                for k in range(k_dim):
+                    acc = 0.0
+                    for ell in range(k_dim):
+                        al = a_row[ell]
+                        if al > 0.0:
+                            acc += al * ZZT64[ell, k]
+                    h_row[k] = acc
+
+        moved = False
+        for step in range(max_iter):
+            dot_ah = 0.0
+            dot_ag = 0.0
+            min_g = 1e300
+            max_g = -1e300
+            j_min = 0
+            j_max = -1
+            for k in range(k_dim):
+                hk = h_row[k]
+                gk = hk - c_row[k]
+                ak = a_row[k]
+                dot_ah += ak * hk
+                dot_ag += ak * gk
+                if gk < min_g:
+                    min_g = gk
+                    j_min = k
+                if ak > 1e-15 and gk > max_g:
+                    max_g = gk
+                    j_max = k
+
+            # Simplex Frank-Wolfe duality gap upper-bounds q(a_i) - q(a_i*);
+            # bound gap relative to row i's objective gain over its best single archetype vertex (immune to outlier-only edges)
+            gap_fw = 2.0 * (dot_ag - min_g)
+            tol_i = min(row_gap_tol, rel_gap * (q_vertex - (2.0 * dot_ag - dot_ah)))
+            if gap_fw <= max(tol_i, gap_floor):
+                break
+
+            a_jmax = a_row[j_max] if j_max >= 0 else 1.0
+            gap_away = 2.0 * (max_g - dot_ag) if (j_max >= 0 and a_jmax < 1.0 - 1e-12) else -1.0
+
+            if gap_fw >= gap_away:
+                curv = ZZT64[j_min, j_min] - 2.0 * h_row[j_min] + dot_ah
+                if curv > curv_tol:
+                    mu = gap_fw / (2.0 * curv)
+                    if mu > 1.0:
+                        mu = 1.0
+                else:
+                    mu = 1.0
+                if mu * gap_fw - (mu * mu) * curv <= 0.0:
+                    break
+                moved = True
+                if mu >= 1.0:
+                    for k in range(k_dim):
+                        a_row[k] = 0.0
+                        h_row[k] = ZZT64[j_min, k]
+                    a_row[j_min] = 1.0
+                else:
+                    om = 1.0 - mu
+                    for k in range(k_dim):
+                        a_row[k] = om * a_row[k]
+                        h_row[k] = om * h_row[k] + mu * ZZT64[j_min, k]
+                    a_row[j_min] += mu
+            else:
+                curv = ZZT64[j_max, j_max] - 2.0 * h_row[j_max] + dot_ah
+                mu_max = a_jmax / (1.0 - a_jmax)
+                if curv > curv_tol:
+                    mu = gap_away / (2.0 * curv)
+                    if mu > mu_max:
+                        mu = mu_max
+                else:
+                    mu = mu_max
+                if mu * gap_away - (mu * mu) * curv <= 0.0:
+                    break
+                moved = True
+                if mu >= mu_max - 1e-13:
+                    op_eff = 1.0 + mu_max
+                    a_row[j_max] = 0.0
+                    s_rem = 0.0
+                    for k in range(k_dim):
+                        if k != j_max:
+                            a_row[k] *= op_eff
+                            s_rem += a_row[k]
+                    if s_rem > 0.0:
+                        inv_rem = 1.0 / s_rem
+                        for k in range(k_dim):
+                            a_row[k] *= inv_rem
+                    for k in range(k_dim):
+                        h_row[k] = op_eff * h_row[k] - mu_max * ZZT64[j_max, k]
+                else:
+                    op = 1.0 + mu
+                    for k in range(k_dim):
+                        a_row[k] = op * a_row[k]
+                        h_row[k] = op * h_row[k] - mu * ZZT64[j_max, k]
+                    vj = a_row[j_max] - mu
+                    a_row[j_max] = vj if vj > 0.0 else 0.0
+
+            if (step & 31) == 31:
+                s_acc = 0.0
+                for k in range(k_dim):
+                    if a_row[k] < 0.0:
+                        a_row[k] = 0.0
+                    s_acc += a_row[k]
+                if s_acc > 0.0:
+                    inv_acc = 1.0 / s_acc
+                    for k in range(k_dim):
+                        a_row[k] *= inv_acc
+                for k in range(k_dim):
+                    acc = 0.0
+                    for ell in range(k_dim):
+                        acc += a_row[ell] * ZZT64[ell, k]
+                    h_row[k] = acc
+
+        if (not moved) and init_feasible:
+            for k in range(k_dim):
+                A_out[i, k] = A_init[i, k]
+            continue
+
+        # Single float32 simplex cast at row exit
+        s64 = 0.0
+        for k in range(k_dim):
+            if a_row[k] < 0.0:
+                a_row[k] = 0.0
+            s64 += a_row[k]
+        inv64 = 1.0 / s64 if s64 > 0.0 else 0.0
+        s32 = 0.0
+        for k in range(k_dim):
+            c32 = np.float32(a_row[k] * inv64)
+            cand_f32[k] = c32
+            s32 += np.float64(c32)
+        if s32 > 0.0:
+            inv32 = 1.0 / s32
+            for k in range(k_dim):
+                cand_f32[k] = np.float32(np.float64(cand_f32[k]) * inv32)
+        else:
+            uni32 = np.float32(1.0 / float(k_dim))
+            for k in range(k_dim):
+                cand_f32[k] = uni32
+
+        # Guarantee float32 rounding never degrades centered float64 objective relative to feasible A_init[i]
+        if moved and init_feasible:
+            q_old = 0.0
+            q_new = 0.0
+            for k1 in range(k_dim):
+                a0_1 = np.float64(A_init[i, k1])
+                an_1 = np.float64(cand_f32[k1])
+                qo = 0.0
+                qn = 0.0
+                for k2 in range(k_dim):
+                    z12 = ZZT64[k1, k2]
+                    qo += z12 * np.float64(A_init[i, k2])
+                    qn += z12 * np.float64(cand_f32[k2])
+                q_old += a0_1 * (qo - 2.0 * c_row[k1])
+                q_new += an_1 * (qn - 2.0 * c_row[k1])
+            if q_new >= q_old:
+                for k in range(k_dim):
+                    A_out[i, k] = A_init[i, k]
+                continue
+
+        for k in range(k_dim):
+            A_out[i, k] = cand_f32[k]
 
 
-# NOTE: can lead to kernel crashes in Jupyter notebooks...
-@jit(nopython=True, cache=True, fastmath=True)  # pragma: no cover
-def _add_argmins_per_row_p(mtx, argmins, mu):
-    for idx in prange(len(argmins)):
-        mtx[idx, argmins[idx]] += mu
-    return mtx
+@jit(nopython=True, inline="always", nogil=True)  # pragma: no cover
+def _compute_fw_bulk_edge_scale(ZZT64: np.ndarray, q_max: float) -> float:
+    """Compute smallest non-degenerate pairwise squared archetype distance (robust to distant outlier archetypes)."""
+    k_dim = ZZT64.shape[0]
+    pos_tol = max(1e-30 * q_max, 1e-300)
+    min_edge_sq = 1e300
+    found = False
+    for k in range(k_dim):
+        q_kk = ZZT64[k, k]
+        for ell in range(k + 1, k_dim):
+            d_sq = q_kk - 2.0 * ZZT64[k, ell] + ZZT64[ell, ell]
+            if d_sq > pos_tol and d_sq < min_edge_sq:
+                min_edge_sq = d_sq
+                found = True
+    if found:
+        return min_edge_sq
+    return q_max
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _compute_A_frank_wolfe_serial_jit(
+    XZT64: np.ndarray,
+    ZZT64: np.ndarray,
+    A: np.ndarray,
+    derivative_max_iter: np.int32,
+    rel_tol_conv: np.float32,
+) -> np.ndarray:
+    """Serial register-resident Away-Step Frank-Wolfe for A (isolated Numba disk cache index)."""
+    n_rows, k_dim = A.shape
+    A_out = np.empty_like(A)
+    q_max = 0.0
+    for k in range(k_dim):
+        if ZZT64[k, k] > q_max:
+            q_max = ZZT64[k, k]
+    degenerate = q_max <= 1e-300
+    scale = _compute_fw_bulk_edge_scale(ZZT64, q_max) if not degenerate else 1.0
+    rel_gap = max(0.05 * np.float64(rel_tol_conv), 1e-12)
+    row_gap_tol = rel_gap * scale
+    gap_floor = 1e-15 * q_max
+    curv_tol = max(1e-18 * scale, 1e-300)
+    eff_iters = 0 if (degenerate or int(derivative_max_iter) <= 0) else int(derivative_max_iter)
+    _fw_solve_row_chunk(XZT64, ZZT64, A, eff_iters, row_gap_tol, rel_gap, gap_floor, curv_tol, 0, n_rows, A_out)
+    return A_out
+
+
+@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+def _compute_A_frank_wolfe_parallel_jit(
+    XZT64: np.ndarray,
+    ZZT64: np.ndarray,
+    A: np.ndarray,
+    derivative_max_iter: np.int32,
+    rel_tol_conv: np.float32,
+) -> np.ndarray:
+    """Parallel register-resident Away-Step Frank-Wolfe for A over 512-row chunks (isolated Numba disk cache index)."""
+    n_rows, k_dim = A.shape
+    A_out = np.empty_like(A)
+    q_max = 0.0
+    for k in range(k_dim):
+        if ZZT64[k, k] > q_max:
+            q_max = ZZT64[k, k]
+    degenerate = q_max <= 1e-300
+    scale = _compute_fw_bulk_edge_scale(ZZT64, q_max) if not degenerate else 1.0
+    rel_gap = max(0.05 * np.float64(rel_tol_conv), 1e-12)
+    row_gap_tol = rel_gap * scale
+    gap_floor = 1e-15 * q_max
+    curv_tol = max(1e-18 * scale, 1e-300)
+    eff_iters = 0 if (degenerate or int(derivative_max_iter) <= 0) else int(derivative_max_iter)
+    chunk = 512
+    n_chunks = (n_rows + chunk - 1) // chunk
+    for c_idx in prange(n_chunks):
+        s = c_idx * chunk
+        e = min(s + chunk, n_rows)
+        _fw_solve_row_chunk(XZT64, ZZT64, A, eff_iters, row_gap_tol, rel_gap, gap_floor, curv_tol, s, e, A_out)
+    return A_out
 
 
 def _compute_A_frank_wolfe(
@@ -1417,226 +1705,136 @@ def _compute_A_frank_wolfe(
     derivative_max_iter_i32 = np.int32(derivative_max_iter)
     rel_tol_conv_f32 = np.float32(rel_tol_conv)
 
-    XZT64, ZZT64, norm_X_sq = _center_XZ_stats_for_simplex_A(X, Z)
+    XZT64, ZZT64, _ = _center_XZ_stats_for_simplex_A(X, Z)
     A_arr = np.ascontiguousarray(A, dtype=np.float32)
 
-    return _compute_A_frank_wolfe_jit(
+    if _can_use_numba_parallel(A_arr.shape[0], min_work=4096):
+        return _compute_A_frank_wolfe_parallel_jit(
+            XZT64=XZT64,
+            ZZT64=ZZT64,
+            A=A_arr,
+            derivative_max_iter=derivative_max_iter_i32,
+            rel_tol_conv=rel_tol_conv_f32,
+        )
+    return _compute_A_frank_wolfe_serial_jit(
         XZT64=XZT64,
         ZZT64=ZZT64,
-        norm_X_sq=norm_X_sq,
         A=A_arr,
         derivative_max_iter=derivative_max_iter_i32,
         rel_tol_conv=rel_tol_conv_f32,
     )
 
 
-@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _compute_A_frank_wolfe_jit(
-    XZT64: np.ndarray,
-    ZZT64: np.ndarray,
-    norm_X_sq: np.float64,
-    A: np.ndarray,
-    derivative_max_iter: np.int32,
-    rel_tol_conv: np.float32,
-) -> np.ndarray:
-    """Fused zero-allocation Away-Step Frank-Wolfe for A with float64 simplex renormalization and descent check."""
-    A_curr = A.copy()
-    n_rows, k_dim = A_curr.shape
-    a_row = np.empty(k_dim, dtype=np.float64)
-    cand_row = np.empty(k_dim, dtype=np.float64)
-    cand_f32 = np.empty(k_dim, dtype=np.float32)
-    h_row = np.empty(k_dim, dtype=np.float64)
-
-    q_diag_max = np.float64(0.0)
+@jit(nopython=True, inline="always", nogil=True)  # pragma: no cover
+def _build_unit_linf_MT_f32(M64: np.ndarray) -> np.ndarray:
+    """Scale each row k of M64 (K x D) to unit l_inf norm in contiguous (D x K) float32 for scale-safe argmin."""
+    k_dim, d_dim = M64.shape
+    MT = np.empty((d_dim, k_dim), dtype=np.float32)
     for k in range(k_dim):
-        if ZZT64[k, k] > q_diag_max:
-            q_diag_max = ZZT64[k, k]
-    gap_tol = np.float64(1e-12) * max(q_diag_max, np.float64(1e-30))
-    curv_tol = np.float64(1e-18) * max(q_diag_max, np.float64(1e-30))
+        m_max = 0.0
+        for d in range(d_dim):
+            v = abs(M64[k, d])
+            if v > m_max:
+                m_max = v
+        if m_max > 0.0:
+            inv_m = 1.0 / m_max
+            for d in range(d_dim):
+                MT[d, k] = np.float32(M64[k, d] * inv_m)
+        else:
+            for d in range(d_dim):
+                MT[d, k] = np.float32(0.0)
+    return MT
 
-    # Repair any non-simplex initial rows up front so feasibility holds even if 0 updates are taken
-    for i in range(n_rows):
-        s_init = np.float64(0.0)
-        has_neg = False
+
+@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+def _tiled_argmin_X_MT_serial(X: np.ndarray, MT: np.ndarray, argmins: np.ndarray) -> None:
+    """Find column argmins of X @ MT via L2-resident (4096, D) @ (D, K) tiles with zero K x N allocation."""
+    n_samples, d_dim = X.shape
+    k_dim = MT.shape[1]
+    for k in range(k_dim):
+        argmins[k] = 0
+    if n_samples == 0:
+        return
+    # Fork-safe direct loop when an outer GEMM dimension is 1 (avoids macOS Accelerate cblas_sgemv GCD crash after fork)
+    if d_dim == 1 or k_dim == 1:
         for k in range(k_dim):
-            v = np.float64(A_curr[i, k])
-            if v < np.float64(0.0):
-                has_neg = True
-                v = np.float64(0.0)
-            a_row[k] = v
-            s_init += v
-        if has_neg or abs(s_init - np.float64(1.0)) > np.float64(1e-6):
-            if s_init > np.float64(0.0):
-                inv_init = np.float64(1.0) / s_init
-                s32 = np.float64(0.0)
-                for k in range(k_dim):
-                    c32 = np.float32(a_row[k] * inv_init)
-                    cand_f32[k] = c32
-                    s32 += np.float64(c32)
-                inv32 = np.float64(1.0) / s32
-                for k in range(k_dim):
-                    A_curr[i, k] = np.float32(np.float64(cand_f32[k]) * inv32)
-            else:
-                uni = np.float32(1.0 / float(k_dim))
-                for k in range(k_dim):
-                    A_curr[i, k] = uni
+            bv = np.float32(0.0)
+            for d in range(d_dim):
+                bv += X[0, d] * MT[d, k]
+            bi = 0
+            for i in range(1, n_samples):
+                v = np.float32(0.0)
+                for d in range(d_dim):
+                    v += X[i, d] * MT[d, k]
+                if v < bv:
+                    bv = v
+                    bi = i
+            argmins[k] = bi
+        return
 
-    curr_RSS = max(norm_X_sq + _eval_quad_A(A_curr, XZT64, ZZT64), np.float64(0.0))
-    rel_tol_conv64 = np.float64(rel_tol_conv)
+    best_vals = np.empty(k_dim, dtype=np.float32)
+    first_end = min(4096, n_samples)
+    G0 = np.dot(X[0:first_end], MT)
+    for k in range(k_dim):
+        bv = G0[0, k]
+        bi = 0
+        for i in range(1, first_end):
+            v = G0[i, k]
+            if v < bv:
+                bv = v
+                bi = i
+        best_vals[k] = bv
+        argmins[k] = bi
 
-    for _ in range(derivative_max_iter):
-        total_drop = np.float64(0.0)
-        for i in range(n_rows):
-            row_s = np.float64(0.0)
+    tile = 4096
+    for s in range(tile, n_samples, tile):
+        e = min(s + tile, n_samples)
+        G_tile = np.dot(X[s:e], MT)
+        m = e - s
+        for i in range(m):
             for k in range(k_dim):
-                v = np.float64(A_curr[i, k])
-                if v < np.float64(0.0):
-                    v = np.float64(0.0)
-                a_row[k] = v
-                row_s += v
-            if row_s > np.float64(0.0):
-                inv_row_s = np.float64(1.0) / row_s
-                for k in range(k_dim):
-                    a_row[k] *= inv_row_s
-            else:
-                uni64 = np.float64(1.0) / np.float64(k_dim)
-                for k in range(k_dim):
-                    a_row[k] = uni64
+                v = G_tile[i, k]
+                if v < best_vals[k]:
+                    best_vals[k] = v
+                    argmins[k] = s + i
 
-            # Evaluate actual stored float32 row quadratic objective q_old
-            q_old_quad = np.float64(0.0)
-            q_old_lin = np.float64(0.0)
-            for k in range(k_dim):
-                ak_stored = np.float64(A_curr[i, k])
-                q_old_lin += ak_stored * XZT64[i, k]
-                hk_stored = np.float64(0.0)
-                for l in range(k_dim):
-                    hk_stored += np.float64(A_curr[i, l]) * ZZT64[l, k]
-                q_old_quad += ak_stored * hk_stored
-            q_old = q_old_quad - np.float64(2.0) * q_old_lin
 
-            dot_ah = np.float64(0.0)
-            dot_a_half_g = np.float64(0.0)
-            min_half_g = np.float64(1e300)
-            max_half_g = np.float64(-1e300)
-            j_min = 0
-            j_max = -1
-            for k in range(k_dim):
-                hk = np.float64(0.0)
-                for l in range(k_dim):
-                    hk += a_row[l] * ZZT64[l, k]
-                h_row[k] = hk
-                half_gk = hk - XZT64[i, k]
-                ak = a_row[k]
-                dot_ah += ak * hk
-                dot_a_half_g += ak * half_gk
-                if half_gk < min_half_g:
-                    min_half_g = half_gk
-                    j_min = k
-                if ak > np.float64(0.0) and half_gk > max_half_g:
-                    max_half_g = half_gk
-                    j_max = k
-
-            gap_fw = np.float64(2.0) * (dot_a_half_g - min_half_g)
-            a_jmax = a_row[j_max] if j_max >= 0 else np.float64(1.0)
-            gap_away = (
-                np.float64(2.0) * (max_half_g - dot_a_half_g)
-                if (j_max >= 0 and a_jmax < np.float64(1.0 - 1e-12))
-                else np.float64(-1.0)
-            )
-
-            if gap_fw <= gap_tol and gap_away <= gap_tol:
-                continue
-
-            if gap_fw >= gap_away:
-                # Standard Frank-Wolfe step towards e_{j_min}
-                curv = ZZT64[j_min, j_min] - np.float64(2.0) * h_row[j_min] + dot_ah
-                if curv > curv_tol:
-                    mu_opt = gap_fw / (np.float64(2.0) * curv)
-                    if mu_opt > np.float64(1.0):
-                        mu_opt = np.float64(1.0)
-                else:
-                    mu_opt = np.float64(1.0)
-
-                if mu_opt * gap_fw - (mu_opt * mu_opt) * curv <= np.float64(0.0):
-                    continue
-
-                if mu_opt >= np.float64(1.0):
-                    for k in range(k_dim):
-                        cand_row[k] = np.float64(0.0)
-                    cand_row[j_min] = np.float64(1.0)
-                else:
-                    one_minus_mu = np.float64(1.0) - mu_opt
-                    for k in range(k_dim):
-                        cand_row[k] = one_minus_mu * a_row[k]
-                    cand_row[j_min] += mu_opt
-            else:
-                # Away step away from active vertex e_{j_max}: d = a_i - e_{j_max}
-                curv = ZZT64[j_max, j_max] - np.float64(2.0) * h_row[j_max] + dot_ah
-                mu_max = a_jmax / (np.float64(1.0) - a_jmax)
-                if curv > curv_tol:
-                    mu_opt = gap_away / (np.float64(2.0) * curv)
-                    if mu_opt > mu_max:
-                        mu_opt = mu_max
-                else:
-                    mu_opt = mu_max
-
-                if mu_opt * gap_away - (mu_opt * mu_opt) * curv <= np.float64(0.0):
-                    continue
-
-                if mu_opt >= mu_max - np.float64(1e-12):
-                    for k in range(k_dim):
-                        cand_row[k] = a_row[k]
-                    cand_row[j_max] = np.float64(0.0)
-                else:
-                    one_plus_mu = np.float64(1.0) + mu_opt
-                    for k in range(k_dim):
-                        cand_row[k] = one_plus_mu * a_row[k]
-                    val_j = cand_row[j_max] - mu_opt
-                    cand_row[j_max] = val_j if val_j > np.float64(0.0) else np.float64(0.0)
-
-            # Renormalize candidate row in float64 and float32 to enforce exact simplex invariance
-            s64 = np.float64(0.0)
-            for k in range(k_dim):
-                if cand_row[k] < np.float64(0.0):
-                    cand_row[k] = np.float64(0.0)
-                s64 += cand_row[k]
-            if s64 <= np.float64(0.0):
-                continue
-            inv64 = np.float64(1.0) / s64
-            s32 = np.float64(0.0)
-            for k in range(k_dim):
-                c32 = np.float32(cand_row[k] * inv64)
-                cand_f32[k] = c32
-                s32 += np.float64(c32)
-            if s32 <= np.float64(0.0):
-                continue
-            inv32 = np.float64(1.0) / s32
-            for k in range(k_dim):
-                cand_f32[k] = np.float32(np.float64(cand_f32[k]) * inv32)
-
-            # Evaluate actual feasible float32 step before committing
-            q_new_quad = np.float64(0.0)
-            q_new_lin = np.float64(0.0)
-            for k in range(k_dim):
-                ck = np.float64(cand_f32[k])
-                q_new_lin += ck * XZT64[i, k]
-                hk_new = np.float64(0.0)
-                for l in range(k_dim):
-                    hk_new += np.float64(cand_f32[l]) * ZZT64[l, k]
-                q_new_quad += ck * hk_new
-            q_new = q_new_quad - np.float64(2.0) * q_new_lin
-
-            if q_new < q_old:
-                for k in range(k_dim):
-                    A_curr[i, k] = cand_f32[k]
-                total_drop += q_old - q_new
-
-        denom = curr_RSS + np.float64(1e-9)
-        curr_RSS = max(curr_RSS - total_drop, np.float64(0.0))
-        if (total_drop / denom) < rel_tol_conv64:
-            break
-    return A_curr
+@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+def _tiled_argmin_X_MT_parallel(X: np.ndarray, MT: np.ndarray, argmins: np.ndarray) -> None:
+    """Parallel column argmins of X @ MT across deterministic 4096-row tiles (isolated Numba disk cache index)."""
+    n_samples = X.shape[0]
+    k_dim = MT.shape[1]
+    for k in range(k_dim):
+        argmins[k] = 0
+    if n_samples == 0:
+        return
+    tile = 4096
+    n_tiles = (n_samples + tile - 1) // tile
+    part_val = np.empty((n_tiles, k_dim), dtype=np.float32)
+    part_idx = np.empty((n_tiles, k_dim), dtype=np.int64)
+    for t_idx in prange(n_tiles):
+        s = t_idx * tile
+        e = min(s + tile, n_samples)
+        G_tile = np.dot(X[s:e], MT)
+        m = e - s
+        for k in range(k_dim):
+            bv = G_tile[0, k]
+            bi = s
+            for i in range(1, m):
+                v = G_tile[i, k]
+                if v < bv:
+                    bv = v
+                    bi = s + i
+            part_val[t_idx, k] = bv
+            part_idx[t_idx, k] = bi
+    for k in range(k_dim):
+        bv = part_val[0, k]
+        bi = part_idx[0, k]
+        for t_idx in range(1, n_tiles):
+            if part_val[t_idx, k] < bv:
+                bv = part_val[t_idx, k]
+                bi = part_idx[t_idx, k]
+        argmins[k] = bi
 
 
 def _compute_B_frank_wolfe(
@@ -1669,6 +1867,7 @@ def _compute_B_frank_wolfe(
     else:
         AT_A64, AT_WX64, norm_WX_sq = _compute_B_sufficient_stats_f64(A, WX, alpha=alpha)
 
+    use_parallel = _can_use_numba_parallel(B_arr.shape[1], min_work=8192)
     return _compute_B_frank_wolfe_core_jit(
         X=X_arr,
         AT_A64=AT_A64,
@@ -1677,50 +1876,35 @@ def _compute_B_frank_wolfe(
         B=B_arr,
         derivative_max_iter=derivative_max_iter_i32,
         rel_tol_conv=rel_tol_conv_f32,
+        use_parallel=use_parallel,
     )
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _row_argmins_2d(G: np.ndarray, out_argmins: np.ndarray) -> None:
-    n_rows, n_cols = G.shape
-    for r in range(n_rows):
-        best_idx = 0
-        best_val = G[r, 0]
-        for c in range(1, n_cols):
-            val = G[r, c]
-            if val < best_val:
-                best_val = val
-                best_idx = c
-        out_argmins[r] = best_idx
-
-
-@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _update_B_fw_inplace(B: np.ndarray, argmins: np.ndarray, mu: np.float64) -> None:
-    n_rows, n_cols = B.shape
+def _update_B_fw_row_inplace(B: np.ndarray, row_idx: int, argmin_col: int, mu: np.float64) -> None:
+    """Update a single dense row of B toward e_{argmin_col} with step size mu in [0, 1]."""
+    n_cols = B.shape[1]
     if mu >= np.float64(1.0):
-        for r in range(n_rows):
-            for c in range(n_cols):
-                B[r, c] = np.float32(0.0)
-            B[r, argmins[r]] = np.float32(1.0)
+        for c in range(n_cols):
+            B[row_idx, c] = np.float32(0.0)
+        B[row_idx, argmin_col] = np.float32(1.0)
         return
     one_minus_mu = np.float64(1.0) - mu
-    for r in range(n_rows):
-        row_s = np.float64(0.0)
-        idx_r = argmins[r]
+    row_s = np.float64(0.0)
+    for c in range(n_cols):
+        v = np.float64(B[row_idx, c]) * one_minus_mu
+        if c == argmin_col:
+            v += mu
+        b32 = np.float32(v)
+        B[row_idx, c] = b32
+        row_s += np.float64(b32)
+    if row_s > np.float64(0.0) and abs(row_s - np.float64(1.0)) > np.float64(1e-7):
+        inv_s = np.float64(1.0) / row_s
         for c in range(n_cols):
-            v = np.float64(B[r, c]) * one_minus_mu
-            if c == idx_r:
-                v += mu
-            b32 = np.float32(v)
-            B[r, c] = b32
-            row_s += np.float64(b32)
-        if row_s > np.float64(0.0) and abs(row_s - np.float64(1.0)) > np.float64(1e-7):
-            inv_s = np.float64(1.0) / row_s
-            for c in range(n_cols):
-                B[r, c] = np.float32(np.float64(B[r, c]) * inv_s)
+            B[row_idx, c] = np.float32(np.float64(B[row_idx, c]) * inv_s)
 
 
-@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_B_frank_wolfe_core_jit(
     X: np.ndarray,
     AT_A64: np.ndarray,
@@ -1729,83 +1913,223 @@ def _compute_B_frank_wolfe_core_jit(
     B: np.ndarray,
     derivative_max_iter: np.int32,
     rel_tol_conv: np.float32,
+    use_parallel: bool,
 ) -> np.ndarray:
-    """Frank-Wolfe for B using incremental Z = B X and O(K^2 D) exact closed-form line search."""
-    AT_A = AT_A64.astype(np.float32)
-    AT_WX = AT_WX64.astype(np.float32)
-    B_curr = B.copy()
-    k_dim, d_dim = AT_WX64.shape
-    n_cols = B_curr.shape[1]
-    dummy_a = np.empty(1, dtype=np.float32)
-    Z_curr = _matmul_BX_f32_jit(B_curr, X, dummy_a, False)
-    D_Z = np.empty((k_dim, d_dim), dtype=np.float64)
+    """Frank-Wolfe for B using sparse-support O(K * |supp|) maintenance, tiled L2-resident argmin, and cyclic per-row exact quadratic line search."""
+    k_dim, n_cols = B.shape
+    d_dim = X.shape[1]
+
+    # Inspect initial B sparsity and simplex feasibility
+    max_row_nnz = 0
+    all_init_feasible = True
+    for k in range(k_dim):
+        cnt = 0
+        s_row = 0.0
+        has_neg = False
+        for j in range(n_cols):
+            v = B[k, j]
+            if v < np.float32(0.0):
+                has_neg = True
+            elif v > np.float32(0.0):
+                cnt += 1
+                s_row += np.float64(v)
+        if cnt > max_row_nnz:
+            max_row_nnz = cnt
+        if has_neg or abs(s_row - 1.0) > 1e-6:
+            all_init_feasible = False
+
+    n_iters = max(int(derivative_max_iter), 0)
+    d_row = np.empty(d_dim, dtype=np.float64)
+    M64 = np.empty((k_dim, d_dim), dtype=np.float64)
     argmins = np.empty(k_dim, dtype=np.int64)
-    G_1d = np.empty((k_dim, n_cols), dtype=np.float32) if d_dim == 1 else np.empty((1, 1), dtype=np.float32)
-
-    curr_RSS = max(norm_WX_sq + _eval_quad_Z(Z_curr, AT_A64, AT_WX64), np.float64(0.0))
+    dummy_a = np.empty(1, dtype=np.float32)
     rel_tol_conv64 = np.float64(rel_tol_conv)
-    scale_ref = max(norm_WX_sq, np.float64(1e-30))
+    scale_ref = max(norm_WX_sq, np.float64(1e-300))
+    rss_floor = max(np.float64(1e-9) * norm_WX_sq, np.float64(1e-300))
 
-    for _ in range(derivative_max_iter):
-        M = np.dot(AT_A, Z_curr) - AT_WX  # K x D (half-gradient wrt Z)
-        if d_dim == 1:
-            for k in range(k_dim):
-                mk0 = M[k, 0]
-                for j in range(n_cols):
-                    G_1d[k, j] = mk0 * X[j, 0]
-            G_half = G_1d
-        else:
-            G_half = np.dot(M, X.T)  # K x M_dict
-        _row_argmins_2d(G_half, argmins)
+    use_sparse = max_row_nnz <= 256
+    max_supp = min(n_cols, max(max_row_nnz, 1) + n_iters + 2) if use_sparse else 1
+    supp_idx = np.empty((k_dim, max_supp), dtype=np.int64)
+    supp_w = np.empty((k_dim, max_supp), dtype=np.float64)
+    supp_len = np.zeros(k_dim, dtype=np.int64)
+    Z64 = np.zeros((k_dim, d_dim), dtype=np.float64)
 
-        # Direction in Z-space: D_Z[k, d] = X[argmins[k], d] - Z_curr[k, d]
-        gap = np.float64(0.0)
+    if use_sparse:
+        B_curr = np.empty((1, 1), dtype=np.float32)
+        Z_init32 = np.zeros((k_dim, d_dim), dtype=np.float32)
         for k in range(k_dim):
-            idx_k = argmins[k]
-            for d in range(d_dim):
-                dz = np.float64(X[idx_k, d]) - np.float64(Z_curr[k, d])
-                D_Z[k, d] = dz
-                m_kd64 = np.float64(0.0)
-                for j in range(k_dim):
-                    m_kd64 += AT_A64[k, j] * np.float64(Z_curr[j, d])
-                m_kd64 -= AT_WX64[k, d]
-                gap -= np.float64(2.0) * m_kd64 * dz
-
-        if gap <= np.float64(1e-12) * scale_ref:
-            break
-
-        # Exact curvature: <AT_A @ D_Z, D_Z> in O(K^2 D)
-        curv = np.float64(0.0)
-        for k1 in range(k_dim):
-            for k2 in range(k_dim):
-                a_12 = AT_A64[k1, k2]
-                dot_dd = np.float64(0.0)
+            cnt = 0
+            s_pos = 0.0
+            for j in range(n_cols):
+                v = B[k, j]
+                if v > np.float32(0.0):
+                    w64 = np.float64(v)
+                    supp_idx[k, cnt] = j
+                    supp_w[k, cnt] = w64
+                    cnt += 1
+                    s_pos += w64
+            if cnt > 0 and s_pos > 0.0:
+                if abs(s_pos - 1.0) > 1e-12:
+                    inv_s = 1.0 / s_pos
+                    for pos in range(cnt):
+                        supp_w[k, pos] *= inv_s
+                supp_len[k] = cnt
+            else:
+                supp_idx[k, 0] = 0
+                supp_w[k, 0] = 1.0
+                supp_len[k] = 1
+            for pos in range(supp_len[k]):
+                j = supp_idx[k, pos]
+                w64 = supp_w[k, pos]
                 for d in range(d_dim):
-                    dot_dd += D_Z[k1, d] * D_Z[k2, d]
-                curv += a_12 * dot_dd
+                    Z64[k, d] += w64 * np.float64(X[j, d])
+            for d in range(d_dim):
+                Z_init32[k, d] = np.float32(Z64[k, d])
+    else:
+        B_curr = B.copy()
+        if not all_init_feasible:
+            for k in range(k_dim):
+                s_pos = 0.0
+                for j in range(n_cols):
+                    if B_curr[k, j] < np.float32(0.0):
+                        B_curr[k, j] = np.float32(0.0)
+                    else:
+                        s_pos += np.float64(B_curr[k, j])
+                if s_pos > 0.0:
+                    inv_s = 1.0 / s_pos
+                    for j in range(n_cols):
+                        B_curr[k, j] = np.float32(np.float64(B_curr[k, j]) * inv_s)
+                else:
+                    B_curr[k, 0] = np.float32(1.0)
+        Z_init32 = _matmul_BX_f32_jit(B_curr, X, dummy_a, False)
+        Z64[:, :] = Z_init32.astype(np.float64)
 
-        if curv > np.float64(1e-18) * scale_ref:
-            mu_opt = gap / (np.float64(2.0) * curv)
-            if mu_opt > np.float64(1.0):
-                mu_opt = np.float64(1.0)
-        else:
-            mu_opt = np.float64(1.0)
+    q_init = _eval_quad_Z(Z_init32, AT_A64, AT_WX64)
+    curr_RSS = max(norm_WX_sq + q_init, np.float64(0.0))
+    moved = False
 
-        drop = mu_opt * gap - (mu_opt * mu_opt) * curv
-        if drop <= np.float64(0.0):
-            break
-
-        _update_B_fw_inplace(B_curr, argmins, mu_opt)
+    for _ in range(n_iters):
         for k in range(k_dim):
             for d in range(d_dim):
-                Z_curr[k, d] = np.float32(np.float64(Z_curr[k, d]) + mu_opt * D_Z[k, d])
+                acc = -AT_WX64[k, d]
+                for j in range(k_dim):
+                    acc += AT_A64[k, j] * Z64[j, d]
+                M64[k, d] = acc
+        MT = _build_unit_linf_MT_f32(M64)
+        if use_parallel:
+            _tiled_argmin_X_MT_parallel(X, MT, argmins)
+        else:
+            _tiled_argmin_X_MT_serial(X, MT, argmins)
 
-        denom = curr_RSS + np.float64(1e-9)
-        curr_RSS = max(curr_RSS - drop, np.float64(0.0))
-        if (drop / denom) < rel_tol_conv64:
+        # Pre-sweep joint duality gap check
+        pre_gap = 0.0
+        for k in range(k_dim):
+            ik0 = argmins[k]
+            for d in range(d_dim):
+                pre_gap -= 2.0 * M64[k, d] * (np.float64(X[ik0, d]) - Z64[k, d])
+        if pre_gap <= 1e-12 * scale_ref:
             break
 
-    return B_curr
+        # Cyclic per-row exact 1D quadratic step sizes (decouples bulk archetypes from distant outlier curvature)
+        iter_drop = 0.0
+        for k in range(k_dim):
+            ata_kk = AT_A64[k, k]
+            if ata_kk <= 1e-300:
+                continue
+            ik = argmins[k]
+            gap_k = 0.0
+            d_norm_sq = 0.0
+            for d in range(d_dim):
+                mk_d = -AT_WX64[k, d]
+                for j in range(k_dim):
+                    mk_d += AT_A64[k, j] * Z64[j, d]
+                dk_d = np.float64(X[ik, d]) - Z64[k, d]
+                d_row[d] = dk_d
+                gap_k -= 2.0 * mk_d * dk_d
+                d_norm_sq += dk_d * dk_d
+            if gap_k <= 0.0:
+                continue
+            curv_k = ata_kk * d_norm_sq
+            if curv_k > 1e-30 * scale_ref:
+                mu_k = np.float64(gap_k / (2.0 * curv_k))
+                if mu_k > np.float64(1.0):
+                    mu_k = np.float64(1.0)
+            else:
+                mu_k = np.float64(1.0)
+            drop_k = float(mu_k) * gap_k - (float(mu_k) * float(mu_k)) * curv_k
+            if drop_k <= 0.0:
+                continue
+            moved = True
+            iter_drop += drop_k
+
+            if use_sparse:
+                if mu_k >= np.float64(1.0):
+                    supp_idx[k, 0] = ik
+                    supp_w[k, 0] = 1.0
+                    supp_len[k] = 1
+                else:
+                    om = 1.0 - float(mu_k)
+                    ln = supp_len[k]
+                    found = False
+                    for pos in range(ln):
+                        supp_w[k, pos] *= om
+                        if supp_idx[k, pos] == ik:
+                            supp_w[k, pos] += float(mu_k)
+                            found = True
+                    if not found:
+                        supp_idx[k, ln] = ik
+                        supp_w[k, ln] = float(mu_k)
+                        supp_len[k] = ln + 1
+            else:
+                _update_B_fw_row_inplace(B_curr, k, ik, mu_k)
+
+            for d in range(d_dim):
+                Z64[k, d] += float(mu_k) * d_row[d]
+
+        if iter_drop <= 0.0:
+            break
+        denom = curr_RSS if curr_RSS > rss_floor else rss_floor
+        curr_RSS = max(curr_RSS - iter_drop, np.float64(0.0))
+        if (iter_drop / denom) < rel_tol_conv64:
+            break
+
+    if not use_sparse:
+        if moved and all_init_feasible:
+            Z_dense_out = _matmul_BX_f32_jit(B_curr, X, dummy_a, False)
+            if _eval_quad_Z(Z_dense_out, AT_A64, AT_WX64) >= q_init:
+                return B.copy()
+        return B_curr
+
+    if (not moved) and all_init_feasible:
+        return B.copy()
+
+    B_out = np.zeros((k_dim, n_cols), dtype=np.float32)
+    Z_out32 = np.zeros((k_dim, d_dim), dtype=np.float32)
+    for k in range(k_dim):
+        ln = supp_len[k]
+        s32 = 0.0
+        for pos in range(ln):
+            w32 = np.float32(supp_w[k, pos])
+            B_out[k, supp_idx[k, pos]] = w32
+            s32 += np.float64(w32)
+        if s32 > 0.0:
+            if abs(s32 - 1.0) > 1e-7:
+                inv_s32 = 1.0 / s32
+                for pos in range(ln):
+                    j = supp_idx[k, pos]
+                    B_out[k, j] = np.float32(np.float64(B_out[k, j]) * inv_s32)
+        else:
+            B_out[k, supp_idx[k, 0]] = np.float32(1.0)
+        for pos in range(ln):
+            j = supp_idx[k, pos]
+            w_final = B_out[k, j]
+            if w_final > np.float32(0.0):
+                for d in range(d_dim):
+                    Z_out32[k, d] += w_final * X[j, d]
+
+    if moved and all_init_feasible and _eval_quad_Z(Z_out32, AT_A64, AT_WX64) >= q_init:
+        return B.copy()
+    return B_out
 
 
 def _compute_alpha(
@@ -2019,6 +2343,12 @@ def _active_set_A_solve_chunk(
     v_vec = np.empty(k_dim, dtype=np.float64)
     u_star = np.empty(k_dim, dtype=np.float64)
     grad = np.empty(k_dim, dtype=np.float64)
+    q_norm_max = 0.0
+    for j in range(k_dim):
+        if Q_norm[j, j] > q_norm_max:
+            q_norm_max = Q_norm[j, j]
+    bulk_q_edge = _compute_fw_bulk_edge_scale(Q_norm, max(q_norm_max, 1.0))
+    warm_tol_scale = min(1.0, max(bulk_q_edge, 1e-30))
 
     for n in range(start_n, end_n):
         c_max_abs = 1.0
@@ -2029,13 +2359,17 @@ def _active_set_A_solve_chunk(
             c_row[j] = cj
             if abs(cj) > c_max_abs:
                 c_max_abs = abs(cj)
-        kkt_tol = 1e-10 * c_max_abs
+        kkt_tol = 1e-12 * max(c_max_abs, 1.0) * warm_tol_scale
 
         a_size = 0
+        warm_valid = False
         if use_warm_start:
             s_pos = 0.0
+            has_neg = False
             for j in range(k_dim):
                 val = np.float64(A_init[n, j])
+                if val < 0.0:
+                    has_neg = True
                 if val > 1e-8:
                     alpha[j] = val
                     active[a_size] = j
@@ -2043,11 +2377,41 @@ def _active_set_A_solve_chunk(
                     a_size += 1
                     s_pos += val
             if a_size > 0 and s_pos > 0.0:
+                warm_valid = (not has_neg) and (abs(s_pos - 1.0) <= 1e-6)
                 inv_s = 1.0 / s_pos
                 for idx in range(a_size):
                     alpha[active[idx]] *= inv_s
             else:
                 a_size = 0
+
+            # Warm-start simplex duality-gap short-circuit in O(K * a_size) before any Cholesky solve
+            if warm_valid and a_size > 0:
+                for j in range(k_dim):
+                    gj = -c_row[j]
+                    for r in range(a_size):
+                        ir = active[r]
+                        gj += Q_norm[j, ir] * alpha[ir]
+                    grad[j] = gj
+                dot_ag0 = 0.0
+                dot_ac0 = 0.0
+                for r in range(a_size):
+                    ir = active[r]
+                    dot_ag0 += alpha[ir] * grad[ir]
+                    dot_ac0 += alpha[ir] * c_row[ir]
+                g_min0 = grad[0]
+                f_vertex = 0.5 * Q_norm[0, 0] - c_row[0]
+                for j in range(1, k_dim):
+                    if grad[j] < g_min0:
+                        g_min0 = grad[j]
+                    fv = 0.5 * Q_norm[j, j] - c_row[j]
+                    if fv < f_vertex:
+                        f_vertex = fv
+                gap0 = dot_ag0 - g_min0
+                tol0 = 5e-6 * min(warm_tol_scale, f_vertex - 0.5 * (dot_ag0 - dot_ac0))
+                if gap0 <= max(tol0, 1e-15 * q_norm_max):
+                    for j in range(k_dim):
+                        A_out[n, j] = A_init[n, j]
+                    continue
 
         if a_size == 0:
             best_j = 0
@@ -2067,6 +2431,29 @@ def _active_set_A_solve_chunk(
             if a_size == 1:
                 u_star[0] = 1.0
                 q_zero = abs(1.0 - alpha[active[0]]) <= 1e-11
+            elif a_size == 2:
+                # Exact closed-form 1D edge optimum (skips Cholesky on all 2-vertex faces)
+                i0 = active[0]
+                i1 = active[1]
+                q00 = Q_norm[i0, i0]
+                q01 = Q_norm[i0, i1]
+                q11 = Q_norm[i1, i1]
+                denom2 = q00 - 2.0 * q01 + q11
+                if denom2 > 1e-13 * warm_tol_scale:
+                    u0 = (c_row[i0] - c_row[i1] + q11 - q01) / denom2
+                    u_star[0] = u0
+                    u_star[1] = 1.0 - u0
+                    q_zero = max(abs(u0 - alpha[i0]), abs((1.0 - u0) - alpha[i1])) <= 1e-10
+                else:
+                    drop_pos2 = 0 if alpha[i0] <= alpha[i1] else 1
+                    drop_idx2 = active[drop_pos2]
+                    keep_idx2 = active[1 - drop_pos2]
+                    alpha[drop_idx2] = 0.0
+                    in_active[drop_idx2] = 0
+                    active[0] = keep_idx2
+                    alpha[keep_idx2] = 1.0
+                    a_size = 1
+                    continue
             else:
                 # Nullspace shift +1*1^T makes M = Q_norm[A,A] + 1*1^T SPD on every affinely independent face with 0 bias
                 solved = False
@@ -2234,7 +2621,7 @@ def _compute_A_active_set_serial_jit(
     for j in range(k_dim):
         q_trace += Q64[j, j]
     q_scale = q_trace / np.float64(k_dim)
-    if q_scale <= 1e-30:
+    if q_scale <= 1e-300:
         for n in range(n_samples):
             _active_set_A_degenerate_row(A_init, use_warm_start, n, k_dim, A_out)
         return A_out
@@ -2260,7 +2647,7 @@ def _compute_A_active_set_jit(
     for j in range(k_dim):
         q_trace += Q64[j, j]
     q_scale = q_trace / np.float64(k_dim)
-    if q_scale <= 1e-30:
+    if q_scale <= 1e-300:
         for n in prange(n_samples):
             _active_set_A_degenerate_row(A_init, use_warm_start, n, k_dim, A_out)
         return A_out
@@ -2301,92 +2688,235 @@ def _compute_A_active_set(
     return kernel(XZT64=XZT64, Q64=Q64, A_init=A_c, use_warm_start=True, max_steps=max_steps)
 
 
-@jit(nopython=True, inline="always", nogil=True)  # pragma: no cover
-def _matvec_f64_scaled(M: np.ndarray, v: np.ndarray, scale: float) -> np.ndarray:
-    n_rows, n_cols = M.shape
-    out = np.empty(n_rows, dtype=np.float64)
-    for i in range(n_rows):
-        acc = 0.0
-        for j in range(n_cols):
-            acc += M[i, j] * v[j]
-        out[i] = acc * scale
-    return out
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _prepare_active_set_B_dict_jit(X_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float]:
+    """Precompute float64 dictionary mean, centered squared row norms, scale, and max raw squared norm without allocating N x D float64 Xc64."""
+    n_samples, d_dim = X_raw.shape
+    x_mean64 = np.zeros(d_dim, dtype=np.float64)
+    for i in range(n_samples):
+        for d in range(d_dim):
+            x_mean64[d] += np.float64(X_raw[i, d])
+    inv_n = 1.0 / np.float64(max(n_samples, 1))
+    for d in range(d_dim):
+        x_mean64[d] *= inv_n
+
+    Xc_norms_sq = np.empty(n_samples, dtype=np.float64)
+    total_norm_sq = 0.0
+    max_raw_norm_sq = 0.0
+    for i in range(n_samples):
+        acc_c = 0.0
+        acc_raw = 0.0
+        for d in range(d_dim):
+            xr = np.float64(X_raw[i, d])
+            vc = xr - x_mean64[d]
+            acc_c += vc * vc
+            acc_raw += xr * xr
+        Xc_norms_sq[i] = acc_c
+        total_norm_sq += acc_c
+        if acc_raw > max_raw_norm_sq:
+            max_raw_norm_sq = acc_raw
+    x_scale = total_norm_sq * inv_n
+    return x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq
+
+
+@jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+def _select_top_neg_candidates_f32(
+    X_raw: np.ndarray,
+    diff32: np.ndarray,
+    raw_thresh32: np.float32,
+    in_work: np.ndarray,
+    top_m: int,
+    out_idx: np.ndarray,
+) -> int:
+    """Select up to top_m outside-working-set indices with smallest X_raw[i] @ diff32 < raw_thresh32 in one fork-safe SIMD pass."""
+    n_samples, d_dim = X_raw.shape
+    vals = np.empty(top_m, dtype=np.float32)
+    count = 0
+    worst_pos = 0
+    worst_val = np.float32(-1e38)
+    thresh = raw_thresh32
+    for i in range(n_samples):
+        v = np.float32(0.0)
+        for d in range(d_dim):
+            v += X_raw[i, d] * diff32[d]
+        if v < thresh and in_work[i] == 0:
+            if count < top_m:
+                out_idx[count] = i
+                vals[count] = v
+                if v > worst_val:
+                    worst_val = v
+                    worst_pos = count
+                count += 1
+                if count == top_m:
+                    thresh = worst_val
+            elif v < worst_val:
+                out_idx[worst_pos] = i
+                vals[worst_pos] = v
+                wv = vals[0]
+                wp = 0
+                for r in range(1, top_m):
+                    if vals[r] > wv:
+                        wv = vals[r]
+                        wp = r
+                worst_val = wv
+                worst_pos = wp
+                thresh = worst_val
+    return count
+
+
+@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
+def _select_top_neg_candidates_f64(
+    X_raw: np.ndarray,
+    x_mean64: np.ndarray,
+    diff_z_norm: np.ndarray,
+    thresh64: float,
+    in_work: np.ndarray,
+    top_m: int,
+    out_idx: np.ndarray,
+) -> int:
+    """Exact on-the-fly float64 centered pricing fallback for extreme uncentered coordinate offsets or extreme outlier rows."""
+    n_samples, d_dim = X_raw.shape
+    vals = np.empty(top_m, dtype=np.float64)
+    count = 0
+    worst_pos = 0
+    worst_val = -1e300
+    thresh = thresh64
+    for i in range(n_samples):
+        v = 0.0
+        for d in range(d_dim):
+            v += (np.float64(X_raw[i, d]) - x_mean64[d]) * diff_z_norm[d]
+        if v < thresh and in_work[i] == 0:
+            if count < top_m:
+                out_idx[count] = i
+                vals[count] = v
+                if v > worst_val:
+                    worst_val = v
+                    worst_pos = count
+                count += 1
+                if count == top_m:
+                    thresh = worst_val
+            elif v < worst_val:
+                out_idx[worst_pos] = i
+                vals[worst_pos] = v
+                wv = vals[0]
+                wp = 0
+                for r in range(1, top_m):
+                    if vals[r] > wv:
+                        wv = vals[r]
+                        wp = r
+                worst_val = wv
+                worst_pos = wp
+                thresh = worst_val
+    return count
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _project_point_onto_conv_X_active_set(
-    Xc64: np.ndarray,
     X_raw: np.ndarray,
+    x_mean64: np.ndarray,
     Xc_norms_sq: np.ndarray,
     x_scale: float,
+    max_raw_norm_sq: float,
+    use_f32_pricing: bool,
     target_c64: np.ndarray,
-    beta_init: np.ndarray,
+    act_idx_in: np.ndarray,
+    act_w_in: np.ndarray,
+    act_len_in: int,
     max_support: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Project centered target_c64 in R^D onto conv(Xc64) in scale-normalized float64 without forming X X^T."""
-    n_samples, d_dim = Xc64.shape
-    if x_scale <= 1e-30:
-        beta_deg = np.zeros(n_samples, dtype=np.float32)
-        s_deg = 0.0
-        for idx in range(n_samples):
-            v_deg = np.float64(beta_init[idx])
-            if v_deg > 0.0:
-                s_deg += v_deg
-        if s_deg > 0.0:
-            inv_deg = 1.0 / s_deg
-            for idx in range(n_samples):
-                v_deg = np.float64(beta_init[idx])
-                if v_deg > 0.0:
-                    beta_deg[idx] = np.float32(v_deg * inv_deg)
-        else:
-            beta_deg[0] = np.float32(1.0)
-        z_c_deg = np.zeros(d_dim, dtype=np.float64)
-        z_raw_deg = np.empty(d_dim, dtype=np.float64)
-        for d in range(d_dim):
-            z_raw_deg[d] = np.float64(X_raw[0, d])
-        return beta_deg, z_c_deg, z_raw_deg
-
+    in_work_scratch: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, int, np.ndarray, np.ndarray]:
+    """Two-level exact convex-hull projection onto conv(X_raw - x_mean64) without storing an N x D float64 dictionary."""
+    n_samples, d_dim = X_raw.shape
     inv_x_scale = 1.0 / x_scale
-    active = np.empty(max_support, dtype=np.int64)
-    in_active = np.zeros(n_samples, dtype=np.uint8)
-    alpha_sub = np.zeros(max_support, dtype=np.float64)
-
-    a_size = 0
-    s_pos = 0.0
-    for idx in range(n_samples):
-        val = np.float64(beta_init[idx])
-        if val > 1e-7 and a_size < max_support - 1:
-            active[a_size] = idx
-            alpha_sub[a_size] = val
-            in_active[idx] = 1
-            a_size += 1
-            s_pos += val
-
-    if a_size > 0 and s_pos > 0.0:
-        inv_s = 1.0 / s_pos
-        for r in range(a_size):
-            alpha_sub[r] *= inv_s
-    else:
-        a_size = 0
-
-    Xt_norm = _matvec_f64_scaled(Xc64, target_c64, inv_x_scale)
+    max_raw_norm = np.sqrt(max_raw_norm_sq)
     t_norm_sq = 0.0
     for d in range(d_dim):
         t_norm_sq += target_c64[d] * target_c64[d]
     kkt_scale = max(1.0, np.sqrt(t_norm_sq * inv_x_scale))
     kkt_tol = 1e-9 * kkt_scale
 
+    # Initial compact working set (fits in L1/L2 cache); dynamically expanded on demand if many clustered cells violate KKT
+    max_work = min(n_samples, max_support + 384)
+    work_global = np.empty(max_work, dtype=np.int64)
+    Xc_work = np.empty((max_work, d_dim), dtype=np.float64)
+    Xt_work = np.empty(max_work, dtype=np.float64)
+    w_size = 0
+
+    active = np.empty(max_support, dtype=np.int64)
+    in_active_local = np.zeros(max_work, dtype=np.uint8)
+    alpha_sub = np.zeros(max_support, dtype=np.float64)
+    a_size = 0
+
+    for r in range(act_len_in):
+        if act_w_in[r] > 1e-8 and a_size < max_support - 1:
+            gi = act_idx_in[r]
+            if in_work_scratch[gi] == 0:
+                in_work_scratch[gi] = 1
+                work_global[w_size] = gi
+                dot_xt = 0.0
+                for d in range(d_dim):
+                    xcd = np.float64(X_raw[gi, d]) - x_mean64[d]
+                    Xc_work[w_size, d] = xcd
+                    dot_xt += xcd * target_c64[d]
+                Xt_work[w_size] = dot_xt * inv_x_scale
+                active[a_size] = w_size
+                alpha_sub[a_size] = act_w_in[r]
+                in_active_local[w_size] = 1
+                w_size += 1
+                a_size += 1
+
+    if a_size > 0:
+        s_w = 0.0
+        for r in range(a_size):
+            s_w += alpha_sub[r]
+        if s_w > 0.0:
+            inv_sw = 1.0 / s_w
+            for r in range(a_size):
+                alpha_sub[r] *= inv_sw
+        else:
+            a_size = 0
+
     if a_size == 0:
-        best_i = 0
-        best_obj = 0.5 * Xc_norms_sq[0] * inv_x_scale - Xt_norm[0]
-        for i in range(1, n_samples):
-            obj = 0.5 * Xc_norms_sq[i] * inv_x_scale - Xt_norm[i]
-            if obj < best_obj:
-                best_obj = obj
-                best_i = i
-        active[0] = best_i
+        best_gi = 0
+        if use_f32_pricing:
+            t32 = np.empty(d_dim, dtype=np.float32)
+            shift_t = 0.0
+            for d in range(d_dim):
+                tn = target_c64[d] * inv_x_scale
+                t32[d] = np.float32(tn)
+                shift_t += x_mean64[d] * tn
+            best_obj = 1e300
+            for i in range(n_samples):
+                dot32 = np.float32(0.0)
+                for d in range(d_dim):
+                    dot32 += X_raw[i, d] * t32[d]
+                obj = 0.5 * Xc_norms_sq[i] * inv_x_scale - (np.float64(dot32) - shift_t)
+                if obj < best_obj:
+                    best_obj = obj
+                    best_gi = i
+        else:
+            best_obj = 1e300
+            for i in range(n_samples):
+                dot_c = 0.0
+                for d in range(d_dim):
+                    dot_c += (np.float64(X_raw[i, d]) - x_mean64[d]) * target_c64[d]
+                obj = (0.5 * Xc_norms_sq[i] - dot_c) * inv_x_scale
+                if obj < best_obj:
+                    best_obj = obj
+                    best_gi = i
+
+        in_work_scratch[best_gi] = 1
+        work_global[0] = best_gi
+        dot_xt = 0.0
+        for d in range(d_dim):
+            xcd = np.float64(X_raw[best_gi, d]) - x_mean64[d]
+            Xc_work[0, d] = xcd
+            dot_xt += xcd * target_c64[d]
+        Xt_work[0] = dot_xt * inv_x_scale
+        active[0] = 0
         alpha_sub[0] = 1.0
-        in_active[best_i] = 1
+        in_active_local[0] = 1
+        w_size = 1
         a_size = 1
 
     Q_sub = np.empty((max_support, max_support), dtype=np.float64)
@@ -2397,151 +2927,241 @@ def _project_point_onto_conv_X_active_set(
     v_vec = np.empty(max_support, dtype=np.float64)
     u_star = np.empty(max_support, dtype=np.float64)
     diff_z_norm = np.empty(d_dim, dtype=np.float64)
+    diff32 = np.empty(d_dim, dtype=np.float32)
+    cand_buf = np.empty(48, dtype=np.int64)
 
     for r in range(a_size):
-        ir = active[r]
+        lr = active[r]
         for c in range(r + 1):
-            ic = active[c]
+            lc = active[c]
             dot_xx = 0.0
             for d in range(d_dim):
-                dot_xx += Xc64[ir, d] * Xc64[ic, d]
+                dot_xx += Xc_work[lr, d] * Xc_work[lc, d]
             q_rc = dot_xx * inv_x_scale
             Q_sub[r, c] = q_rc
             Q_sub[c, r] = q_rc
 
-    max_steps = 3 * max_support + 10
-    for _ in range(max_steps):
-        q_zero = False
-        if a_size == 1:
-            u_star[0] = 1.0
-            q_zero = abs(1.0 - alpha_sub[0]) <= 1e-11
-        else:
-            solved = False
-            for attempt in range(4):
-                reg = 0.0 if attempt == 0 else (1e-12 * (100.0 ** (attempt - 1)))
-                for r in range(a_size):
-                    b_sub[r] = Xt_norm[active[r]]
-                    for c in range(r + 1):
-                        M[r, c] = Q_sub[r, c] + 1.0 + (reg if r == c else 0.0)
-                if _solve_spd_two_rhs(M, a_size, b_sub, ones_sub, w_vec, v_vec):
-                    solved = True
-                    break
-            if not solved:
-                min_pos = 0
-                min_val = alpha_sub[0]
-                for r in range(1, a_size):
-                    if alpha_sub[r] < min_val:
-                        min_val = alpha_sub[r]
-                        min_pos = r
-                in_active[active[min_pos]] = 0
-                for r in range(min_pos, a_size - 1):
-                    active[r] = active[r + 1]
-                    alpha_sub[r] = alpha_sub[r + 1]
-                for r in range(min_pos, a_size - 1):
-                    for c in range(a_size):
-                        Q_sub[r, c] = Q_sub[r + 1, c]
-                for c in range(min_pos, a_size - 1):
-                    for r in range(a_size - 1):
-                        Q_sub[r, c] = Q_sub[r, c + 1]
-                a_size -= 1
-                s_rem = 0.0
-                for r in range(a_size):
-                    s_rem += alpha_sub[r]
-                if s_rem > 0.0:
-                    inv_rem = 1.0 / s_rem
-                    for r in range(a_size):
-                        alpha_sub[r] *= inv_rem
-                else:
-                    alpha_sub[0] = 1.0
-                continue
+    max_pricing_rounds = max(128, (n_samples // 48) + 16)
+    for _pricing_round in range(max_pricing_rounds):
+        max_steps = 3 * max_support + 10
+        for _ in range(max_steps):
+            q_zero = False
+            if a_size == 1:
+                u_star[0] = 1.0
+                q_zero = abs(1.0 - alpha_sub[0]) <= 1e-11
             else:
-                sum_w = 0.0
-                sum_v = 0.0
-                for r in range(a_size):
-                    sum_w += w_vec[r]
-                    sum_v += v_vec[r]
-                nu = (sum_w - 1.0) / max(sum_v, 1e-18)
-                max_q = 0.0
-                for r in range(a_size):
-                    ur = w_vec[r] - nu * v_vec[r]
-                    u_star[r] = ur
-                    qr = abs(ur - alpha_sub[r])
-                    if qr > max_q:
-                        max_q = qr
-                q_zero = max_q <= 1e-9
+                solved = False
+                for attempt in range(4):
+                    reg = 0.0 if attempt == 0 else (1e-12 * (100.0 ** (attempt - 1)))
+                    for r in range(a_size):
+                        b_sub[r] = Xt_work[active[r]]
+                        for c in range(r + 1):
+                            M[r, c] = Q_sub[r, c] + 1.0 + (reg if r == c else 0.0)
+                    if _solve_spd_two_rhs(M, a_size, b_sub, ones_sub, w_vec, v_vec):
+                        solved = True
+                        break
+                if not solved:
+                    min_pos = 0
+                    min_val = alpha_sub[0]
+                    for r in range(1, a_size):
+                        if alpha_sub[r] < min_val:
+                            min_val = alpha_sub[r]
+                            min_pos = r
+                    in_active_local[active[min_pos]] = 0
+                    for r in range(min_pos, a_size - 1):
+                        active[r] = active[r + 1]
+                        alpha_sub[r] = alpha_sub[r + 1]
+                    for r in range(min_pos, a_size - 1):
+                        for c in range(a_size):
+                            Q_sub[r, c] = Q_sub[r + 1, c]
+                    for c in range(min_pos, a_size - 1):
+                        for r in range(a_size - 1):
+                            Q_sub[r, c] = Q_sub[r, c + 1]
+                    a_size -= 1
+                    s_rem = 0.0
+                    for r in range(a_size):
+                        s_rem += alpha_sub[r]
+                    if s_rem > 0.0:
+                        inv_rem = 1.0 / s_rem
+                        for r in range(a_size):
+                            alpha_sub[r] *= inv_rem
+                    else:
+                        alpha_sub[0] = 1.0
+                    continue
+                else:
+                    sum_w = 0.0
+                    sum_v = 0.0
+                    for r in range(a_size):
+                        sum_w += w_vec[r]
+                        sum_v += v_vec[r]
+                    nu = (sum_w - 1.0) / max(sum_v, 1e-18)
+                    max_q = 0.0
+                    for r in range(a_size):
+                        ur = w_vec[r] - nu * v_vec[r]
+                        u_star[r] = ur
+                        qr = abs(ur - alpha_sub[r])
+                        if qr > max_q:
+                            max_q = qr
+                    q_zero = max_q <= 1e-9
 
-        if q_zero:
-            for d in range(d_dim):
-                acc = 0.0
-                for r in range(a_size):
-                    acc += alpha_sub[r] * Xc64[active[r], d]
-                diff_z_norm[d] = (acc - target_c64[d]) * inv_x_scale
-
-            grad_all = _matvec_f64_scaled(Xc64, diff_z_norm, 1.0)
-            mu_eq = 0.0
-            for r in range(a_size):
-                mu_eq += grad_all[active[r]]
-            mu_eq /= np.float64(a_size)
-
-            if a_size >= max_support:
-                break
-
-            best_i = -1
-            min_g = mu_eq - kkt_tol
-            for i in range(n_samples):
-                if in_active[i] == 0:
-                    gi = grad_all[i]
-                    if gi < min_g:
-                        min_g = gi
-                        best_i = i
-
-            if best_i == -1:
-                break
-
-            new_pos = a_size
-            active[new_pos] = best_i
-            alpha_sub[new_pos] = 0.0
-            in_active[best_i] = 1
-            a_size += 1
-            for c in range(a_size):
-                ic = active[c]
-                dot_xx = 0.0
+            if q_zero:
                 for d in range(d_dim):
-                    dot_xx += Xc64[best_i, d] * Xc64[ic, d]
-                q_nc = dot_xx * inv_x_scale
-                Q_sub[new_pos, c] = q_nc
-                Q_sub[c, new_pos] = q_nc
-        else:
-            gamma = 1.0
-            drop_pos = -1
-            for r in range(a_size):
-                qr = u_star[r] - alpha_sub[r]
-                if qr < -1e-15:
-                    cand_gamma = -alpha_sub[r] / qr
-                    if cand_gamma < gamma:
-                        gamma = cand_gamma
-                        drop_pos = r
+                    acc = 0.0
+                    for r in range(a_size):
+                        acc += alpha_sub[r] * Xc_work[active[r], d]
+                    diff_z_norm[d] = (acc - target_c64[d]) * inv_x_scale
 
-            if gamma < 1.0 and drop_pos >= 0:
+                mu_eq = 0.0
+                for r in range(a_size):
+                    lr = active[r]
+                    g_lr = 0.0
+                    for d in range(d_dim):
+                        g_lr += Xc_work[lr, d] * diff_z_norm[d]
+                    mu_eq += g_lr
+                mu_eq /= float(a_size)
+
+                if a_size >= max_support:
+                    break
+
+                best_local = -1
+                min_g = float(mu_eq - kkt_tol)
+                for li in range(w_size):
+                    if in_active_local[li] == 0:
+                        gli = 0.0
+                        for d in range(d_dim):
+                            gli += Xc_work[li, d] * diff_z_norm[d]
+                        if gli < min_g:
+                            min_g = gli
+                            best_local = li
+                if best_local == -1:
+                    break
+
+                new_pos = a_size
+                active[new_pos] = best_local
+                alpha_sub[new_pos] = 0.0
+                in_active_local[best_local] = 1
+                a_size += 1
+                for c in range(a_size):
+                    lc = active[c]
+                    dot_xx = 0.0
+                    for d in range(d_dim):
+                        dot_xx += Xc_work[best_local, d] * Xc_work[lc, d]
+                    q_nc = dot_xx * inv_x_scale
+                    Q_sub[new_pos, c] = q_nc
+                    Q_sub[c, new_pos] = q_nc
+            else:
+                gamma = 1.0
+                drop_pos = -1
                 for r in range(a_size):
                     qr = u_star[r] - alpha_sub[r]
-                    alpha_sub[r] = max(alpha_sub[r] + gamma * qr, 0.0)
-                in_active[active[drop_pos]] = 0
-                for r in range(drop_pos, a_size - 1):
-                    active[r] = active[r + 1]
-                    alpha_sub[r] = alpha_sub[r + 1]
-                for r in range(drop_pos, a_size - 1):
-                    for c in range(a_size):
-                        Q_sub[r, c] = Q_sub[r + 1, c]
-                for c in range(drop_pos, a_size - 1):
-                    for r in range(a_size - 1):
-                        Q_sub[r, c] = Q_sub[r, c + 1]
-                a_size -= 1
-            else:
-                for r in range(a_size):
-                    alpha_sub[r] = max(u_star[r], 0.0)
+                    if qr < -1e-15:
+                        cand_gamma = -alpha_sub[r] / qr
+                        if cand_gamma < gamma:
+                            gamma = cand_gamma
+                            drop_pos = r
 
-    beta_out = np.zeros(n_samples, dtype=np.float32)
+                if gamma < 1.0 and drop_pos >= 0:
+                    for r in range(a_size):
+                        qr = u_star[r] - alpha_sub[r]
+                        alpha_sub[r] = max(alpha_sub[r] + gamma * qr, 0.0)
+                    in_active_local[active[drop_pos]] = 0
+                    for r in range(drop_pos, a_size - 1):
+                        active[r] = active[r + 1]
+                        alpha_sub[r] = alpha_sub[r + 1]
+                    for r in range(drop_pos, a_size - 1):
+                        for c in range(a_size):
+                            Q_sub[r, c] = Q_sub[r + 1, c]
+                    for c in range(drop_pos, a_size - 1):
+                        for r in range(a_size - 1):
+                            Q_sub[r, c] = Q_sub[r, c + 1]
+                    a_size -= 1
+                else:
+                    for r in range(a_size):
+                        alpha_sub[r] = max(u_star[r], 0.0)
+
+        if a_size >= max_support or w_size >= n_samples:
+            break
+
+        if w_size + 48 > max_work and max_work < n_samples:
+            new_max_work = min(n_samples, max(max_work * 2, w_size + 384))
+            new_wg = np.empty(new_max_work, dtype=np.int64)
+            new_Xc = np.empty((new_max_work, d_dim), dtype=np.float64)
+            new_Xt = np.empty(new_max_work, dtype=np.float64)
+            new_ia = np.zeros(new_max_work, dtype=np.uint8)
+            for li in range(w_size):
+                new_wg[li] = work_global[li]
+                new_Xt[li] = Xt_work[li]
+                new_ia[li] = in_active_local[li]
+                for d in range(d_dim):
+                    new_Xc[li, d] = Xc_work[li, d]
+            work_global = new_wg
+            Xc_work = new_Xc
+            Xt_work = new_Xt
+            in_active_local = new_ia
+            max_work = new_max_work
+
+        # Full-dictionary global KKT pricing pass over all N cells
+        diff_sq = 0.0
+        shift64 = 0.0
+        for d in range(d_dim):
+            acc = 0.0
+            for r in range(a_size):
+                acc += alpha_sub[r] * Xc_work[active[r], d]
+            dz = (acc - target_c64[d]) * inv_x_scale
+            diff_z_norm[d] = dz
+            diff_sq += dz * dz
+            shift64 -= x_mean64[d] * dz
+
+        mu_eq = 0.0
+        for r in range(a_size):
+            lr = active[r]
+            g_lr = 0.0
+            for d in range(d_dim):
+                g_lr += Xc_work[lr, d] * diff_z_norm[d]
+            mu_eq += g_lr
+        mu_eq /= np.float64(a_size)
+
+        room = min(48, max_work - w_size)
+        if use_f32_pricing:
+            for d in range(d_dim):
+                diff32[d] = np.float32(diff_z_norm[d])
+            diff_l2 = np.sqrt(diff_sq)
+            f32_margin = 16.0 * np.float64(d_dim) * 1.2e-7 * max_raw_norm * diff_l2 + 1e-6
+            raw_thresh32 = np.float32((mu_eq - kkt_tol + f32_margin) - shift64)
+            n_added = _select_top_neg_candidates_f32(X_raw, diff32, raw_thresh32, in_work_scratch, room, cand_buf)
+        else:
+            n_added = _select_top_neg_candidates_f64(
+                X_raw, x_mean64, diff_z_norm, mu_eq - kkt_tol, in_work_scratch, room, cand_buf
+            )
+
+        if n_added == 0:
+            break
+
+        any_true_violator = False
+        for c_i in range(n_added):
+            gi = cand_buf[c_i]
+            in_work_scratch[gi] = 1
+            work_global[w_size] = gi
+            dot_xt = 0.0
+            g_exact = 0.0
+            for d in range(d_dim):
+                xcd = np.float64(X_raw[gi, d]) - x_mean64[d]
+                Xc_work[w_size, d] = xcd
+                dot_xt += xcd * target_c64[d]
+                g_exact += xcd * diff_z_norm[d]
+            Xt_work[w_size] = dot_xt * inv_x_scale
+            if g_exact < mu_eq - kkt_tol:
+                any_true_violator = True
+            w_size += 1
+        if not any_true_violator:
+            break
+
+    # Clean in_work_scratch in O(w_size) without O(N) memset
+    for li in range(w_size):
+        in_work_scratch[work_global[li]] = 0
+
+    out_idx = np.empty(a_size, dtype=np.int64)
+    out_w = np.empty(a_size, dtype=np.float64)
     z_c_out = np.zeros(d_dim, dtype=np.float64)
     z_raw_out = np.zeros(d_dim, dtype=np.float64)
     s_tot = 0.0
@@ -2551,98 +3171,229 @@ def _project_point_onto_conv_X_active_set(
         inv_s = 1.0 / s_tot
         s32 = 0.0
         for r in range(a_size):
-            w_r = np.float32(alpha_sub[r] * inv_s)
-            beta_out[active[r]] = w_r
-            s32 += np.float64(w_r)
+            out_idx[r] = work_global[active[r]]
+            w32 = np.float32(alpha_sub[r] * inv_s)
+            out_w[r] = np.float64(w32)
+            s32 += np.float64(w32)
         inv32 = 1.0 / s32 if s32 > 0.0 else 1.0
         for r in range(a_size):
-            ir = active[r]
-            w64 = np.float64(np.float32(np.float64(beta_out[ir]) * inv32))
-            beta_out[ir] = np.float32(w64)
+            gi = out_idx[r]
+            w64 = np.float64(np.float32(out_w[r] * inv32))
+            out_w[r] = w64
+            lr = active[r]
             for d in range(d_dim):
-                z_c_out[d] += w64 * Xc64[ir, d]
-                z_raw_out[d] += w64 * np.float64(X_raw[ir, d])
+                z_c_out[d] += w64 * Xc_work[lr, d]
+                z_raw_out[d] += w64 * np.float64(X_raw[gi, d])
     else:
-        beta_out[active[0]] = np.float32(1.0)
+        gi0 = work_global[active[0]]
+        out_idx[0] = gi0
+        out_w[0] = 1.0
         for d in range(d_dim):
-            z_c_out[d] = Xc64[active[0], d]
-            z_raw_out[d] = np.float64(X_raw[active[0], d])
-    return beta_out, z_c_out, z_raw_out
-
-
-@jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
-def _prepare_active_set_B_dict_jit(X_raw: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
-    """Precompute centered float64 dictionary Xc64, mean, squared row norms, and scale in two contiguous passes."""
-    n_samples, d_dim = X_raw.shape
-    x_mean64 = np.zeros(d_dim, dtype=np.float64)
-    for i in range(n_samples):
-        for d in range(d_dim):
-            x_mean64[d] += np.float64(X_raw[i, d])
-    inv_n = 1.0 / np.float64(max(n_samples, 1))
-    for d in range(d_dim):
-        x_mean64[d] *= inv_n
-
-    Xc64 = np.empty((n_samples, d_dim), dtype=np.float64)
-    Xc_norms_sq = np.empty(n_samples, dtype=np.float64)
-    total_norm_sq = 0.0
-    for i in range(n_samples):
-        acc = 0.0
-        for d in range(d_dim):
-            v = np.float64(X_raw[i, d]) - x_mean64[d]
-            Xc64[i, d] = v
-            acc += v * v
-        Xc_norms_sq[i] = acc
-        total_norm_sq += acc
-    x_scale = total_norm_sq * inv_n
-    return Xc64, x_mean64, Xc_norms_sq, x_scale
+            z_c_out[d] = Xc_work[active[0], d]
+            z_raw_out[d] = np.float64(X_raw[gi0, d])
+    return out_idx, out_w, a_size, z_c_out, z_raw_out
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover
 def _compute_B_active_set_jit(
     X_raw: np.ndarray,
-    Xc64: np.ndarray,
     x_mean64: np.ndarray,
     Xc_norms_sq: np.ndarray,
     x_scale: float,
+    max_raw_norm_sq: float,
     AT_A64: np.ndarray,
     AT_WX64: np.ndarray,
     B: np.ndarray,
     alpha_vec: np.ndarray,
     n_sweeps: int,
 ) -> np.ndarray:
-    """Cyclic Gauss-Seidel convex-hull projection update for B supporting sample weights and hull relaxation."""
-    n_samples, d_dim = Xc64.shape
+    """Cyclic Gauss-Seidel convex-hull projection update for B with zero N x D float64 dictionary allocation."""
+    n_samples, d_dim = X_raw.shape
     k_dim = B.shape[0]
+    B_out = B.copy()
+
+    if x_scale <= 1e-300 or n_samples == 0:
+        for k in range(k_dim):
+            s_deg = 0.0
+            for i in range(n_samples):
+                v = np.float64(B_out[k, i])
+                if v > 0.0:
+                    s_deg += v
+                else:
+                    B_out[k, i] = np.float32(0.0)
+            if s_deg > 0.0:
+                inv_deg = 1.0 / s_deg
+                for i in range(n_samples):
+                    if B_out[k, i] > np.float32(0.0):
+                        B_out[k, i] = np.float32(np.float64(B_out[k, i]) * inv_deg)
+            elif n_samples > 0:
+                B_out[k, 0] = np.float32(1.0)
+        return B_out
 
     max_diag_ata = 0.0
     for k in range(k_dim):
         if AT_A64[k, k] > max_diag_ata:
             max_diag_ata = AT_A64[k, k]
-    diag_tol = max(1e-12 * max_diag_ata, 1e-30)
+    diag_tol = max(1e-12 * max_diag_ata, 1e-300)
+    max_support = min(n_samples, max(3 * d_dim + 8, 32))
+    use_f32_pricing = (1e-20 <= x_scale <= 1e20) and (max_raw_norm_sq <= 4096.0 * x_scale)
+    max_raw_norm = np.sqrt(max_raw_norm_sq)
 
-    B_out = B.copy()
+    act_idx = np.zeros((k_dim, max_support), dtype=np.int64)
+    act_w = np.zeros((k_dim, max_support), dtype=np.float64)
+    act_len = np.zeros(k_dim, dtype=np.int64)
+    row_is_exact_sparse = np.ones(k_dim, dtype=np.uint8)
     BX_raw = np.zeros((k_dim, d_dim), dtype=np.float64)
     BX_c = np.zeros((k_dim, d_dim), dtype=np.float64)
-    for i in range(n_samples):
-        for k in range(k_dim):
+
+    for k in range(k_dim):
+        cnt = 0
+        for i in range(n_samples):
             b_ki = B_out[k, i]
-            if b_ki != np.float32(0.0):
+            if b_ki > np.float32(0.0):
                 w = np.float64(b_ki)
                 for d in range(d_dim):
-                    BX_raw[k, d] += w * np.float64(X_raw[i, d])
-                    BX_c[k, d] += w * Xc64[i, d]
+                    xr = np.float64(X_raw[i, d])
+                    BX_raw[k, d] += w * xr
+                    BX_c[k, d] += w * (xr - x_mean64[d])
+                if b_ki > np.float32(1e-7) and cnt < max_support - 1:
+                    act_idx[k, cnt] = i
+                    act_w[k, cnt] = w
+                    cnt += 1
+                else:
+                    row_is_exact_sparse[k] = 0
+            elif b_ki < np.float32(0.0):
+                row_is_exact_sparse[k] = 0
+        act_len[k] = cnt
+
     Z_out = np.empty((k_dim, d_dim), dtype=np.float64)
     for k in range(k_dim):
         ak = np.float64(alpha_vec[k])
         for d in range(d_dim):
             Z_out[k, d] = ak * BX_raw[k, d]
 
-    max_support = min(n_samples, max(3 * d_dim + 8, 32))
+    in_work_scratch = np.zeros(n_samples, dtype=np.uint8)
     target_c64 = np.empty(d_dim, dtype=np.float64)
 
-    for _sweep in range(n_sweeps):
+    for sweep in range(n_sweeps):
+        skip_mask = np.zeros(k_dim, dtype=np.uint8)
+        can_check_skip = np.zeros(k_dim, dtype=np.uint8)
+        if sweep > 0:
+            inv_x_scale = 1.0 / x_scale
+            Diff_all64 = np.zeros((d_dim, k_dim), dtype=np.float64)
+            thresh64 = np.zeros(k_dim, dtype=np.float64)
+            thresh_raw32 = np.zeros(k_dim, dtype=np.float32)
+            any_to_check = False
+            for k in range(k_dim):
+                ak = np.float64(alpha_vec[k])
+                diag_kk = AT_A64[k, k]
+                if diag_kk <= diag_tol or ak <= 1e-12:
+                    skip_mask[k] = 1
+                    continue
+                if row_is_exact_sparse[k] == 0 or act_len[k] == 0:
+                    continue
+                inv_denom = 1.0 / (ak * diag_kk)
+                t_sq = 0.0
+                diff_sq_k = 0.0
+                for d in range(d_dim):
+                    rhs = AT_WX64[k, d]
+                    for ell in range(k_dim):
+                        if ell != k:
+                            rhs -= AT_A64[k, ell] * Z_out[ell, d]
+                    tc = rhs * inv_denom - x_mean64[d]
+                    t_sq += tc * tc
+                    dz = (BX_c[k, d] - tc) * inv_x_scale
+                    Diff_all64[d, k] = dz
+                    diff_sq_k += dz * dz
+                kkt_scale_k = max(1.0, np.sqrt(t_sq * inv_x_scale))
+                kkt_k = 1e-9 * kkt_scale_k
+                ln = act_len[k]
+                g_min_a = 1e300
+                g_max_a = -1e300
+                mu_k = 0.0
+                for r in range(ln):
+                    gi = act_idx[k, r]
+                    gr = 0.0
+                    for d in range(d_dim):
+                        gr += (np.float64(X_raw[gi, d]) - x_mean64[d]) * Diff_all64[d, k]
+                    mu_k += gr
+                    if gr < g_min_a:
+                        g_min_a = gr
+                    if gr > g_max_a:
+                        g_max_a = gr
+                mu_k /= np.float64(ln)
+                if (g_max_a - g_min_a) <= 2.0 * max(2e-7, kkt_k):
+                    can_check_skip[k] = 1
+                    any_to_check = True
+                    thresh64[k] = mu_k - kkt_k
+                    shift_k = 0.0
+                    for d in range(d_dim):
+                        shift_k -= x_mean64[d] * Diff_all64[d, k]
+                    f32_m = 16.0 * np.float64(d_dim) * 1.2e-7 * max_raw_norm * np.sqrt(diff_sq_k) + 1e-6
+                    thresh_raw32[k] = np.float32((mu_k - kkt_k - f32_m) - shift_k)
+
+            if any_to_check:
+                if use_f32_pricing:
+                    Diff_all32 = Diff_all64.astype(np.float32)
+                    min_col32 = np.full(k_dim, np.float32(1e38), dtype=np.float32)
+                    if d_dim == 1 or k_dim == 1:
+                        for i in range(n_samples):
+                            for k in range(k_dim):
+                                if can_check_skip[k] != 0:
+                                    v32_acc = np.float32(0.0)
+                                    for d in range(d_dim):
+                                        v32_acc += X_raw[i, d] * Diff_all32[d, k]
+                                    if v32_acc < min_col32[k]:
+                                        min_col32[k] = v32_acc
+                    else:
+                        tile = 4096
+                        for s in range(0, n_samples, tile):
+                            e = min(s + tile, n_samples)
+                            G_tile = np.dot(X_raw[s:e], Diff_all32)
+                            m = e - s
+                            for i in range(m):
+                                for k in range(k_dim):
+                                    v_tile = G_tile[i, k]
+                                    if v_tile < min_col32[k]:
+                                        min_col32[k] = v_tile
+                    for k in range(k_dim):
+                        if can_check_skip[k] != 0 and min_col32[k] >= thresh_raw32[k]:
+                            skip_mask[k] = 1
+                else:
+                    min_col64 = np.full(k_dim, 1e300, dtype=np.float64)
+                    for i in range(n_samples):
+                        for k in range(k_dim):
+                            if can_check_skip[k] != 0:
+                                vk = 0.0
+                                for d in range(d_dim):
+                                    vk += (np.float64(X_raw[i, d]) - x_mean64[d]) * Diff_all64[d, k]
+                                if vk < min_col64[k]:
+                                    min_col64[k] = vk
+                    for k in range(k_dim):
+                        if can_check_skip[k] != 0 and min_col64[k] >= thresh64[k]:
+                            skip_mask[k] = 1
+
+            all_skipped = True
+            for k in range(k_dim):
+                if skip_mask[k] == 0:
+                    all_skipped = False
+                    break
+            if all_skipped:
+                break
+
         changed = False
+        row_moved = np.zeros(k_dim, dtype=np.uint8)
         for k in range(k_dim):
+            if skip_mask[k] != 0:
+                if can_check_skip[k] == 0:
+                    continue
+                coupled_moved = False
+                for ell in range(k):
+                    if row_moved[ell] != 0 and abs(AT_A64[k, ell]) > 0.0:
+                        coupled_moved = True
+                        break
+                if not coupled_moved:
+                    continue
             ak = np.float64(alpha_vec[k])
             diag_kk = AT_A64[k, k]
             if diag_kk <= diag_tol or ak <= 1e-12:
@@ -2660,8 +3411,19 @@ def _compute_B_active_set_jit(
                 diff_old = BX_c[k, d] - target_c64[d]
                 obj_old += diff_old * diff_old
 
-            beta_k, z_c_k, z_raw_k = _project_point_onto_conv_X_active_set(
-                Xc64, X_raw, Xc_norms_sq, x_scale, target_c64, B_out[k], max_support
+            o_idx, o_w, o_len, z_c_k, z_raw_k = _project_point_onto_conv_X_active_set(
+                X_raw,
+                x_mean64,
+                Xc_norms_sq,
+                x_scale,
+                max_raw_norm_sq,
+                use_f32_pricing,
+                target_c64,
+                act_idx[k],
+                act_w[k],
+                int(act_len[k]),
+                max_support,
+                in_work_scratch,
             )
 
             obj_new = 0.0
@@ -2670,10 +3432,23 @@ def _compute_B_active_set_jit(
                 obj_new += diff_new * diff_new
 
             if obj_new < obj_old:
-                B_out[k, :] = beta_k
+                if row_is_exact_sparse[k] != 0:
+                    for r in range(act_len[k]):
+                        B_out[k, act_idx[k, r]] = np.float32(0.0)
+                else:
+                    for i in range(n_samples):
+                        B_out[k, i] = np.float32(0.0)
+                act_len[k] = o_len
+                for r in range(o_len):
+                    gi = o_idx[r]
+                    act_idx[k, r] = gi
+                    act_w[k, r] = o_w[r]
+                    B_out[k, gi] = np.float32(o_w[r])
+                row_is_exact_sparse[k] = 1
                 for d in range(d_dim):
                     BX_c[k, d] = z_c_k[d]
                     Z_out[k, d] = ak * z_raw_k[d]
+                row_moved[k] = 1
                 changed = True
         if not changed:
             break
@@ -2692,16 +3467,16 @@ def _compute_B_active_set(
     rel_tol_conv: float | np.float32 = 1e-4,
     *,
     b_stats: tuple[np.ndarray, np.ndarray, np.float64] | None = None,
-    dict_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None,
+    dict_cache: tuple[np.ndarray, np.ndarray, np.ndarray, float, float] | None = None,
 ) -> np.ndarray:
     """Update B on the unit simplex via cyclic active-set convex-hull projection (Chen et al., CVPR 2014)."""
     del derivative_max_iter, line_search_max_iter, rel_tol_ls, rel_tol_conv
     assert (WX.shape[0] == A.shape[0]) and (B.shape[1] == X.shape[0]) and (WX.shape[1] == X.shape[1])
     if dict_cache is not None:
-        X_raw, Xc64, x_mean64, Xc_norms_sq, x_scale = dict_cache
+        X_raw, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = dict_cache
     else:
         X_raw = np.ascontiguousarray(X, dtype=np.float32)
-        Xc64, x_mean64, Xc_norms_sq, x_scale = _prepare_active_set_B_dict_jit(X_raw)
+        x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X_raw)
     AT_A64, AT_WX64, _ = _compute_B_sufficient_stats_f64(A, WX) if b_stats is None else b_stats
     B_c = np.ascontiguousarray(B, dtype=np.float32)
     alpha_c: np.ndarray
@@ -2712,10 +3487,10 @@ def _compute_B_active_set(
     n_sweeps = 2 if B_c.shape[0] > 1 else 1
     return _compute_B_active_set_jit(
         X_raw=X_raw,
-        Xc64=Xc64,
         x_mean64=x_mean64,
         Xc_norms_sq=Xc_norms_sq,
         x_scale=x_scale,
+        max_raw_norm_sq=max_raw_norm_sq,
         AT_A64=AT_A64,
         AT_WX64=AT_WX64,
         B=B_c,

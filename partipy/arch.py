@@ -339,7 +339,7 @@ class AA:
         # initialize weights and invariant outer-loop sufficient-statistic scalars
         fixed_x_var: np.float64 | None = None
         fixed_norm_wx_sq: np.float64 | None = None
-        as_dict_cache: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
+        as_dict_cache: tuple[np.ndarray, np.ndarray, np.ndarray, float, float] | None = None
         if self.weight:
             W = np.zeros(X.shape[0], dtype=np.float32)
             W[inlier_indices] = np.float32(1.0)
@@ -349,14 +349,14 @@ class AA:
             fixed_x_var = _centered_mean_sq_f64(X)
             fixed_norm_wx_sq = _sum_sq_f64(WX)
             if self.optim == "active_set":
-                Xc64, x_mean64, Xc_norms_sq, x_scale = _prepare_active_set_B_dict_jit(X)
-                as_dict_cache = (X, Xc64, x_mean64, Xc_norms_sq, x_scale)
+                x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
+                as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
         else:
             fixed_x_var = _centered_mean_sq_f64(X)
             fixed_norm_wx_sq = _sum_sq_f64(X)
             if self.optim == "active_set":
-                Xc64, x_mean64, Xc_norms_sq, x_scale = _prepare_active_set_B_dict_jit(X)
-                as_dict_cache = (X, Xc64, x_mean64, Xc_norms_sq, x_scale)
+                x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
+                as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
 
         RSS = float(np.sum(X * X))
 
