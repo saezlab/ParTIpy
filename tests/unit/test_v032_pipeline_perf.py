@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import anndata
@@ -9,6 +13,7 @@ import pandas as pd
 import partipy as pt
 import pytest
 import scipy.sparse as sp
+from partipy import _threading
 from partipy._enrichment_jit import (
     _compute_gene_enrichment_csc_jit,
     _compute_gene_enrichment_csc_parallel_jit,
@@ -17,13 +22,15 @@ from partipy._enrichment_jit import (
     _compute_gene_enrichment_dense_parallel_jit,
     _compute_gene_enrichment_dense_serial_jit,
 )
-from partipy._threading import _NUMBA_PARALLEL, _capped_threadpool_limits, _resolve_n_jobs
+from partipy._optim import active_set
+from partipy._threading import _NUMBA_PARALLEL, _capped_threadpool_limits, _python_thread_count, _resolve_n_jobs
 from partipy._threading import _available_cpu_count as _available_cpus
 from partipy.decomposition import (
     _shuffle_columns_parallel,
     _shuffle_columns_serial,
 )
 from partipy.enrichment import compute_quantile_based_gene_enrichment
+from partipy.initialize import _init_A
 from partipy.simulate import simulate_archetypes
 from scipy.stats import chisquare
 from threadpoolctl import threadpool_info, threadpool_limits
@@ -345,3 +352,90 @@ def test_v032_shuffled_pca_resolve_n_jobs_and_solver_parity(monkeypatch: pytest.
 
     assert int(numba.get_num_threads()) == nb_before
     assert [(i.get("filepath"), int(i.get("num_threads", 1))) for i in threadpool_info()] == blas_before
+
+
+@pytest.mark.github_actions
+def test_active_set_python_threads_follow_the_limit_and_keep_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    """On macOS, active_set updates A with Python threads. Only the switch depends on the system, so test it everywhere."""
+    pools: list[int] = []
+
+    class RecordingPool(ThreadPoolExecutor):
+        def __init__(self, max_workers: int) -> None:
+            pools.append(max_workers)
+            super().__init__(max_workers)
+
+    monkeypatch.setattr(_threading, "_NUMBA_PARALLEL", False)
+    monkeypatch.setattr(numba.config, "NUMBA_NUM_THREADS", 8)
+    monkeypatch.setattr(active_set, "ThreadPoolExecutor", RecordingPool)
+    X = simulate_archetypes(n_samples=8_500, n_archetypes=4, n_dimensions=5, noise_std=0.1, seed=0)[0].astype("f4")
+
+    def update_A(n_threads: int, n_archetypes: int = 4) -> np.ndarray:
+        pools.clear()
+        A = _init_A(8_500, n_archetypes, seed=0)
+        with threadpool_limits(4), _capped_threadpool_limits(n_threads):
+            for i in range(3):  # as in a fit that has almost converged, where some rows are returned unchanged
+                A = active_set._compute_A_active_set(X, X[:n_archetypes] + i * 1e-5, A)
+        return A
+
+    A_serial = update_A(1)
+    assert pools == []
+    for n_threads in (2, 4):
+        np.testing.assert_array_equal(update_A(n_threads), A_serial)
+        assert pools == [n_threads] * 3
+    update_A(4, n_archetypes=2)
+    assert pools == []  # with 2 archetypes, threads only pay off for more cells
+
+    with threadpool_limits(4):
+        pt.AA(n_archetypes=4, optim="active_set", max_iter=2).fit(X).transform(X)
+        assert set(pools) == {4}
+        pools.clear()
+        with _capped_threadpool_limits(1):  # as in the workers for restarts and bootstraps
+            pt.AA(n_archetypes=4, optim="active_set", max_iter=2).fit(X).transform(X)
+        assert pools == []
+
+
+@pytest.mark.github_actions
+def test_python_thread_count_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_threading, "_NUMBA_PARALLEL", False)
+    monkeypatch.setattr(numba.config, "NUMBA_NUM_THREADS", 8)
+
+    def count_below(limit: int) -> int:
+        with _capped_threadpool_limits(limit):
+            return _python_thread_count(2_048, min_work=2_048)
+
+    assert _python_thread_count(2_048, min_work=2_048) == 1  # no limit set
+    with threadpool_limits(4):
+        assert [count_below(limit) for limit in (1, 2, 4, 8)] == [1, 2, 4, 4]
+        with _capped_threadpool_limits(1):
+            assert count_below(4) == 1
+        with _capped_threadpool_limits(4):
+            assert _python_thread_count(2_047, min_work=2_048) == 1
+            monkeypatch.setattr(numba.config, "NUMBA_NUM_THREADS", 3)
+            assert _python_thread_count(2_048, min_work=2_048) == 3
+            monkeypatch.setattr(_threading, "_NUMBA_PARALLEL", True)
+            assert _python_thread_count(2_048, min_work=2_048) == 1  # other systems use Numba's threads
+            monkeypatch.setattr(_threading, "_NUMBA_PARALLEL", False)
+        with ThreadPoolExecutor(1) as pool:
+            assert pool.submit(count_below, 4).result() == 1  # not the main thread
+    with threadpool_limits(1):
+        assert count_below(4) == 1  # limit set by the user
+
+    if hasattr(os, "fork"):
+        code = (
+            "import atexit, os, numba\n"
+            "from threadpoolctl import threadpool_limits\n"
+            "from partipy import _threading as t\n"
+            "t._NUMBA_PARALLEL, numba.config.NUMBA_NUM_THREADS = False, 8\n"
+            "def count():\n"
+            "    with threadpool_limits(4), t._capped_threadpool_limits(4):\n"
+            "        return t._python_thread_count(2_048, min_work=2_048)\n"
+            "assert count() == 4\n"
+            "atexit.register(lambda: print(count()))\n"
+            "pid = os.fork()\n"
+            "if pid == 0:\n"
+            "    os._exit(10 + count())\n"
+            "assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 11\n"
+        )
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout == "1\n"  # Python can't start threads while it shuts down
