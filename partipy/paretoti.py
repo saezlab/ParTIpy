@@ -33,6 +33,7 @@ from .schema import (
     ArchetypeConfig,
     canonicalize_optim,
     query_configs_by_signature,
+    resolve_optim,
 )
 from .selection import compute_IC
 
@@ -248,9 +249,8 @@ def _resolve_coreset_fraction_and_size(
     return coreset_fraction, coreset_size
 
 
-def _normalize_optim_literal(optim_value: str | None) -> OPTIM_ALGS_TYPES:
-    resolved = optim_value if optim_value is not None else DEFAULT_OPTIM
-    return canonicalize_optim(resolved)
+def _normalize_optim_literal(optim_value: str | None, n_features: int) -> OPTIM_ALGS_TYPES:
+    return resolve_optim(optim_value if optim_value is not None else DEFAULT_OPTIM, n_features=n_features)
 
 
 def compute_selection_metrics(
@@ -346,7 +346,7 @@ def compute_selection_metrics(
     X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
 
     init = _normalize_init_literal(init)
-    optim = _normalize_optim_literal(optim)
+    optim = _normalize_optim_literal(optim, n_features=len(n_dimensions))
     weight = _normalize_weight_literal(weight)
     coreset_algorithm = _normalize_coreset_literal(coreset_algorithm)
     coreset_fraction, coreset_size = _resolve_coreset_fraction_and_size(coreset_fraction, coreset_size)
@@ -647,7 +647,7 @@ def compute_bootstrap_variance(
 
     # Use the provided values or fall back to the defaults
     init = _normalize_init_literal(init)
-    optim = _normalize_optim_literal(optim)
+    optim = _normalize_optim_literal(optim, n_features=len(n_dimensions))
     weight = _normalize_weight_literal(weight)
     max_iter = max_iter if max_iter is not None else DEFAULT_MAX_ITER
     rel_tol = rel_tol if rel_tol is not None else DEFAULT_REL_TOL
@@ -1310,20 +1310,20 @@ def compute_archetypes(
     rng = np.random.default_rng(seed)
     seeds = rng.choice(a=int(1e9), size=n_restarts, replace=False)
 
+    # Extract the data matrix used to fit the archetypes
+    obsm_key = adata.uns["AA_config"]["obsm_key"]
+    n_dimensions = adata.uns["AA_config"]["n_dimensions"]
+    X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
+
     # Use the provided values or fall back to the defaults
     init = _normalize_init_literal(init)
-    optim = _normalize_optim_literal(optim)
+    optim = _normalize_optim_literal(optim, n_features=len(n_dimensions))
     weight = _normalize_weight_literal(weight)
     max_iter = max_iter if max_iter is not None else DEFAULT_MAX_ITER
     rel_tol = rel_tol if rel_tol is not None else DEFAULT_REL_TOL
     coreset_algorithm = _normalize_coreset_literal(coreset_algorithm)
     coreset_fraction, coreset_size = _resolve_coreset_fraction_and_size(coreset_fraction, coreset_size)
     verbose = verbose if verbose is not None else False
-
-    # Extract the data matrix used to fit the archetypes
-    obsm_key = adata.uns["AA_config"]["obsm_key"]
-    n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
 
     # Generate hash for the optimization and data parameters
     archetype_config = ArchetypeConfig(
@@ -1477,6 +1477,8 @@ def _normalize_query_kv(k: str, v: Any) -> Any:
 def _matches(config, query: dict[str, Any]) -> bool:
     for k, v in query.items():
         v = _normalize_query_kv(k, v)
+        if k == "optim":
+            v = resolve_optim(v, n_features=len(config.n_dimensions))
         if not hasattr(config, k):
             raise KeyError(f"Unknown field in query: {k!r}")
         cfg_val = getattr(config, k)
