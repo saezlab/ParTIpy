@@ -8,7 +8,7 @@
 [![Paper](https://img.shields.io/badge/MSB-10.1038%2Fs44320--026--00209--6-blue)](https://doi.org/10.1038/s44320-026-00209-6)
 <!-- badges: end -->
 
-`partipy` (**Par**eto **T**ask **I**nference in **Py**thon) is a scalable, `scverse`-compatible framework for archetypal analysis and [Pareto Task Inference (ParTI)](https://www.weizmann.ac.il/mcb/alon/download/pareto-task-inference-parti-method) ([1](https://doi.org/10.1126/science.1217405), [2](https://doi.org/10.1038/nmeth.3254), [3](https://doi.org/10.1371/journal.pcbi.1004224), [4](https://doi.org/10.1016/j.cels.2018.12.008)), designed to analyze functional trade-offs and continuous state variation in single-cell and spatial omics data. Its archetypal analysis implementation works on any numerical data matrix.
+`partipy` (**Par**eto **T**ask **I**nference in **Py**thon) is a scalable, `scverse`-compatible framework for archetypal analysis and [Pareto Task Inference (ParTI)](https://www.weizmann.ac.il/mcb/alon/download/pareto-task-inference-parti-method) ([1](https://doi.org/10.1126/science.1217405), [2](https://doi.org/10.1038/nmeth.3254), [3](https://doi.org/10.1371/journal.pcbi.1004224), [4](https://doi.org/10.1016/j.cels.2018.12.008)), designed to analyze functional trade-offs and continuous state variation in single-cell and spatial omics data. The archetypal analysis implementation works on any data matrix.
 
 [Archetypal analysis](https://doi.org/10.1080/00401706.1994.10485840) ([survey](https://doi.org/10.48550/arXiv.2504.12392)) represents each observation as a convex combination of archetypes constrained to lie within (or near) the convex hull of the data. Unlike hard clustering, archetypal analysis preserves continuous variation without imposing artificial cluster boundaries.
 
