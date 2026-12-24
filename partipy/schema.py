@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from typing import Any, Literal, cast, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 # -----------------------------
 # Allowed sets (from your consts)
@@ -18,6 +18,12 @@ OPTIM_ALGS = get_args(OPTIM_ALGS_TYPES)
 WEIGHT_ALGS = get_args(WEIGHT_ALGS_TYPES)
 CORESET_ALGS = get_args(CORESET_ALGS_TYPES)
 
+# `"auto"` is resolved to one of `OPTIM_ALGS` by `resolve_optim` before fitting, and is never stored in a config.
+AUTO_OPTIM = "auto"
+# With more features than this, an active-set fit can take many times longer than a PCHA fit, while the difference in RSS
+# between the two becomes small. The rule deliberately ignores the number of threads, so results do not depend on it.
+AUTO_OPTIM_MAX_ACTIVE_SET_FEATURES: int = 100
+
 _OPTIM_ALIAS_MAP: dict[str, OPTIM_ALGS_TYPES] = {name: name for name in OPTIM_ALGS}
 _OPTIM_ALIAS_MAP.update(
     {
@@ -31,17 +37,27 @@ _OPTIM_ALIAS_MAP.update(
 )
 
 
-def canonicalize_optim(value: str) -> OPTIM_ALGS_TYPES:
-    """Normalize optimizer identifiers (case/spacing insensitive) to canonical schema literals."""
+def canonicalize_optim(value: str) -> str:
+    """Normalize optimizer identifiers (case/spacing insensitive) to `"auto"` or one of `OPTIM_ALGS`."""
     if not isinstance(value, str):
         raise TypeError("Optimization algorithm must be provided as a string.")
     normalized = value.strip().lower().replace("-", "_").replace(" ", "_")
     if normalized == "":
         raise ValueError("Optimization algorithm must be a non-empty string.")
+    if normalized == AUTO_OPTIM:
+        return AUTO_OPTIM
     canonical = _OPTIM_ALIAS_MAP.get(normalized)
     if canonical is None:
-        allowed = ", ".join(sorted(_OPTIM_ALIAS_MAP))
+        allowed = ", ".join(sorted([AUTO_OPTIM, *_OPTIM_ALIAS_MAP]))
         raise ValueError(f"Optimization algorithm '{value}' is not supported. Allowed names include: {allowed}.")
+    return canonical
+
+
+def resolve_optim(value: str, n_features: int) -> OPTIM_ALGS_TYPES:
+    """Return the solver to use for data with `n_features` features, resolving `"auto"`."""
+    canonical = canonicalize_optim(value)
+    if canonical == AUTO_OPTIM:
+        return "active_set" if n_features <= AUTO_OPTIM_MAX_ACTIVE_SET_FEATURES else "projected_gradients"
     return cast(OPTIM_ALGS_TYPES, canonical)
 
 
@@ -50,7 +66,7 @@ def canonicalize_optim(value: str) -> OPTIM_ALGS_TYPES:
 # -----------------------------
 DEFAULT_INIT: INIT_ALG_TYPES = "plus_plus"
 DEFAULT_WEIGHT: WEIGHT_ALGS_TYPES = None
-DEFAULT_OPTIM: OPTIM_ALGS_TYPES = "projected_gradients"
+DEFAULT_OPTIM: str = AUTO_OPTIM
 
 LAMBDA: float = 1_000.0
 MIN_ITERATIONS: int = 20
@@ -98,7 +114,7 @@ class ArchetypeConfig(BaseModel):
     # core optimization knobs
     n_archetypes: int
     init: INIT_ALG_TYPES = DEFAULT_INIT
-    optim: OPTIM_ALGS_TYPES = DEFAULT_OPTIM
+    optim: OPTIM_ALGS_TYPES = Field(default=cast(OPTIM_ALGS_TYPES, DEFAULT_OPTIM), validate_default=True)
     weight: WEIGHT_ALGS_TYPES = DEFAULT_WEIGHT
 
     # early stopping
@@ -122,8 +138,9 @@ class ArchetypeConfig(BaseModel):
 
     @field_validator("optim", mode="before")
     @classmethod
-    def _normalize_optim(cls, value: str) -> OPTIM_ALGS_TYPES:
-        return canonicalize_optim(value)
+    def _normalize_optim(cls, value: str, info: ValidationInfo) -> OPTIM_ALGS_TYPES:
+        # `n_dimensions` is validated first; it is missing here only if it is itself invalid, which pydantic reports
+        return resolve_optim(value, n_features=len(info.data.get("n_dimensions", ())))
 
     @field_validator("optim_kwargs")
     @classmethod

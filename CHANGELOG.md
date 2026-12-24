@@ -14,6 +14,11 @@ and this project adheres to [Semantic Versioning][].
 - Added `AA.fit_transform(X)`, which fits the archetypes and returns the archetype weights `A` in one call.
 
 ### Changed
+- **The default solver is now `optim="auto"`** (previously `"projected_gradients"`, also known as PCHA) for `AA`, `ArchetypeConfig`, `compute_archetypes`, `compute_selection_metrics`, and `compute_bootstrap_variance`. It uses `"active_set"` for data with up to 100 features (e.g. principal components), and `"projected_gradients"` for data with more features.
+  - Up to 100 features, `"active_set"` finds better solutions: on 15 real datasets with 5 restarts, it came within 0.5% of the lowest RSS found in 93% of cases, compared with 49% for PCHA. For data with more features, it can be many times slower, while the difference in RSS becomes small.
+  - For data with up to 100 features, results for a fixed `seed` change, and the order of the archetypes can differ. Pass `optim="projected_gradients"` to reproduce earlier results.
+  - Results cached with the previous default remain in `adata.uns`, but calls without `optim` can compute new ones next to them. Pass `optim="projected_gradients"` to use the cached results.
+  - Cached results record the solver that was used, never `"auto"`. `AA.optim_used` contains the solver of the last fit.
 - On macOS, ParTIpy no longer uses Numba's threads, because they can crash Python (see "Fixed"). Results are bit-identical, but work on large data in the main process takes longer: `AA.fit` 1.5 to 3 times with 20,000 to 100,000 cells (2 to 3 s instead of 1 s for 100,000 cells), `AA.transform` 2 to 3 times (0.1 s for 100,000 cells), and gene enrichment twice (0.2 s for 20,000 cells and 2,000 genes). Functions that start several workers, such as `compute_archetypes` with its default settings, are as fast as before.
 - On macOS, importing ParTIpy no longer changes how other packages use Numba's threads, as 0.3.2 did. With Python from conda, their Numba code can therefore crash next to PyTorch again, as it did before 0.3.2 and does without ParTIpy. To prevent this, run `import numba; numba.config.THREADING_LAYER = "workqueue"` before these packages use Numba. With this setting, they must not run Numba code in two threads at the same time.
 

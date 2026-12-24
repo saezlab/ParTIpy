@@ -32,9 +32,10 @@ from .schema import (
     DEFAULT_WEIGHT,
     INIT_ALGS,
     MIN_ITERATIONS,
-    OPTIM_ALGS,
+    OPTIM_ALGS_TYPES,
     WEIGHT_ALGS,
     canonicalize_optim,
+    resolve_optim,
 )
 from .weights import _estimate_residual_scale, compute_bisquare_weights, compute_huber_weights
 
@@ -148,6 +149,8 @@ class AA:
         self.n_archetypes = int(n_archetypes)
         self.init = init
         self.optim = normalized_optim
+        # solver used by the last fit; differs from `optim` only for "auto"
+        self.optim_used: OPTIM_ALGS_TYPES = None  # type: ignore[assignment]
         self.weight = weight
         self.max_iter = max_iter
         self.rel_tol = rel_tol
@@ -183,9 +186,6 @@ class AA:
         # checks
         if self.init not in INIT_ALGS:
             raise ValueError(f"Initialization method '{self.init}' is not supported. Must be one of {INIT_ALGS}.")
-
-        if self.optim not in OPTIM_ALGS:
-            raise ValueError(f"Optimization algorithm '{self.optim}' is not supported. Must be one of {OPTIM_ALGS}.")
 
         if self.weight not in WEIGHT_ALGS:
             raise ValueError(f"Weighting method '{self.weight}' is not supported. Must be one of {WEIGHT_ALGS}.")
@@ -226,6 +226,7 @@ class AA:
             raise ValueError("Input X must have at least 1 feature (n_features >= 1).")
         if X_in_arr.shape[0] < self.n_archetypes:
             raise ValueError(f"n_samples ({X_in_arr.shape[0]}) must be >= n_archetypes ({self.n_archetypes}).")
+        self.optim_used = resolve_optim(self.optim, n_features=X_in_arr.shape[1])
         max_blas_threads = 4 if (X_in_arr.shape[0] >= 8192 or (X_in_arr.shape[0] * X_in_arr.shape[1]) >= 200_000) else 2
         with _capped_threadpool_limits(max_blas_threads):
             return self._fit_impl(X_in_arr)
@@ -262,16 +263,16 @@ class AA:
             raise NotImplementedError()
 
         # set the optimization functions
-        if self.optim == "regularized_nnls":
+        if self.optim_used == "regularized_nnls":
             compute_A = _compute_A_regularized_nnls
             compute_B = _compute_B_regularized_nnls
-        elif self.optim == "projected_gradients":
+        elif self.optim_used == "projected_gradients":
             compute_A = _compute_A_projected_gradients  # type: ignore[assignment]
             compute_B = _compute_B_projected_gradients  # type: ignore[assignment]
-        elif self.optim == "frank_wolfe":
+        elif self.optim_used == "frank_wolfe":
             compute_A = _compute_A_frank_wolfe  # type: ignore[assignment]
             compute_B = _compute_B_frank_wolfe  # type: ignore[assignment]
-        elif self.optim == "active_set":
+        elif self.optim_used == "active_set":
             compute_A = _compute_A_active_set  # type: ignore[assignment]
             compute_B = _compute_B_active_set  # type: ignore[assignment]
         else:
@@ -380,13 +381,13 @@ class AA:
             WX = np.ascontiguousarray(W[:, None] * X, dtype=np.float32)  # same as np.diag(W) @ X
             fixed_x_var = _centered_mean_sq_f64(X)
             fixed_norm_wx_sq = _sum_sq_f64(WX)
-            if self.optim == "active_set":
+            if self.optim_used == "active_set":
                 x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
                 as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
         else:
             fixed_x_var = _centered_mean_sq_f64(X)
             fixed_norm_wx_sq = _sum_sq_f64(X)
-            if self.optim == "active_set":
+            if self.optim_used == "active_set":
                 x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
                 as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
 
@@ -497,7 +498,7 @@ class AA:
                 # compute A using the unweighted data X, because optimal A is the same if we consider the weights or not
                 A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
                 WA = np.ascontiguousarray(W[:, None] * A, dtype=np.float32)
-                if self.optim == "regularized_nnls":
+                if self.optim_used == "regularized_nnls":
                     if self.use_delta:
                         B = compute_B(X=X, WX=WX, A=WA, B=B, alpha=alpha, **self.optim_kwargs)
                         alpha = _compute_alpha(
@@ -510,13 +511,13 @@ class AA:
                     RSS = float(_compute_RSS_AZ(X=WX, A=WA, Z=Z))
                 else:
                     b_extra: dict = {}
-                    if self.optim == "projected_gradients":
+                    if self.optim_used == "projected_gradients":
                         b_extra["x_var"] = fixed_x_var
-                    elif self.optim == "active_set":
+                    elif self.optim_used == "active_set":
                         b_extra["dict_cache"] = as_dict_cache
                     b_stats_unscaled = _compute_B_sufficient_stats_f64(WA, WX, precomputed_norm_wx_sq=fixed_norm_wx_sq)
                     if self.use_delta:
-                        if self.optim == "active_set":
+                        if self.optim_used == "active_set":
                             b_stats_for_B = b_stats_unscaled
                         else:
                             a64 = np.asarray(alpha, dtype=np.float64)
@@ -547,7 +548,7 @@ class AA:
             else:
                 # NOTE: For the optimization of alpha nothing changes if we use delta, except that Z = diag(a) B X
                 A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
-                if self.optim == "regularized_nnls":
+                if self.optim_used == "regularized_nnls":
                     if self.use_delta:
                         B = compute_B(X=X, WX=X, A=A, B=B, alpha=alpha, **self.optim_kwargs)
                         alpha = _compute_alpha(X=X, WX=X, B=B, A=A, alpha=alpha, delta=self.delta, **self.optim_kwargs)
@@ -558,13 +559,13 @@ class AA:
                     RSS = float(_compute_RSS_AZ(X=X, A=A, Z=Z))
                 else:
                     b_extra = {}
-                    if self.optim == "projected_gradients":
+                    if self.optim_used == "projected_gradients":
                         b_extra["x_var"] = fixed_x_var
-                    elif self.optim == "active_set":
+                    elif self.optim_used == "active_set":
                         b_extra["dict_cache"] = as_dict_cache
                     b_stats_unscaled = _compute_B_sufficient_stats_f64(A, X, precomputed_norm_wx_sq=fixed_norm_wx_sq)
                     if self.use_delta:
-                        if self.optim == "active_set":
+                        if self.optim_used == "active_set":
                             b_stats_for_B = b_stats_unscaled
                         else:
                             a64 = np.asarray(alpha, dtype=np.float64)
@@ -634,14 +635,14 @@ class AA:
             B = B_full
             Z = Z_f32
             A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
-            if self.optim == "active_set":
+            if self.optim_used == "active_set":
                 A = _compute_A_active_set(
                     X=X_raw,
                     Z=Z_f32,
                     A=A,
                     **self.optim_kwargs,
                 )
-            elif self.optim == "frank_wolfe":
+            elif self.optim_used == "frank_wolfe":
                 fw_kwargs = dict(self.optim_kwargs)
                 fw_kwargs["derivative_max_iter"] = max(int(fw_kwargs.get("derivative_max_iter", 200)), 200)
                 A = _compute_A_frank_wolfe(
@@ -773,13 +774,15 @@ class AA:
     def _transform_dispatch(self, X_arr: np.ndarray, Z_arr: np.ndarray) -> np.ndarray:
         n_query = X_arr.shape[0]
         A = np.full((n_query, self.n_archetypes), 1.0 / float(self.n_archetypes), dtype=np.float32)
-        if self.optim == "regularized_nnls":
+        # resolved here, so that models with manually set archetypes also work
+        solver = resolve_optim(self.optim, n_features=Z_arr.shape[1])
+        if solver == "regularized_nnls":
             return _compute_A_regularized_nnls(X=X_arr, Z=Z_arr, A=A)
-        elif self.optim == "projected_gradients":
+        elif solver == "projected_gradients":
             return _compute_A_projected_gradients(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
-        elif self.optim == "frank_wolfe":
+        elif solver == "frank_wolfe":
             return _compute_A_frank_wolfe(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
-        elif self.optim == "active_set":
+        elif solver == "active_set":
             return _compute_A_active_set(X=X_arr, Z=Z_arr, A=A, **self.optim_kwargs)
         else:
             raise NotImplementedError()

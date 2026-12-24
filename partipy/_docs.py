@@ -1,6 +1,8 @@
 from docrep import DocstringProcessor
 
 from .schema import (
+    AUTO_OPTIM,
+    AUTO_OPTIM_MAX_ACTIVE_SET_FEATURES,
     CORESET_ALGS,
     DEFAULT_INIT,
     DEFAULT_MAX_ITER,
@@ -23,9 +25,10 @@ seed : int, default `{DEFAULT_SEED}`
     Random seed to use for reproducible results."""
 
 _optim = f"""\
-optim : {{{", ".join(f'`"{alg}"`' for alg in OPTIM_ALGS)}}}, default `"{DEFAULT_OPTIM}"`
+optim : {{{", ".join(f'`"{alg}"`' for alg in (AUTO_OPTIM, *OPTIM_ALGS))}}}, default `"{DEFAULT_OPTIM}"`
     Optimization algorithm to use (aliases `"PCHA"` → `"projected_gradients"`, `"FW"` → `"frank_wolfe"`, and `"AS"` → `"active_set"` are also accepted). Options are:
 
+    - `"auto"`: Uses `"active_set"` for data with up to {AUTO_OPTIM_MAX_ACTIVE_SET_FEATURES} features (e.g. principal components), where it finds better solutions, and `"projected_gradients"` for data with more features, where it is faster.
     - `"projected_gradients"`: Projected gradient descent (also known as PCHA) :cite:`morupArchetypalAnalysisMachine2012`.
     - `"frank_wolfe"`: Frank-Wolfe algorithm (often abbreviated FW) :cite:`bauckhageArchetypalAnalysisAutoencoder2015`.
     - `"active_set"`: Active-set simplex quadratic programming :cite:`chenFastRobustArchetypal2014`.

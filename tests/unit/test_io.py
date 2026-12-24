@@ -7,7 +7,6 @@ from partipy.io import ensure_archetype_config_keys, read_h5ad, serialize_archet
 from partipy.schema import (
     DEFAULT_INIT,
     DEFAULT_MAX_ITER,
-    DEFAULT_OPTIM,
     DEFAULT_REL_TOL,
     DEFAULT_WEIGHT,
     ArchetypeConfig,
@@ -22,7 +21,7 @@ def _make_config(n_archetypes: int = 3) -> ArchetypeConfig:
         n_dimensions=(0, 1),
         n_archetypes=n_archetypes,
         init=DEFAULT_INIT,
-        optim=DEFAULT_OPTIM,
+        optim="active_set",
         weight=DEFAULT_WEIGHT,
         max_iter=DEFAULT_MAX_ITER,
         rel_tol=DEFAULT_REL_TOL,
