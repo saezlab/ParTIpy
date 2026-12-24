@@ -41,7 +41,9 @@ classifiers = [
 dependencies = [
   "anndata",
   "scanpy",
-  "decoupler >= 2.0.0", # below 2.0.0 the vignettes won't run
+  # below 2.0.0 the vignettes won't run; below 2.1.6 `dc.op.translate` fails, because its download no longer exists
+  "decoupler >= 2.1.6; python_version >= '3.11'",
+  "decoupler >= 2.0.0; python_version < '3.11'",
   "dcor", # decoupler dependency
   "docrep",
   "nbformat",

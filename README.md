@@ -69,6 +69,7 @@ The [Quickstart Tutorial](https://partipy.readthedocs.io/en/latest/notebooks/qui
 ## Key Features
 
 - **Scalable Archetypal Analysis**: Multiple initializers (`plus_plus`, `furthest_sum`, `uniform`), solvers (`PCHA`, `FW`, `active_set`, `regularized_nnls`), hull-relaxation (`delta`), M-estimator outlier robustness (`huber`, `bisquare`), and [coreset acceleration](https://papers.nips.cc/paper_files/paper/2019/file/7f278ad602c7f47aa76d1bfc90f20263-Paper.pdf) scaling to millions of samples (cells).
+- **Fast**: The fastest of the Python packages for archetypal analysis we [benchmarked](https://partipy.readthedocs.io/en/latest/notebooks/benchmark.html) on a CPU, e.g. 6 to 13 times faster than `py_pcha` on 100,000 samples, with practically identical archetypes.
 - **Principled Model Selection**: Shuffled-PCA dimensionality selection, variance explained (R²), information-theoretic criteria, bootstrap archetype stability, and t-ratio polytope significance testing.
 - **Biological Characterization & `scverse` Interoperability**: Native `AnnData` support, inference of characteristic gene expression profiles and enriched conditions for each archetype, pathway/TF activity inference via [`decoupler`](https://decoupler-py.readthedocs.io/), spatial mapping, and ligand–receptor crosstalk networks via [`LIANA+`](https://liana-py.readthedocs.io/).
 
@@ -86,6 +87,7 @@ Full API documentation and tutorials are available at **[partipy.readthedocs.io]
 - [Spatial Transcriptomics](https://partipy.readthedocs.io/en/latest/notebooks/spatial.html)
 - [Archetype Crosstalk Networks](https://partipy.readthedocs.io/en/latest/notebooks/crosstalk.html)
 - [Caching & Data Access](https://partipy.readthedocs.io/en/latest/notebooks/data_access.html)
+- [Benchmark Against Other Python Packages](https://partipy.readthedocs.io/en/latest/notebooks/benchmark.html)
 
 For a detailed derivation of the objective properties, initialization schemes, optimization updates, coreset guarantees, and characterization methods, see the [Mathematical Methods PDF](https://github.com/saezlab/ParTIpy/blob/main/docs/methods/methods.pdf).
 
