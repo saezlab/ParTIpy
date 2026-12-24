@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+### Added
+- Added `AA.fit_transform(X)`, which fits the archetypes and returns the archetype weights `A` in one call.
+
 ## 0.3.2
 
 ### Added

@@ -416,3 +416,20 @@ def test_optimizer_aliases_match_canonical_results(alias: str, canonical: str) -
     np.testing.assert_allclose(alias_model.B, canonical_model.B)
     assert alias_model.optim == canonical_model.optim == canonical
     assert alias_model.RSS == pytest.approx(canonical_model.RSS)
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize(
+    "kwargs", [{}, {"coreset_algorithm": "standard", "coreset_fraction": 0.2}, {"weight": "bisquare"}]
+)
+def test_fit_transform_matches_fit(kwargs) -> None:
+    X, _, _ = simulate_archetypes(n_samples=500, n_archetypes=3, n_dimensions=4, noise_std=0.05, seed=0)
+    model = AA(n_archetypes=3, seed=0, **kwargs)
+    A = model.fit_transform(X)
+    reference = AA(n_archetypes=3, seed=0, **kwargs).fit(X)
+
+    assert A.shape == (500, 3)
+    np.testing.assert_array_equal(A, reference.A)
+    np.testing.assert_array_equal(model.Z, reference.Z)
+    np.testing.assert_allclose(A.sum(axis=1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(A @ model.Z, model.transform(X) @ model.Z, atol=1e-2)
