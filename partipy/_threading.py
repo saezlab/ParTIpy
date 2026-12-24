@@ -56,7 +56,8 @@ if hasattr(os, "register_at_fork"):
 def _can_use_numba_parallel(n_work: int, min_work: int = 8192) -> bool:
     """Return True iff problem size warrants parallel dispatch, >1 Numba thread is allowed, and layer is fork/thread-safe.
 
-    Always False on macOS (see ``_NUMBA_PARALLEL``).
+    Always False on macOS (see ``_NUMBA_PARALLEL``). If it returns True and there are few CPU cores, it also limits
+    OpenBLAS to one thread (see ``_limit_openblas_if_cores_are_scarce``).
 
     Note: POSIX ``os.fork()`` safety on macOS Apple Accelerate applies to the Numba-backed solvers
     (``projected_gradients``, ``frank_wolfe``, and ``active_set``); legacy ``regularized_nnls`` invokes
@@ -73,7 +74,33 @@ def _can_use_numba_parallel(n_work: int, min_work: int = 8192) -> bool:
             return False
     n_threads = int(numba.get_num_threads())
     _THREADING_LAYER_INITIALIZED = True
+    if n_threads > 1 and _probe_numba_layer() == "omp":  # idle threads of the other layers do not block a core
+        _limit_openblas_if_cores_are_scarce(n_threads)
     return n_threads > 1
+
+
+def _limit_openblas_if_cores_are_scarce(n_threads: int, library: str = "") -> None:
+    """Give OpenBLAS one thread until ``_capped_threadpool_limits`` ends, if there are too few cores for all threads.
+
+    Numba's OpenMP layer and every copy of OpenBLAS have their own threads (the wheels of NumPy and SciPy contain one
+    copy each). After a call, these threads keep their cores busy for up to 0.1 s, in case that new work arrives. A fit
+    switches between the libraries much faster than that. With too few cores, waiting threads would therefore block the
+    working ones, which made fits many times slower. Two libraries with ``n_threads`` threads each need
+    ``2 * n_threads - 1`` cores, because both use the calling thread.
+
+    MKL and OpenBLAS with OpenMP do not have this problem, and one thread would slow them down. ``library`` limits only
+    copies of OpenBLAS with this text in their file path.
+    """
+    # Numba counts the cores when it is imported. Later, OpenMP may have pinned the main thread to one of them
+    # (OMP_PROC_BIND), and _available_cpu_count() would return 1.
+    if int(getattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", 1)) < 2 * n_threads - 1:
+        for lib_ctl, _ in getattr(_TLS, "controlled", []):
+            if (
+                lib_ctl.internal_api == "openblas"
+                and lib_ctl.threading_layer == "pthreads"
+                and library in lib_ctl.filepath
+            ):
+                lib_ctl.set_num_threads(1)
 
 
 def _python_thread_count(n_work: int, min_work: int) -> int:

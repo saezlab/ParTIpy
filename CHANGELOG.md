@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning][].
 ### Fixed
 - Fixed Python aborting on macOS with "Numba workqueue threading layer is terminating: Concurrent access has been detected" when ParTIpy ran in one thread while another package used Numba's threads in a second one. With Numba from conda-forge, `import partipy` 0.3.2 also caused this abort in other packages. ParTIpy no longer starts Numba's threads on macOS, and it no longer changes `numba.config.THREADING_LAYER_PRIORITY`. Using it together with PyTorch stays safe.
 - Fixed `optim="regularized_nnls"` raising `LinAlgError: Matrix is singular` with SciPy 1.13 and 1.14 when cells are duplicated, as in bootstrap samples.
+- Fixed fits taking many times longer on Linux when Python can use only 2 to 6 CPU cores, for example in a SLURM job with `--cpus-per-task=4`. The threads of Numba and of the OpenBLAS libraries in the NumPy and SciPy wheels kept cores busy while waiting for work, and blocked each other. With 4 cores and 20,000 cells, `AA.fit` now takes 0.9 s instead of 7 s with `"projected_gradients"` and 200 features, and 0.4 s instead of 1.1 s with `"active_set"` and 50 features. `"frank_wolfe"` and robust fits were affected as well. With 2 to 6 cores, results can differ slightly from before and from those with more cores. With 1 or at least 7 cores, on macOS, and in most conda environments, which use other thread libraries, nothing changes.
 
 ## 0.3.2
 

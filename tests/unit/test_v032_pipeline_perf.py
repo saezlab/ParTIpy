@@ -13,7 +13,7 @@ import pandas as pd
 import partipy as pt
 import pytest
 import scipy.sparse as sp
-from partipy import _threading
+from partipy import _threading, arch
 from partipy._enrichment_jit import (
     _compute_gene_enrichment_csc_jit,
     _compute_gene_enrichment_csc_parallel_jit,
@@ -23,7 +23,13 @@ from partipy._enrichment_jit import (
     _compute_gene_enrichment_dense_serial_jit,
 )
 from partipy._optim import active_set
-from partipy._threading import _NUMBA_PARALLEL, _capped_threadpool_limits, _python_thread_count, _resolve_n_jobs
+from partipy._threading import (
+    _NUMBA_PARALLEL,
+    _can_use_numba_parallel,
+    _capped_threadpool_limits,
+    _python_thread_count,
+    _resolve_n_jobs,
+)
 from partipy._threading import _available_cpu_count as _available_cpus
 from partipy.decomposition import (
     _shuffle_columns_parallel,
@@ -439,3 +445,77 @@ def test_python_thread_count_guards(monkeypatch: pytest.MonkeyPatch) -> None:
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
         assert proc.returncode == 0, proc.stderr
         assert proc.stdout == "1\n"  # Python can't start threads while it shuts down
+
+
+def _openblas_thread_counts(library: str = "") -> set[int]:
+    return {
+        lib["num_threads"]
+        for lib in threadpool_info()
+        if lib["internal_api"] == "openblas" and lib["threading_layer"] == "pthreads" and library in lib["filepath"]
+    }
+
+
+needs_numba_and_openblas_threads = pytest.mark.skipif(
+    not _NUMBA_PARALLEL
+    or getattr(numba.config, "NUMBA_NUM_THREADS", 1) < 2
+    or min(_openblas_thread_counts(), default=1) < 2,
+    reason="needs two threads each for Numba and OpenBLAS",
+)
+
+
+@pytest.mark.github_actions
+@needs_numba_and_openblas_threads
+def test_openblas_uses_one_thread_if_cores_are_scarce(monkeypatch: pytest.MonkeyPatch) -> None:
+    before = _openblas_thread_counts()
+
+    def count_openblas_threads(n_cores: int = 2, n_work: int = 2_048, layer: str = "omp") -> set[int]:
+        monkeypatch.setattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", n_cores)
+        monkeypatch.setattr(_threading, "_probe_numba_layer", lambda: layer)
+        with _capped_threadpool_limits(2):
+            _can_use_numba_parallel(n_work, min_work=2_048)
+            return _openblas_thread_counts()
+
+    assert count_openblas_threads() == {1}
+    assert count_openblas_threads(n_cores=3) == {2}  # enough, because OpenBLAS and Numba share the calling thread
+    assert count_openblas_threads(n_work=2_047) == {2}  # Numba's threads are not used
+    assert count_openblas_threads(layer="tbb") == {2}  # idle threads of this layer do not block a core
+    assert _openblas_thread_counts() == before
+    with ThreadPoolExecutor(1) as pool:  # only the main thread may change the number of OpenBLAS threads
+        assert pool.submit(count_openblas_threads).result() == before
+
+
+@pytest.mark.github_actions
+@needs_numba_and_openblas_threads
+@pytest.mark.parametrize(
+    ("optim", "n_samples"),
+    [("projected_gradients", 9_000), ("frank_wolfe", 9_000), ("active_set", 9_000), ("projected_gradients", 2_000)],
+)
+def test_threads_of_a_fit_do_not_block_each_other(monkeypatch: pytest.MonkeyPatch, optim: str, n_samples: int) -> None:
+    """With 2 to 6 cores, waiting threads of one library blocked the working ones of another, so fits took much longer."""
+    seen: list[tuple[set[int], set[int]]] = []
+    compute_B_stats = arch._compute_B_sufficient_stats_f64
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        seen.append((_openblas_thread_counts("numpy.libs"), _openblas_thread_counts()))
+        return compute_B_stats(*args, **kwargs)
+
+    monkeypatch.setattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", 2)
+    monkeypatch.setattr(_threading, "_probe_numba_layer", lambda: "omp")
+    monkeypatch.setattr(arch, "_compute_B_sufficient_stats_f64", spy)
+    X = simulate_archetypes(n_samples, n_archetypes=4, n_dimensions=20, noise_std=0.1, seed=0)[0].astype("f4")
+    before = _openblas_thread_counts()
+    model = pt.AA(4, optim=optim, max_iter=5).fit(X)
+    assert _openblas_thread_counts() == before
+    assert len(seen) == 5
+    for numpy_threads, openblas_threads in seen:
+        assert numpy_threads <= {1}  # empty if NumPy has no copy of its own, as in conda environments
+        if n_samples == 9_000:
+            assert openblas_threads == {1}
+        else:
+            assert max(openblas_threads) == 2  # Numba's threads are not used, so the solver keeps the OpenBLAS threads
+
+    if n_samples == 9_000:
+        with _capped_threadpool_limits(1):
+            serial = pt.AA(4, optim=optim, max_iter=5).fit(X)
+        np.testing.assert_array_equal(model.A, serial.A)
+        np.testing.assert_array_equal(model.Z, serial.Z)
