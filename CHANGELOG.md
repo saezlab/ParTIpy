@@ -19,6 +19,12 @@ and this project adheres to [Semantic Versioning][].
   - For data with up to 100 features, results for a fixed `seed` change, and the order of the archetypes can differ. Pass `optim="projected_gradients"` to reproduce earlier results.
   - Results cached with the previous default remain in `adata.uns`, but calls without `optim` can compute new ones next to them. Pass `optim="projected_gradients"` to use the cached results.
   - Cached results record the solver that was used, never `"auto"`. `AA.optim_used` contains the solver of the last fit.
+- On macOS, ParTIpy no longer uses Numba's threads, because they can crash Python (see "Fixed"). Results are bit-identical, but work on large data in the main process takes longer: `AA.fit` 1.5 to 3 times with 20,000 to 100,000 cells (2 to 3 s instead of 1 s for 100,000 cells), `AA.transform` 2 to 3 times (0.1 s for 100,000 cells), and gene enrichment twice (0.2 s for 20,000 cells and 2,000 genes). Functions that start several workers, such as `compute_archetypes` with its default settings, are as fast as before.
+- On macOS, importing ParTIpy no longer changes how other packages use Numba's threads, as 0.3.2 did. With Python from conda, their Numba code can therefore crash next to PyTorch again, as it did before 0.3.2 and does without ParTIpy. To prevent this, run `import numba; numba.config.THREADING_LAYER = "workqueue"` before these packages use Numba. With this setting, they must not run Numba code in two threads at the same time.
+
+### Fixed
+- Fixed Python aborting on macOS with "Numba workqueue threading layer is terminating: Concurrent access has been detected" when ParTIpy ran in one thread while another package used Numba's threads in a second one. With Numba from conda-forge, `import partipy` 0.3.2 also caused this abort in other packages. ParTIpy no longer starts Numba's threads on macOS, and it no longer changes `numba.config.THREADING_LAYER_PRIORITY`. Using it together with PyTorch stays safe.
+- Fixed `optim="regularized_nnls"` raising `LinAlgError: Matrix is singular` with SciPy 1.13 and 1.14 when cells are duplicated, as in bootstrap samples.
 
 ## 0.3.2
 

@@ -3,7 +3,7 @@
 import numpy as np
 from numba import jit, prange
 
-from partipy._threading import _can_use_numba_parallel
+from partipy._threading import _NUMBA_PARALLEL, _can_use_numba_parallel
 
 from .stats import (
     _center_XZ_stats_with_row_norms,
@@ -282,7 +282,7 @@ def _compute_A_frank_wolfe_serial_jit(
     return A_out
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_frank_wolfe_parallel_jit(
     XZT64: np.ndarray,
     ZZT64: np.ndarray,
@@ -426,7 +426,7 @@ def _tiled_argmin_X_MT_serial(X: np.ndarray, MT: np.ndarray, argmins: np.ndarray
                     argmins[k] = s + i
 
 
-@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _tiled_argmin_X_MT_parallel(X: np.ndarray, MT: np.ndarray, argmins: np.ndarray) -> None:
     """Parallel column argmins of X @ MT across deterministic 4096-row tiles (isolated Numba disk cache index)."""
     n_samples = X.shape[0]

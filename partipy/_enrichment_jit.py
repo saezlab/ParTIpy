@@ -7,7 +7,7 @@ import math
 import numpy as np
 from numba import jit, prange
 
-from ._threading import _can_use_numba_parallel, _capped_threadpool_limits
+from ._threading import _NUMBA_PARALLEL, _can_use_numba_parallel, _capped_threadpool_limits
 
 _ENRICHMENT_PARALLEL_MIN_WORK = 200_000
 _ENRICHMENT_GENE_CHUNK_SIZE = 64
@@ -539,7 +539,7 @@ def _compute_gene_enrichment_csc_serial_jit(
     )
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _compute_gene_enrichment_csc_parallel_jit(
     data: np.ndarray,
     indices: np.ndarray,
@@ -941,7 +941,7 @@ def _compute_gene_enrichment_dense_serial_jit(
     )
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _compute_gene_enrichment_dense_parallel_jit(
     expr_f: np.ndarray,
     bin_ids: np.ndarray,

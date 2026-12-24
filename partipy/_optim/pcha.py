@@ -3,7 +3,7 @@
 import numpy as np
 from numba import jit, prange
 
-from partipy._threading import _can_use_numba_parallel
+from partipy._threading import _NUMBA_PARALLEL, _can_use_numba_parallel
 
 from .stats import (
     _center_XZ_stats_with_row_norms,
@@ -44,7 +44,7 @@ def _step_and_normalize_rows_into(prev_M: np.ndarray, G: np.ndarray, mu: np.floa
         _step_and_normalize_one_row(prev_M, G, mu64, i, n_cols, out)
 
 
-@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _step_and_normalize_rows_into_parallel(prev_M: np.ndarray, G: np.ndarray, mu: np.float32, out: np.ndarray) -> None:
     n_rows, n_cols = prev_M.shape
     mu64 = np.float64(mu)
@@ -128,7 +128,7 @@ def _eval_quad_A_serial_into(
     return _eval_quad_A_combine_chunks(ZZT64, n_chunks, k_dim, part_ATA, part_lin)
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _eval_quad_A_parallel_into(
     A: np.ndarray,
     XZT64: np.ndarray,
@@ -166,7 +166,7 @@ def _project_grad_A_inplace(A: np.ndarray, H: np.ndarray, XZT: np.ndarray) -> No
         _project_grad_A_one_row(A, H, XZT, i, n_cols)
 
 
-@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _project_grad_A_inplace_parallel(A: np.ndarray, H: np.ndarray, XZT: np.ndarray) -> None:
     """Parallel variant of _project_grad_A_inplace with an isolated Numba disk cache entry."""
     n_rows, n_cols = A.shape
@@ -198,7 +198,7 @@ def _fused_grad_A_serial(A: np.ndarray, ZZT: np.ndarray, XZT: np.ndarray, G_out:
         _fused_grad_A_one_row(A, ZZT, XZT, G_out, i, k_dim)
 
 
-@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _fused_grad_A_parallel(A: np.ndarray, ZZT: np.ndarray, XZT: np.ndarray, G_out: np.ndarray) -> None:
     """Fuse H = A @ ZZT and tangent-space simplex gradient projection into preallocated G_out without BLAS calls."""
     n_rows, k_dim = A.shape
@@ -655,7 +655,7 @@ def _compute_A_projected_gradients_jit(
     return A_out
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_projected_gradients_parallel_jit(
     XZT64: np.ndarray,
     ZZT64: np.ndarray,
@@ -738,7 +738,7 @@ def _b_dots_chunked_serial(B: np.ndarray, G: np.ndarray, part_dots: np.ndarray) 
     return _b_dots_combine(n_chunks, k_dim, part_dots)
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _b_dots_chunked_parallel(B: np.ndarray, G: np.ndarray, part_dots: np.ndarray) -> np.ndarray:
     """Compute row inner products <B_k, G_k> across deterministic 2048-cell chunks."""
     k_dim, n_cols = B.shape
@@ -828,7 +828,7 @@ def _b_ls_trial_tiled_serial(
     return _b_ls_trial_combine(Z_prev, n_chunks, k_dim, d_dim, part_sum, part_Z)
 
 
-@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _b_ls_trial_tiled_parallel(
     B: np.ndarray,
     G: np.ndarray,
@@ -907,7 +907,7 @@ def _b_commit_accepted_serial(
         _b_commit_one_chunk(B_prev, G, dots, mu64, inv_rsums, has_pos, s, e, k_dim, B_out)
 
 
-@jit(nopython=True, parallel=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, fastmath=True, nogil=True)  # pragma: no cover
 def _b_commit_accepted_parallel(
     B_prev: np.ndarray,
     G: np.ndarray,

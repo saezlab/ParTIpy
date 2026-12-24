@@ -11,6 +11,11 @@ from typing import Any
 import numba
 from threadpoolctl import ThreadpoolController
 
+# Numba's threads can crash Python on macOS: its OpenMP layer clashes with the OpenMP library that PyTorch bundles, and
+# its workqueue layer aborts when two Python threads use it at the same time. Numba starts them even when it only loads a
+# function that contains parallel code, so on macOS all kernels are compiled without it.
+_NUMBA_PARALLEL = sys.platform != "darwin"
+
 _TLS = threading.local()
 
 _THREADING_LAYER_INITIALIZED = False
@@ -46,30 +51,17 @@ if hasattr(os, "register_at_fork"):
     )
 
 
-def _init_macos_numba_threading_layer() -> None:
-    """Prevent macOS dual-libomp SIGSEGV when PyTorch's wheel-bundled libomp.dylib coexists with Numba."""
-    if sys.platform != "darwin" or _probe_numba_layer() is not None:
-        return
-    if os.environ.get("NUMBA_THREADING_LAYER_PRIORITY", "").strip():
-        return
-    cfg_layer = str(getattr(numba.config, "THREADING_LAYER", "default"))
-    if cfg_layer != "default":
-        return
-    numba.config.THREADING_LAYER_PRIORITY = ["tbb", "workqueue", "omp"]  # type: ignore[attr-defined]
-
-
-_init_macos_numba_threading_layer()
-
-
 def _can_use_numba_parallel(n_work: int, min_work: int = 8192) -> bool:
     """Return True iff problem size warrants parallel dispatch, >1 Numba thread is allowed, and layer is fork/thread-safe.
+
+    Always False on macOS (see ``_NUMBA_PARALLEL``).
 
     Note: POSIX ``os.fork()`` safety on macOS Apple Accelerate applies to the Numba-backed solvers
     (``projected_gradients``, ``frank_wolfe``, and ``active_set``); legacy ``regularized_nnls`` invokes
     SciPy/LAPACK ``lstsq``, so multiprocessing with ``regularized_nnls`` on macOS should use ``"spawn"``.
     """
     global _THREADING_LAYER_INITIALIZED
-    if _FORKED_AFTER_PARALLEL_INIT or n_work < min_work:
+    if not _NUMBA_PARALLEL or _FORKED_AFTER_PARALLEL_INIT or n_work < min_work:
         return False
     if threading.current_thread() is not threading.main_thread():
         if str(getattr(numba.config, "THREADING_LAYER", "")) == "workqueue":
@@ -96,7 +88,7 @@ def _capped_threadpool_limits(max_threads: int) -> Iterator[None]:
     is_main = threading.current_thread() is threading.main_thread()
 
     cur_nb: int | None = None
-    if not _FORKED_AFTER_PARALLEL_INIT:
+    if _NUMBA_PARALLEL and not _FORKED_AFTER_PARALLEL_INIT:
         # Touch Numba BEFORE inspecting loaded libraries so any lazy OpenMP/TBB runtime is already loaded (M1).
         cur_nb = int(numba.get_num_threads())
         _THREADING_LAYER_INITIALIZED = True
