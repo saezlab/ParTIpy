@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## Unreleased
+## 0.3.3
 
 ### Added
 - Added `AA.fit_transform(X)`, which fits the archetypes and returns the archetype weights `A` in one call.
@@ -17,15 +17,17 @@ and this project adheres to [Semantic Versioning][].
 - **The default solver is now `optim="auto"`** (previously `"projected_gradients"`, also known as PCHA) for `AA`, `ArchetypeConfig`, `compute_archetypes`, `compute_selection_metrics`, and `compute_bootstrap_variance`. It uses `"active_set"` for data with up to 100 features (e.g. principal components), and `"projected_gradients"` for data with more features.
   - Up to 100 features, `"active_set"` finds better solutions: on 15 real datasets with 5 restarts, it came within 0.5% of the lowest RSS found in 93% of cases, compared with 49% for PCHA. For data with more features, it can be many times slower, while the difference in RSS becomes small.
   - For data with up to 100 features, results for a fixed `seed` change, and the order of the archetypes can differ. Pass `optim="projected_gradients"` to reproduce earlier results.
-  - Results cached with the previous default remain in `adata.uns`, but calls without `optim` can compute new ones next to them. Pass `optim="projected_gradients"` to use the cached results.
+  - Results cached with the previous default remain in `adata.uns`, but calls without `optim` can compute new ones next to them. Pass `optim="projected_gradients"` to use the cached results. When both are present, functions that read results need a filter, such as `result_filters={"optim": "auto"}` for the new ones.
   - Cached results record the solver that was used, never `"auto"`. `AA.optim_used` contains the solver of the last fit.
 - On macOS, ParTIpy no longer uses Numba's threads, because they can crash Python (see "Fixed"). Results are bit-identical. With `"active_set"`, `AA.fit` and `AA.transform` use Python threads instead and are as fast as before. Other work on large data in the main process takes longer: `AA.fit` with `"projected_gradients"` and `"frank_wolfe"` 1.5 to 3 times with 20,000 to 100,000 cells (2 to 3 s instead of 1 s for 100,000 cells), `AA.transform` 2 to 3 times (0.1 s for 100,000 cells), and gene enrichment twice (0.2 s for 20,000 cells and 2,000 genes). Functions that start several workers, such as `compute_archetypes` with its default settings, are as fast as before.
 - On macOS, importing ParTIpy no longer changes how other packages use Numba's threads, as 0.3.2 did. With Python from conda, their Numba code can therefore crash next to PyTorch again, as it did before 0.3.2 and does without ParTIpy. To prevent this, run `import numba; numba.config.THREADING_LAYER = "workqueue"` before these packages use Numba. With this setting, they must not run Numba code in two threads at the same time.
+- With Python 3.11 and newer, ParTIpy now requires `decoupler` 2.1.6 or newer. `dc.op.translate` fails with older versions, because the file they download no longer exists.
 
 ### Fixed
 - Fixed Python aborting on macOS with "Numba workqueue threading layer is terminating: Concurrent access has been detected" when ParTIpy ran in one thread while another package used Numba's threads in a second one. With Numba from conda-forge, `import partipy` 0.3.2 also caused this abort in other packages. ParTIpy no longer starts Numba's threads on macOS, and it no longer changes `numba.config.THREADING_LAYER_PRIORITY`. Using it together with PyTorch stays safe.
 - Fixed `optim="regularized_nnls"` raising `LinAlgError: Matrix is singular` with SciPy 1.13 and 1.14 when cells are duplicated, as in bootstrap samples.
 - Fixed fits taking many times longer on Linux when Python can use only 2 to 6 CPU cores, for example in a SLURM job with `--cpus-per-task=4`. The threads of Numba and of the OpenBLAS libraries in the NumPy and SciPy wheels kept cores busy while waiting for work, and blocked each other. With 4 cores and 20,000 cells, `AA.fit` now takes 0.9 s instead of 7 s with `"projected_gradients"` and 200 features, and 0.4 s instead of 1.1 s with `"active_set"` and 50 features. `"frank_wolfe"` and robust fits were affected as well. With 2 to 6 cores, results can differ slightly from before and from those with more cores. With 1 or at least 7 cores, on macOS, and in most conda environments, which use other thread libraries, nothing changes.
+- Fixed `compute_shuffled_pca` raising `TypeError: array type float64 is unsupported in linalg` on Macs with Apple silicon when the data have the type `np.longdouble`.
 
 ## 0.3.2
 
