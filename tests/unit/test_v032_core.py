@@ -248,7 +248,7 @@ def test_v032_dataframe_obsm_supported_across_paretoti() -> None:
 
 
 @pytest.mark.github_actions
-def test_v032_import_does_not_eagerly_start_numba_runtime() -> None:
+def test_numba_threads_start_lazily_and_never_on_macos() -> None:
     import os
     import subprocess
 
@@ -257,20 +257,30 @@ def test_v032_import_does_not_eagerly_start_numba_runtime() -> None:
     env["PYTHONPATH"] = repo_root
     env.pop("NUMBA_THREADING_LAYER", None)
     code = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        "import partipy, numba, numpy as np; "
-        "started = True\n"
-        "try:\n"
-        "    numba.threading_layer()\n"
-        "except ValueError:\n"
-        "    started = False\n"
-        "assert not started, 'import partipy must not eagerly start Numba runtime'; "
-        "numba.config.THREADING_LAYER = 'workqueue'; "
-        "X = np.random.default_rng(0).normal(size=(8500, 4)).astype(np.float32); "
-        "partipy.AA(n_archetypes=3, optim='active_set', max_iter=3, seed=0).fit(X); "
-        "assert numba.threading_layer() == 'workqueue'"
+        "import sys; sys.path.insert(0, sys.argv[1])\n"
+        "import anndata, numba, numpy as np\n"
+        "priority = list(numba.config.THREADING_LAYER_PRIORITY)\n"
+        "import partipy as pt\n"
+        "def layer():\n"
+        "    try:\n"
+        "        return numba.threading_layer()\n"
+        "    except ValueError:\n"
+        "        return None\n"
+        "assert layer() is None, 'import partipy must not eagerly start Numba runtime'\n"
+        "assert list(numba.config.THREADING_LAYER_PRIORITY) == priority\n"
+        "numba.config.THREADING_LAYER = 'workqueue'\n"
+        "X = np.random.default_rng(0).normal(size=(8500, 4)).astype(np.float32)\n"
+        "for optim in ('projected_gradients', 'frank_wolfe', 'active_set'):\n"
+        "    pt.AA(n_archetypes=3, optim=optim, max_iter=3, seed=0).fit(X).transform(X)\n"
+        "adata = anndata.AnnData(np.tile(X, 6), obsm={'X_pca': X})\n"
+        "pt.set_obsm(adata, 'X_pca', 3)\n"
+        "pt.compute_archetypes(adata, n_archetypes=3, n_restarts=1, max_iter=20)\n"
+        "pt.compute_quantile_based_gene_enrichment(adata)\n"
+        "pt.compute_shuffled_pca(adata, n_components=2, n_shuffle=2, n_jobs=1)\n"
+        # Numba's threads can crash Python on macOS, so ParTIpy must never start them there
+        "assert layer() == (None if sys.platform == 'darwin' else 'workqueue')\n"
     )
-    proc = subprocess.run([sys.executable, "-c", code, repo_root], env=env, capture_output=True, text=True, timeout=90)
+    proc = subprocess.run([sys.executable, "-c", code, repo_root], env=env, capture_output=True, text=True, timeout=240)
     assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
 
 

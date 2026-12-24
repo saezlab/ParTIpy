@@ -11,7 +11,7 @@ from scipy.sparse import issparse
 from sklearn.decomposition import PCA
 from tqdm import tqdm
 
-from ._threading import _can_use_numba_parallel, _capped_threadpool_limits, _resolve_n_jobs
+from ._threading import _NUMBA_PARALLEL, _can_use_numba_parallel, _capped_threadpool_limits, _resolve_n_jobs
 
 _SHUFFLE_PARALLEL_MIN_WORK = 200_000
 _MULTITHREAD_BLAS_MIN_WORK = 40_000_000
@@ -65,7 +65,7 @@ def _shuffle_columns_serial(X_src: np.ndarray, X_dst: np.ndarray, seed: np.uint6
         _shuffle_one_column(X_src, X_dst, col, seed)
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _shuffle_columns_parallel(X_src: np.ndarray, X_dst: np.ndarray, seed: np.uint64) -> None:
     for col in prange(X_src.shape[1]):
         _shuffle_one_column(X_src, X_dst, col, seed)

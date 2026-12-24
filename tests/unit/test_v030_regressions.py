@@ -876,7 +876,7 @@ def test_pr44_codex_review_regressions() -> None:
 def test_pr46_codex_review_regressions() -> None:
     """Regression coverage for PR #46 review findings: shifted & tiny-scale active_set A/B KKT optimality, relaxed option routing, and Numba thread capping."""
     import numba
-    from partipy._threading import _capped_threadpool_limits
+    from partipy._threading import _NUMBA_PARALLEL, _capped_threadpool_limits
 
     # H2 & H3: Shifted Z = [10000, 10001] exact dyadic warm starts & tiny 1e-4 cold/warm A and B solves
     for d_off in (0.0, 10000.0, 16384.0):
@@ -906,17 +906,18 @@ def test_pr46_codex_review_regressions() -> None:
         assert np.isfinite(m_as_d.RSS)
 
     # M5-Numba: _capped_threadpool_limits caps numba.get_num_threads() and restores on exit
-    orig_threads = int(numba.get_num_threads())
-    try:
-        if orig_threads >= 2:
-            with _capped_threadpool_limits(1):
-                assert int(numba.get_num_threads()) == 1
-            assert int(numba.get_num_threads()) == orig_threads
-        else:
-            with _capped_threadpool_limits(1):
-                assert int(numba.get_num_threads()) == 1
-    finally:
-        numba.set_num_threads(orig_threads)
+    if _NUMBA_PARALLEL:
+        orig_threads = int(numba.get_num_threads())
+        try:
+            if orig_threads >= 2:
+                with _capped_threadpool_limits(1):
+                    assert int(numba.get_num_threads()) == 1
+                assert int(numba.get_num_threads()) == orig_threads
+            else:
+                with _capped_threadpool_limits(1):
+                    assert int(numba.get_num_threads()) == 1
+        finally:
+            numba.set_num_threads(orig_threads)
 
 
 @pytest.mark.github_actions
@@ -1118,7 +1119,7 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
     from concurrent.futures import ThreadPoolExecutor
 
     import numba
-    from partipy._threading import _can_use_numba_parallel, _capped_threadpool_limits
+    from partipy._threading import _NUMBA_PARALLEL, _can_use_numba_parallel, _capped_threadpool_limits
     from partipy.optim import (
         _center_XZ_stats_for_simplex_A,
         _centered_mean_sq_f64,
@@ -1197,7 +1198,7 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
         assert not _can_use_numba_parallel(20_000, min_work=8192)
     with _capped_threadpool_limits(4):
         assert not _can_use_numba_parallel(4_000, min_work=8192)
-        if int(numba.get_num_threads()) > 1:
+        if _NUMBA_PARALLEL and int(numba.get_num_threads()) > 1:
             assert _can_use_numba_parallel(9_000, min_work=8192)
 
     # Medium #4: Exact thread-count (1 vs 2 vs 4) and n_jobs (1 vs 2) determinism for PCHA at N >= 8,192
@@ -1257,7 +1258,7 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
     for ser_fn, par_fn in pcha_as_pairs:
         assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name  # type: ignore[attr-defined]
         assert not ser_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
-        assert par_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
+        assert par_fn.targetoptions.get("parallel", False) == _NUMBA_PARALLEL  # type: ignore[attr-defined]
 
     # M1: Outer user threadpool_limits(limits=1) is honored, AND fresh-process small fit never leaks lowered OpenMP limits
     import os
@@ -1269,7 +1270,7 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
     if threadpool_info():
         with threadpool_limits(limits=1):
             with _capped_threadpool_limits(4):
-                assert int(numba.get_num_threads()) == 1
+                assert not _NUMBA_PARALLEL or int(numba.get_num_threads()) == 1
                 assert not _can_use_numba_parallel(20_000, min_work=8192)
 
     fresh_m1_probe = (
@@ -1304,7 +1305,7 @@ def test_v031_parallel_pcha_parity_transform_cap_and_multithread_safety() -> Non
                 ev: threading.Event = b_stagger,
             ) -> tuple[int, int, int]:
                 w_base = int(numba.get_num_threads())
-                expected_in = min(w_base, c_lim)
+                expected_in = min(w_base, c_lim) if _NUMBA_PARALLEL else w_base
                 with _capped_threadpool_limits(c_lim):
                     w_inside = int(numba.get_num_threads())
                     be.wait(timeout=5.0)
@@ -1455,7 +1456,7 @@ def test_v031_fast_frank_wolfe_and_active_set_parity() -> None:
     import subprocess
     import sys
 
-    from partipy._threading import _capped_threadpool_limits
+    from partipy._threading import _NUMBA_PARALLEL, _capped_threadpool_limits
     from partipy.optim import (
         _center_XZ_stats_for_simplex_A,
         _compute_A_frank_wolfe_parallel_jit,
@@ -1472,7 +1473,7 @@ def test_v031_fast_frank_wolfe_and_active_set_parity() -> None:
     for ser_fn, par_fn in fw_pairs:
         assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name  # type: ignore[attr-defined]
         assert not ser_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
-        assert par_fn.targetoptions.get("parallel", False)  # type: ignore[attr-defined]
+        assert par_fn.targetoptions.get("parallel", False) == _NUMBA_PARALLEL  # type: ignore[attr-defined]
 
     # 2. Tiled argmin serial vs parallel exact index parity across 4096-tile boundaries
     rng = np.random.default_rng(51)
@@ -1737,7 +1738,7 @@ def test_v031_optim_submodule_split_and_cache_isolation() -> None:
 
 @pytest.mark.github_actions
 def test_v031_macos_torch_and_numba_dual_libomp_safety() -> None:
-    """Verify parallel Numba AA solvers never segfault alongside PyTorch's wheel-bundled libomp.dylib."""
+    """Verify Numba AA solvers never segfault alongside PyTorch's wheel-bundled libomp.dylib."""
     import subprocess
     import sys
 
