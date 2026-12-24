@@ -21,7 +21,7 @@ def _solve_nnls_checked(M: np.ndarray, b: np.ndarray, maxiter: int) -> np.ndarra
             compl_ok = (not bool(np.any(active))) or bool(np.all(np.abs(w[active]) <= kkt_tol_vec[active]))
             if dual_ok and compl_ok:
                 sol = cand
-    except RuntimeError:
+    except (RuntimeError, np.linalg.LinAlgError):
         sol = None
     if sol is None:
         res = lsq_linear(M, b, bounds=(0.0, np.inf), method="bvls", tol=1e-12, max_iter=max(maxiter * 4, 200))

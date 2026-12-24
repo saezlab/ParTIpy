@@ -3,7 +3,7 @@
 import numpy as np
 from numba import jit, prange
 
-from partipy._threading import _can_use_numba_parallel
+from partipy._threading import _NUMBA_PARALLEL, _can_use_numba_parallel
 
 from .stats import (
     _bulk_spread_sq,
@@ -416,7 +416,7 @@ def _compute_A_active_set_serial_jit(
     return A_out
 
 
-@jit(nopython=True, parallel=True, cache=True, nogil=True)  # pragma: no cover
+@jit(nopython=True, parallel=_NUMBA_PARALLEL, cache=True, nogil=True)  # pragma: no cover
 def _compute_A_active_set_jit(
     XZT64: np.ndarray,
     Q64: np.ndarray,

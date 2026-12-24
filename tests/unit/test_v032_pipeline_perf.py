@@ -17,8 +17,8 @@ from partipy._enrichment_jit import (
     _compute_gene_enrichment_dense_parallel_jit,
     _compute_gene_enrichment_dense_serial_jit,
 )
+from partipy._threading import _NUMBA_PARALLEL, _capped_threadpool_limits, _resolve_n_jobs
 from partipy._threading import _available_cpu_count as _available_cpus
-from partipy._threading import _capped_threadpool_limits, _resolve_n_jobs
 from partipy.decomposition import (
     _shuffle_columns_parallel,
     _shuffle_columns_serial,
@@ -39,7 +39,7 @@ def test_v032_numba_cache_isolation_enrichment_and_shuffle() -> None:
     for ser_fn, par_fn in pairs:
         assert ser_fn._cache._cache_file._index_name != par_fn._cache._cache_file._index_name
         assert not ser_fn.targetoptions.get("parallel", False)
-        assert par_fn.targetoptions.get("parallel", False)
+        assert par_fn.targetoptions.get("parallel", False) == _NUMBA_PARALLEL
 
 
 @pytest.mark.github_actions
