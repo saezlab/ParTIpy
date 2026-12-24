@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning][].
 ### Added
 - Added `AA.fit_transform(X)`, which fits the archetypes and returns the archetype weights `A` in one call.
 
+### Fixed
+- Fixed `optim="regularized_nnls"` raising `LinAlgError: Matrix is singular` with SciPy 1.13 and 1.14 when cells are duplicated, as in bootstrap samples.
+
 ## 0.3.2
 
 ### Added

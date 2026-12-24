@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from partipy.arch import AA
 from partipy.optim import (
     _compute_A_active_set,
     _compute_A_frank_wolfe,
@@ -48,3 +49,16 @@ def test_that_archetypal_weights_can_be_identified(
 
     assert np.all(np.isclose(A_approx.sum(axis=1), 1, atol=1e-3))
     assert np.mean(compute_relative_rowwise_l2_distance(A, A_approx)) < 0.10
+
+
+@pytest.mark.github_actions
+def test_regularized_nnls_falls_back_when_scipy_reports_a_singular_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
+    X, _, _ = simulate_archetypes(n_samples=60, n_archetypes=3, n_dimensions=4, noise_std=0.05, seed=42)
+    expected = AA(n_archetypes=3, optim="regularized_nnls", max_iter=20).fit(X)
+
+    def raise_singular(*args: object, **kwargs: object) -> None:
+        raise np.linalg.LinAlgError("Matrix is singular.")  # what SciPy 1.13 and 1.14 do when cells are duplicated
+
+    monkeypatch.setattr("partipy._optim.nnls.nnls", raise_singular)
+    result = AA(n_archetypes=3, optim="regularized_nnls", max_iter=20).fit(X)
+    np.testing.assert_allclose(result.Z, expected.Z, atol=1e-4)
