@@ -19,6 +19,7 @@ _NUMBA_PARALLEL = sys.platform != "darwin"
 _TLS = threading.local()
 
 _THREADING_LAYER_INITIALIZED = False
+_FORKED = False
 _FORKED_AFTER_PARALLEL_INIT = False
 
 
@@ -38,7 +39,8 @@ def _on_before_fork() -> None:
 
 
 def _on_after_fork_in_child() -> None:
-    global _FORKED_AFTER_PARALLEL_INIT, _TLS
+    global _FORKED, _FORKED_AFTER_PARALLEL_INIT, _TLS
+    _FORKED = True
     if _THREADING_LAYER_INITIALIZED:
         _FORKED_AFTER_PARALLEL_INIT = True
     _TLS = threading.local()
@@ -72,6 +74,24 @@ def _can_use_numba_parallel(n_work: int, min_work: int = 8192) -> bool:
     n_threads = int(numba.get_num_threads())
     _THREADING_LAYER_INITIALIZED = True
     return n_threads > 1
+
+
+def _python_thread_count(n_work: int, min_work: int) -> int:
+    """Return how many Python threads may run a ``nogil`` kernel on macOS, where Numba's threads are never used.
+
+    Follows ``_capped_threadpool_limits`` and ``NUMBA_NUM_THREADS``. Returns 1 outside of ``_capped_threadpool_limits``,
+    below ``min_work``, outside the main thread, in forked child processes, while Python shuts down, and on all other
+    systems.
+    """
+    caps: list[int] | None = getattr(_TLS, "caps", None)
+    main_thread = threading.main_thread()
+    is_main = threading.current_thread() is main_thread and main_thread.is_alive()  # not alive during the shutdown
+    if _NUMBA_PARALLEL or _FORKED or n_work < min_work or not is_main or not caps:
+        return 1
+    limits = [*caps, int(getattr(numba.config, "NUMBA_NUM_THREADS", 1))]
+    if _TLS.ext_min is not None:
+        limits.append(_TLS.ext_min)
+    return min(limits)
 
 
 def _set_controlled_libs(controllers: list[tuple[Any, int]], target: int) -> None:
