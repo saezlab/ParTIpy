@@ -4,7 +4,7 @@ requires = [ "hatchling" ]
 
 [project]
 name = "partipy"
-version = "0.3.3"
+version = "0.3.4"
 description = "Scalable archetypal analysis and Pareto task inference in Python"
 readme = "README.md"
 keywords = [

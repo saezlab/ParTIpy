@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## Unreleased
+## 0.3.4
 
 ### Fixed
 - Fixed robust fits (`weight="bisquare"` or `"huber"`) taking up to 5 times longer on Linux when Python can use 7 to 9 CPU cores. In these fits, Numba and the OpenBLAS libraries in the NumPy and SciPy wheels all use their own threads, and 0.3.3 left enough cores for only two of the three. Results of robust fits and of data with the type `float64` can differ slightly from before.
