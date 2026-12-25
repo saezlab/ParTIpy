@@ -26,6 +26,7 @@ from .optim import (
     _sum_sq_f64,
 )
 from .schema import (
+    CORESET_ALGS,
     DEFAULT_INIT,
     DEFAULT_MAX_ITER,
     DEFAULT_OPTIM,
@@ -203,10 +204,35 @@ class AA:
         if self.max_iter < 0:
             raise ValueError(f"max_iter must be non-negative, got {self.max_iter}.")
 
+        if self.coreset_algorithm not in CORESET_ALGS:
+            raise ValueError(
+                f"Coreset algorithm '{self.coreset_algorithm}' is not supported. Must be one of {CORESET_ALGS}."
+            )
+
         if self.coreset_algorithm and self.weight:
             raise ValueError(
                 "It is not yet implemented to use robust archetypal analysis and coresets at the same time"
             )
+
+        if self.coreset_size is not None:
+            if isinstance(self.coreset_size, bool) or not isinstance(self.coreset_size, int | np.integer):
+                raise ValueError(
+                    f"coreset_size must be an integer >= n_archetypes ({self.n_archetypes}), got {self.coreset_size!r}."
+                )
+            if int(self.coreset_size) < self.n_archetypes:
+                raise ValueError(
+                    f"coreset_size ({int(self.coreset_size)}) must be >= n_archetypes ({self.n_archetypes})."
+                )
+            self.coreset_size = int(self.coreset_size)
+        elif self.coreset_algorithm is not None:
+            if (
+                self.coreset_fraction is None
+                or isinstance(self.coreset_fraction, bool)
+                or not isinstance(self.coreset_fraction, int | float | np.number)
+                or not np.isfinite(self.coreset_fraction)
+                or not (0.0 < float(self.coreset_fraction) < 1.0)
+            ):
+                raise ValueError(f"coreset_fraction must be in the interval (0, 1), got {self.coreset_fraction!r}.")
 
         if self.use_delta:
             if not ((self.delta < 1.0) and (self.delta > 0.0)):

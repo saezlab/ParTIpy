@@ -10,8 +10,12 @@ and this project adheres to [Semantic Versioning][].
 
 ## Unreleased
 
+### Added
+- `t_ratio_significance` now accepts `n_restarts: int | None = None` to override the number of random restarts used per dataset during permutation testing without overwriting stored archetypes.
+
 ### Changed
 - `compute_archetypes` and `compute_selection_metrics` now have the default `n_restarts=None` instead of `5`. New fits still run 5 restarts. A stored fit is used again whatever its number of restarts is, unless you ask for more restarts than it has.
+- `t_ratio_significance` now fits each permuted dataset with the same number of restarts as the evaluated reference fit (by default the stored fit's `n_restarts`, instead of `1`) and uses the `(1 + count) / (1 + n_iter)` Monte Carlo permutation estimator so null false-positive rates are calibrated at the nominal level.
 - Cell weights are now stored together with the names of the cells: `adata.uns["AA_cell_weights"]` contains DataFrames instead of NumPy arrays. `get_aa_cell_weights` still returns a NumPy array, which is now a copy. Weights that older versions have stored can still be used.
 - When stored archetypes are replaced by different ones, ParTIpy now removes the cell weights, t-ratio, and permutation results that were computed from the old archetypes, and shows a warning.
 - Functions that read stored results, such as plots, now show a warning if the coordinates of the cells have changed since then, or if selection metrics or bootstrap results do not belong to the stored archetypes. `get_aa_result` also shows it if the result was computed for other cells or for another order of the cells, because the rows of `A` then do not match the cells.
@@ -23,6 +27,12 @@ and this project adheres to [Semantic Versioning][].
 - Fixed ParTIpy changing the results in the original object when it was called with a view, such as `adata[adata.obs["condition"] == "control"]` without `.copy()`.
 - Fixed `n_restarts` having no effect if a fit with the same settings was already stored. Selection metrics then also contained the wrong number of restarts.
 - Fixed `compute_archetypes`, `compute_selection_metrics`, and `compute_bootstrap_variance` raising an error after `compute_archetypes` had been called with the same settings and `archetypes_only=True`.
+- Fixed `t_ratio_significance` producing anti-conservative p-values when the observed archetypes were selected from multiple restarts while permuted datasets were fitted only once.
+- Fixed `compute_archetypes` returning cached outputs when `return_result=False` on repeated calls, and returning `None` when `save_to_anndata=False` without `return_result=True`.
+- Fixed `set_obsm`, `compute_selection_metrics`, and `compute_bootstrap_variance` rejecting scalar NumPy integers (such as `np.int64(3)`).
+- Fixed `compute_shuffled_pca` raising `InvalidIndexError` when `adata.var_names` contains duplicate gene names and `mask_var` is `None`.
+- Fixed `compute_t_ratio` raising `UFuncTypeError` when `adata.obsm` stores integer coordinates.
+- Fixed `AA` accepting `coreset_size < n_archetypes` (or out-of-range `coreset_fraction` values outside `(0, 1)` when a coreset algorithm is enabled) instead of raising a `ValueError`.
 
 ## 0.3.4
 

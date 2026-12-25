@@ -78,7 +78,8 @@ coreset_fraction : float, default `0.1`
 
 _coreset_size = """\
 coreset_size : int, default: `None`
-    If None, it is set to `n_samples * coreset_fraction`. Otherwise overwrites the coreset_fraction argument.
+    If None, it is set to `max(int(n_samples * coreset_fraction), n_archetypes)`. Otherwise overwrites the
+    `coreset_fraction` argument (must be `>= n_archetypes`).
 """
 
 _delta = """\
