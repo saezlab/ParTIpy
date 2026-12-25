@@ -15,6 +15,7 @@ from mizani.palettes import hue_pal
 from scipy.spatial import ConvexHull, QhullError
 from scipy.stats import chi2
 
+from ._cache import _warn_if_tables_are_outdated
 from ._docs import docs
 from .paretoti import (
     _ensure_bootstrap_dict,
@@ -750,6 +751,10 @@ def plot_bootstrap_variance(
             "Multiple optimization configurations match the provided filters. "
             "Please supply more specific result_filters (e.g., init, optim, weight)."
         )
+
+    _warn_if_tables_are_outdated(
+        adata, dict(matching_items), content="bootstrap results", function="compute_bootstrap_variance"
+    )
 
     df_list = []
     for cfg, df in matching_items:

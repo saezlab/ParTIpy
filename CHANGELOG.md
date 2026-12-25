@@ -8,6 +8,22 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
+## Unreleased
+
+### Changed
+- `compute_archetypes` and `compute_selection_metrics` now have the default `n_restarts=None` instead of `5`. New fits still run 5 restarts. A stored fit is used again whatever its number of restarts is, unless you ask for more restarts than it has.
+- Cell weights are now stored together with the names of the cells: `adata.uns["AA_cell_weights"]` contains DataFrames instead of NumPy arrays. `get_aa_cell_weights` still returns a NumPy array, which is now a copy. Weights that older versions have stored can still be used.
+- When stored archetypes are replaced by different ones, ParTIpy now removes the cell weights, t-ratio, and permutation results that were computed from the old archetypes, and shows a warning.
+- Functions that read stored results, such as plots, now show a warning if the coordinates of the cells have changed since then, or if selection metrics or bootstrap results do not belong to the stored archetypes. `get_aa_result` also shows it if the result was computed for other cells or for another order of the cells, because the rows of `A` then do not match the cells.
+
+### Fixed
+- **Fixed ParTIpy using old results after the data had changed** (versions 0.0.5 to 0.3.4). It used each result in `adata.uns` again if the settings were the same, even if the result belonged to other cells or to an embedding that had been replaced. For example, after a fit on all cells, `compute_archetypes(adata[adata.obs["condition"] == "control"].copy(), ...)` returned the archetypes of all cells. Selection metrics and bootstrap variances were wrong as well, or the call failed with a shape error. ParTIpy now fits the archetypes again, with a warning, if the cells, their order, or their coordinates have changed. If you have used ParTIpy in this way without `force_recompute=True`, please compute these results again.
+  - Fits that older versions have stored do not contain the necessary information about the coordinates, so only the names and the order of the cells can be checked. If you load such a file and replace the embedding, use `force_recompute=True` once.
+- Fixed cell weights being used for the wrong cells after the order of the cells had changed. `get_aa_cell_weights`, `compute_archetype_expression`, and `compute_meta_enrichment` now raise an error if the stored weights belong to other cells.
+- Fixed ParTIpy changing the results in the original object when it was called with a view, such as `adata[adata.obs["condition"] == "control"]` without `.copy()`.
+- Fixed `n_restarts` having no effect if a fit with the same settings was already stored. Selection metrics then also contained the wrong number of restarts.
+- Fixed `compute_archetypes`, `compute_selection_metrics`, and `compute_bootstrap_variance` raising an error after `compute_archetypes` had been called with the same settings and `archetypes_only=True`.
+
 ## 0.3.4
 
 ### Fixed

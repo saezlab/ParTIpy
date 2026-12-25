@@ -13,8 +13,8 @@ from scipy.special import stdtr
 from scipy.stats import hypergeom, mannwhitneyu, ttest_ind
 from statsmodels.stats.multitest import multipletests
 
+from ._cache import _store_result, _weights_to_frame
 from ._enrichment_jit import _compute_gene_enrichment_csc_jit, _compute_gene_enrichment_dense_jit
-from .io import ensure_archetype_config_keys
 from .paretoti import _resolve_aa_result, _validate_aa_config, _validate_aa_results, get_aa_cell_weights
 
 
@@ -51,8 +51,9 @@ def compute_archetype_weights(
     length_scale : float, default `None`
         If `mode="manual"`, this is the user-defined length scale for the kernel. If `mode="automatic"`, it is calculated automatically.
     save_to_anndata : bool, default `True`
-        If `True`, the weights are saved to `adata.uns["AA_cell_weights"]` under the resolved AA configuration. If `False`,
-        the weights are returned as a NumPy array.
+        If `True`, the weights are saved to `adata.uns["AA_cell_weights"]` under the resolved AA configuration, as a
+        DataFrame with the names of the cells. Use `get_aa_cell_weights` to get them as a NumPy array. If `False`, the
+        weights are returned as a NumPy array.
     result_filters : Mapping[str, Any] | None, default `None`
         Filters forwarded to ``_resolve_aa_result`` to select the AA configuration for which weights are computed.
 
@@ -144,14 +145,7 @@ def compute_archetype_weights(
         weights = weights_f64.astype(np.float32)
 
     if save_to_anndata:
-        ensure_archetype_config_keys(adata, uns_keys=("AA_cell_weights",))
-        weights_store = adata.uns.get("AA_cell_weights")
-        if weights_store is None or not isinstance(weights_store, Mapping):
-            adata.uns["AA_cell_weights"] = {config: weights}
-        else:
-            updated = dict(weights_store)
-            updated[config] = weights
-            adata.uns["AA_cell_weights"] = updated
+        _store_result(adata, "AA_cell_weights", config, _weights_to_frame(weights, adata.obs_names))
         return None
 
     return weights
@@ -197,11 +191,6 @@ def compute_archetype_expression(
 
     if expr is None:
         raise ValueError("Expression matrix is None.")
-    if weights_t.shape[1] != expr.shape[0]:
-        raise ValueError(
-            f"Cached cell weights have {weights_t.shape[1]} cells, which does not match "
-            f"the expression matrix ({expr.shape[0]} cells)."
-        )
 
     if sp.issparse(expr):
         expr_sp: Any = expr

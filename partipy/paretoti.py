@@ -13,6 +13,23 @@ from scipy.spatial import ConvexHull
 from scipy.spatial.distance import cdist
 from tqdm import tqdm
 
+from ._cache import (
+    _DEPENDENT_RESULTS,
+    _belongs_to_fit,
+    _describe_data_change,
+    _get_current_fit,
+    _get_n_restarts,
+    _get_stored,
+    _hash_coordinates,
+    _remove_results,
+    _resolve_n_restarts,
+    _show_messages_once,
+    _store_result,
+    _warn,
+    _warn_if_fit_is_outdated,
+    _warn_if_tables_are_outdated,
+    _weights_of_current_cells,
+)
 from ._docs import docs
 from ._threading import _capped_threadpool_limits, _resolve_n_jobs
 from .arch import AA
@@ -253,12 +270,13 @@ def _normalize_optim_literal(optim_value: str | None, n_features: int) -> OPTIM_
 
 
 @docs.dedent
+@_show_messages_once
 def compute_selection_metrics(
     adata: anndata.AnnData,
     min_k: int | None = None,
     max_k: int | None = None,
     n_archetypes_list: int | list[int] | None = None,
-    n_restarts: int = 5,
+    n_restarts: int | None = None,
     init: str | None = None,
     optim: str | None = None,
     weight: None | str = None,
@@ -284,7 +302,8 @@ def compute_selection_metrics(
     This function fits AA models for each value in `n_archetypes_list`, optionally across multiple restarts,
     and records variance explained, information criterion, and residual sum of squares. Results are cached in
     `adata.uns["AA_selection_metrics"]` keyed by the AA optimization configuration, and the corresponding AA fits
-    are stored in `adata.uns["AA_results"]` via :func:`~partipy.compute_archetypes`.
+    are stored in `adata.uns["AA_results"]` via :func:`~partipy.compute_archetypes`. Metrics that are already stored are
+    used again if they describe the stored fit, and if this fit can be used, too.
 
     Parameters
     ----------
@@ -296,8 +315,9 @@ def compute_selection_metrics(
         Deprecated. Maximum number of archetypes to test. Use `n_archetypes_list` instead.
     n_archetypes_list : int | list[int] | None, optional
         Number(s) of archetypes to evaluate. Defaults to `range(2, 11)` when not provided.
-    n_restarts : int, default `5`
-        Number of random restarts per archetype count.
+    n_restarts : int | None, default `None`
+        Number of random restarts per archetype count. `None` uses stored fits whatever their number of restarts is, and
+        runs 5 restarts for new ones. With a number, stored fits with fewer restarts are replaced.
     %(init)s
     %(optim)s
     %(weight)s
@@ -316,7 +336,7 @@ def compute_selection_metrics(
     verbose : bool, default `False`
         Whether to run AA in verbose mode.
     force_recompute : bool, default `False`
-        Recompute metrics even if cached results for the configuration exist.
+        Fit the archetypes and compute the metrics again, even if the stored results can be used.
     n_jobs : int | None, default `None`
         Number of parallel restart workers. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
     **optim_kwargs :
@@ -330,9 +350,9 @@ def compute_selection_metrics(
     """
     _validate_aa_config(adata=adata)
 
-    if n_restarts < 1:
+    if n_restarts is not None and n_restarts < 1:
         raise ValueError("`n_restarts` must be at least 1.")
-    _resolve_n_jobs(n_jobs, n_restarts)
+    _resolve_n_jobs(n_jobs, n_tasks=1)  # only to check `n_jobs`
 
     n_archetypes_seq = _validate_n_archetype_list(
         min_k=min_k,
@@ -353,11 +373,10 @@ def compute_selection_metrics(
     max_iter = max_iter if max_iter is not None else DEFAULT_MAX_ITER
     rel_tol = rel_tol if rel_tol is not None else DEFAULT_REL_TOL
 
-    ensure_archetype_config_keys(adata, uns_keys=("AA_selection_metrics",))
-    cache = adata.uns.get("AA_selection_metrics")
-    if cache is not None and not isinstance(cache, dict):
+    if not isinstance(adata.uns.get("AA_selection_metrics", {}), dict):
         raise ValueError("`adata.uns['AA_selection_metrics']` must be a dictionary if present.")
 
+    data_hash = _hash_coordinates(X)
     metrics_frames: list[pd.DataFrame] = []
 
     base_compute_kwargs = {
@@ -376,7 +395,7 @@ def compute_selection_metrics(
     }
 
     def _compute_best_result(
-        n_archetypes: int,
+        n_archetypes: int, n_restarts: int
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[float] | np.ndarray, float]:
         if save_to_anndata:
             payload = compute_archetypes(
@@ -430,24 +449,27 @@ def compute_selection_metrics(
             n_dimensions=tuple(n_dimensions),
         )
 
+        fit = None if force_recompute else _get_current_fit(adata, archetype_config, data_hash)
+        fit_restarts = _resolve_n_restarts(n_restarts, fit)
+
         cached_df: pd.DataFrame | None = None
-        if cache is not None and archetype_config in cache and not force_recompute:
-            candidate = cache[archetype_config]
+        candidate = None if force_recompute else _get_stored(adata, "AA_selection_metrics", archetype_config)
+        if candidate is not None:
             if not isinstance(candidate, pd.DataFrame):
                 raise ValueError(
                     "`adata.uns['AA_selection_metrics']` must contain pandas DataFrames for each configuration."
                 )
-            if candidate.empty:
-                cached_df = None
-            elif ("n_restarts" in candidate.columns and candidate["n_restarts"].iloc[0] != n_restarts) or (
-                "seed" in candidate.columns and candidate["seed"].iloc[0] != seed
+            # The metrics can only be used if they describe the stored fit, and this fit can be used, too
+            if (
+                fit is not None
+                and fit_restarts == _get_n_restarts(fit)
+                and not candidate.empty
+                and _belongs_to_fit(candidate, archetype_config, fit)
             ):
-                cached_df = None
-            else:
                 cached_df = candidate
 
         if cached_df is None:
-            A, _B, Z, _rss_trace, varexpl = _compute_best_result(n_archetypes=n_archetypes)
+            A, _B, Z, _rss_trace, varexpl = _compute_best_result(n_archetypes=n_archetypes, n_restarts=fit_restarts)
             X_tilde = np.asarray(A, dtype=np.float64) @ np.asarray(Z, dtype=np.float64)
             diff_raw = np.asarray(X, dtype=np.float64) - X_tilde
             rss_full = float(np.sum(diff_raw * diff_raw))
@@ -456,7 +478,7 @@ def compute_selection_metrics(
             record = {
                 "k": n_archetypes,
                 "n_archetypes": n_archetypes,
-                "n_restarts": n_restarts,
+                "n_restarts": fit_restarts,
                 "seed": seed,
                 "varexpl": float(varexpl),
                 "IC": ic,
@@ -467,9 +489,7 @@ def compute_selection_metrics(
             df["seed"] = pd.Categorical(df["seed"])
 
             if save_to_anndata:
-                if cache is None:
-                    cache = adata.uns["AA_selection_metrics"] = {}
-                cache[archetype_config] = df.copy()
+                _store_result(adata, "AA_selection_metrics", archetype_config, df.copy())
 
             cached_df = df
         else:
@@ -536,6 +556,10 @@ def summarize_aa_metrics(adata: anndata.AnnData, /, **filters) -> pd.DataFrame:
             "Please add more specific filters (e.g., init, optim, weight)."
         )
 
+    _warn_if_tables_are_outdated(
+        adata, dict(matching_items), content="selection metrics", function="compute_selection_metrics"
+    )
+
     frames: list[pd.DataFrame] = []
     for cfg, df in matching_items:
         if not isinstance(df, pd.DataFrame):
@@ -554,6 +578,7 @@ def summarize_aa_metrics(adata: anndata.AnnData, /, **filters) -> pd.DataFrame:
 
 
 @docs.dedent
+@_show_messages_once
 def compute_bootstrap_variance(
     adata: anndata.AnnData,
     n_bootstrap: int,
@@ -583,6 +608,10 @@ def compute_bootstrap_variance(
     aligns them with the reference archetypes, and stores the results in `adata.uns["AA_bootstrap"]`.
     It allows assessing the stability of the archetypes across multiple bootstrap iterations.
 
+    The reference archetypes are those that :func:`~partipy.compute_archetypes` has stored for the same data and settings,
+    whatever their number of restarts is. If there are none, they are fitted with 5 restarts. Bootstrap results that are
+    already stored are used again if they have the same reference archetypes and number of samples.
+
     Parameters
     ----------
     adata : anndata.AnnData
@@ -602,7 +631,7 @@ def compute_bootstrap_variance(
     verbose : bool, default `False`
         Whether to print the progress
     force_recompute : bool, default `False`
-        Recompute bootstrap samples even if cached results for the given configuration already exist.
+        Fit the reference archetypes and the bootstrap samples again, even if the stored results can be used.
     **optim_kwargs:
         TODO: Additional keyword arguments passed to `AA` class.
 
@@ -635,12 +664,10 @@ def compute_bootstrap_variance(
     X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
 
     n_samples, n_features = X.shape
+    data_hash = _hash_coordinates(X)
 
-    bootstrap_store: dict[Any, Any] | None = None
-    if save_to_anndata:
-        ensure_archetype_config_keys(adata, uns_keys=("AA_bootstrap",))
-        if "AA_bootstrap" not in adata.uns.keys():
-            adata.uns["AA_bootstrap"] = {}
+    if save_to_anndata and not isinstance(adata.uns.get("AA_bootstrap", {}), dict):
+        raise ValueError("`adata.uns['AA_bootstrap']` must be a dictionary if present.")
 
     if return_result:
         df_dict = {}
@@ -674,18 +701,15 @@ def compute_bootstrap_variance(
             n_dimensions=tuple(n_dimensions),
         )
 
-        cached_df = None
-        if save_to_anndata:
-            bootstrap_store = adata.uns.get("AA_bootstrap")
-            if bootstrap_store is None:
-                bootstrap_store = adata.uns["AA_bootstrap"] = {}
-            if not isinstance(bootstrap_store, dict):
-                raise ValueError("`adata.uns['AA_bootstrap']` must be a dictionary if present.")
+        fit = _get_current_fit(adata, archetype_config, data_hash)
 
-            if archetype_config in bootstrap_store and not force_recompute:
-                candidate = bootstrap_store[archetype_config]
-                if isinstance(candidate, pd.DataFrame) and not candidate.empty:
-                    if "iter" in candidate.columns and candidate["iter"].max() == n_bootstrap:
+        cached_df = None
+        if save_to_anndata and not force_recompute:
+            candidate = _get_stored(adata, "AA_bootstrap", archetype_config)
+            if isinstance(candidate, pd.DataFrame) and not candidate.empty:
+                if "iter" in candidate.columns and candidate["iter"].max() == n_bootstrap:
+                    # The results can only be used if their reference is the stored fit, and this fit can be used, too
+                    if fit is not None and _belongs_to_fit(candidate, archetype_config, fit):
                         cached_df = candidate
 
         if cached_df is not None:
@@ -693,10 +717,11 @@ def compute_bootstrap_variance(
                 df_dict[str(n_archetypes)] = cached_df.copy()
             continue
 
-        # Reference archetypes
+        # Reference archetypes: the stored ones, or the same ones again with `force_recompute`
         _A, _B, ref_Z, _RSS, _varexpl = compute_archetypes(
             adata=adata,
             n_archetypes=n_archetypes,
+            n_restarts=_resolve_n_restarts(None, fit),
             init=init,
             optim=optim,
             weight=weight,
@@ -793,8 +818,8 @@ def compute_bootstrap_variance(
         archetype_variance_map = dict(zip(np.arange(n_archetypes), var_per_archetype, strict=False))
         bootstrap_df["variance_per_archetype"] = bootstrap_df["archetype"].astype(int).map(archetype_variance_map)
 
-        if save_to_anndata and bootstrap_store is not None:
-            bootstrap_store[archetype_config] = bootstrap_df
+        if save_to_anndata:
+            _store_result(adata, "AA_bootstrap", archetype_config, bootstrap_df)
 
         if return_result:
             df_dict[str(n_archetypes)] = bootstrap_df.copy()
@@ -984,12 +1009,15 @@ def _resolve_aa_result(
     if not isinstance(first_key, ArchetypeConfig):
         raise TypeError("`adata.uns['AA_results']` must be keyed by `ArchetypeConfig` instances.")
 
-    config, payload = get_aa_result(adata, return_config=True, **(result_filters or {}))
+    config, payload = _find_aa_result(adata, dict(result_filters or {}))
+    # Archetypes of all cells can be used on purpose for some of them
+    _warn_if_fit_is_outdated(adata, config, payload, allow_other_cells=True)
     if "Z" not in payload:
         raise ValueError("Selected AA result does not contain archetypes ('Z').")
     return config, payload
 
 
+@_show_messages_once
 def compute_t_ratio(
     adata: anndata.AnnData,
     /,
@@ -1023,6 +1051,8 @@ def compute_t_ratio(
     _validate_aa_config(adata=adata)
 
     config, payload = _resolve_aa_result(adata, result_filters=result_filters)
+    # The t-ratio compares the archetypes with the convex hull of the cells, so both must belong to the same cells
+    _warn_if_fit_is_outdated(adata, config, payload, allow_other_cells=False)
 
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
@@ -1036,12 +1066,7 @@ def compute_t_ratio(
     t_ratio = _compute_t_ratio(X, Z, max_hull_dim=max_hull_dim)
 
     if save_to_anndata:
-        ensure_archetype_config_keys(adata, uns_keys=("AA_t_ratio",))
-        store = adata.uns.get("AA_t_ratio")
-        if not isinstance(store, dict):
-            store = {}
-            adata.uns["AA_t_ratio"] = store
-        store[config] = t_ratio
+        _store_result(adata, "AA_t_ratio", config, t_ratio)
 
     if return_result or not save_to_anndata:
         return t_ratio
@@ -1050,6 +1075,7 @@ def compute_t_ratio(
 
 
 @docs.dedent
+@_show_messages_once
 def t_ratio_significance(
     adata: anndata.AnnData,
     *,
@@ -1165,12 +1191,7 @@ def t_ratio_significance(
     t_ratios_perm, rss_perm = map(np.array, zip(*results, strict=False))
 
     if save_permutation_results:
-        ensure_archetype_config_keys(adata, uns_keys=("AA_permutation",))
-        store = adata.uns.get("AA_permutation")
-        if not isinstance(store, dict):
-            store = {}
-            adata.uns["AA_permutation"] = store
-        store[config] = {"AA_t_ratio": t_ratios_perm, "rss": rss_perm}
+        _store_result(adata, "AA_permutation", config, {"AA_t_ratio": t_ratios_perm, "rss": rss_perm})
 
     # Calculate the p-value
     t_ratio_p_value = 1 - np.mean(np.abs(1 - t_ratio) < np.abs(1 - t_ratios_perm))
@@ -1212,7 +1233,7 @@ def _align_archetypes(ref_arch: np.ndarray, query_arch: np.ndarray) -> np.ndarra
 def compute_archetypes(
     adata: anndata.AnnData,
     n_archetypes: int,
-    n_restarts: int = 5,
+    n_restarts: int | None = None,
     init: str | None = None,
     optim: str | None = None,
     weight: None | str = None,
@@ -1239,6 +1260,11 @@ def compute_archetypes(
     and returning the results, or saving them to the AnnData object. It allows users to customize the
     archetype computation with various parameters for initialization, optimization, convergence, and output.
 
+    A fit that is already stored in `adata.uns["AA_results"]` for the same settings is used again if the coordinates and
+    the order of the cells are still the same. Otherwise the archetypes are fitted again, a warning says what has changed,
+    and the new fit replaces the stored one. Cell weights, t-ratios, and permutation results that were computed from
+    replaced archetypes are removed.
+
     Parameters
     ----------
     adata : anndata.AnnData
@@ -1246,8 +1272,10 @@ def compute_archetypes(
         `adata.obsm[obsm_key]`.
     n_archetypes : int
         The number of archetypes to compute.
-    n_restarts: int
-        The optimization with be run with n_restarts. The run with the lowest RSS will be kept.
+    n_restarts : int | None, default `None`
+        Number of fits with different random seeds, of which the one with the lowest RSS is kept. `None` uses a stored fit
+        whatever its number of restarts is, and runs 5 restarts for a new one. With a number, a stored fit with fewer
+        restarts is replaced, and one with at least as many is used.
     %(init)s
     %(optim)s
     %(weight)s
@@ -1265,9 +1293,11 @@ def compute_archetypes(
     save_to_anndata : bool, default `True`
         Whether to save the results to the AnnData object. If False, the results are returned as a tuple. If
         `adata` is not an AnnData object, this is ignored.
-    archetypes_only : bool, default `True`
-        Whether to save/return only the archetypes matrix `Z` (if det to True) or also the full outputs, including
+    archetypes_only : bool, default `False`
+        Whether to save/return only the archetypes matrix `Z` (if set to True) or also the full outputs, including
         the matrices `A`, `B`, `RSS`, and variance explained `varexpl`.
+    force_recompute : bool, default `False`
+        Fit the archetypes again, even if the stored fit can be used.
 
     optim_kwargs : dict | None, default `None`
         Additional arguments that are passed to `partipy.arch.AA`
@@ -1303,12 +1333,9 @@ def compute_archetypes(
     """
     # Input validation
     _validate_aa_config(adata=adata)
-    if n_restarts < 1:
+    if n_restarts is not None and n_restarts < 1:
         raise ValueError("`n_restarts` must be at least 1.")
-    eff_jobs = _resolve_n_jobs(n_jobs, n_restarts)
-
-    rng = np.random.default_rng(seed)
-    seeds = rng.choice(a=int(1e9), size=n_restarts, replace=False)
+    _resolve_n_jobs(n_jobs, n_tasks=1)  # only to check `n_jobs`
 
     # Extract the data matrix used to fit the archetypes
     obsm_key = adata.uns["AA_config"]["obsm_key"]
@@ -1345,33 +1372,32 @@ def compute_archetypes(
     )
 
     # ------------------ cache short-circuit ------------------
-    ensure_archetype_config_keys(adata, uns_keys=("AA_results",))
-    # Create the container if absent
-    if "AA_results" not in adata.uns:
-        adata.uns["AA_results"] = {}
+    data_hash = _hash_coordinates(X)
+    stored_fit = _get_stored(adata, "AA_results", archetype_config)
+    data_change = None if stored_fit is None else _describe_data_change(adata, archetype_config, stored_fit, data_hash)
+    cached = None if force_recompute or data_change is not None else stored_fit
 
-    if archetype_config in adata.uns["AA_results"] and not force_recompute:
-        if verbose:
-            print("Using cached AA result from `adata.uns['AA_results']`.")
-
-        # Return from cache according to caller's request
-        cached = adata.uns["AA_results"][archetype_config]
-        if archetypes_only:
-            if "Z" not in cached:
-                raise ValueError(
-                    "Cached AA entry exists but does not contain 'Z'. This should not happen; try recomputing."
-                )
-            return cached["Z"]
-        else:
-            needed = {"A", "B", "Z", "RSS", "varexpl"}
-            if not needed.issubset(cached.keys()):
-                raise ValueError(
-                    "AA result already cached only with 'Z', but full outputs were requested "
-                    "(A, B, Z, RSS, varexpl). Recompute with `archetypes_only=False` to cache full results."
-                )
+    n_restarts = _resolve_n_restarts(n_restarts, cached)
+    if cached is not None and n_restarts == _get_n_restarts(cached):
+        # If only the archetypes were stored, the same restarts give the same archetypes and all other outputs
+        needed = {"Z"} if archetypes_only else {"A", "B", "Z", "RSS", "varexpl"}
+        if needed.issubset(cached):
+            if verbose:
+                print("Using cached AA result from `adata.uns['AA_results']`.")
+            if archetypes_only:
+                return cached["Z"]
             return cached["A"], cached["B"], cached["Z"], cached["RSS"], cached["varexpl"]
 
+    if data_change is not None and save_to_anndata and not force_recompute:
+        _warn(
+            f"The archetypes stored in `adata.uns['AA_results']` were computed {data_change}. "
+            "Fitting them again for the current data."
+        )
+
     # ------------------ compute (cache miss or forced) ------------------
+    eff_jobs = _resolve_n_jobs(n_jobs, n_restarts)
+    seeds = np.random.default_rng(seed).choice(a=int(1e9), size=n_restarts, replace=False)
+
     def _compute_archetypes_single(seed_val: int):
         thread_cap = 1 if eff_jobs != 1 else (2 if X.size < 200_000 else 4)
         with _capped_threadpool_limits(thread_cap):
@@ -1418,21 +1444,20 @@ def compute_archetypes(
 
     # ------------------ persist or return ------------------
     if save_to_anndata:
-        if archetypes_only:
-            adata.uns["AA_results"][archetype_config] = {
-                "Z": best["Z"],
-                "cell_index": adata.obs.index.to_numpy().copy(),
-            }
-        else:
-            adata.uns["AA_results"][archetype_config] = {
-                "A": best["A"],
-                "B": best["B"],
-                "Z": best["Z"],
-                "RSS": best["RSS"],
-                "RSS_full": best["RSS_full"],
-                "varexpl": best["varexpl"],
-                "cell_index": adata.obs.index.to_numpy().copy(),
-            }
+        outputs = ("Z", "varexpl") if archetypes_only else ("A", "B", "Z", "RSS", "RSS_full", "varexpl")
+        new_fit = {key: best[key] for key in outputs}
+        new_fit["cell_index"] = adata.obs.index.to_numpy().copy()
+        new_fit["data_hash"] = data_hash
+        new_fit["n_restarts"] = n_restarts
+        _store_result(adata, "AA_results", archetype_config, new_fit)
+
+        if stored_fit is None or not np.array_equal(stored_fit.get("Z"), new_fit["Z"]):
+            removed = _remove_results(adata, _DEPENDENT_RESULTS, archetype_config)
+            if removed:
+                _warn(
+                    "Removed stored results that were computed from the previous archetypes: "
+                    f"{', '.join(_DEPENDENT_RESULTS[uns_key] for uns_key in removed)}."
+                )
 
     if return_result:
         if archetypes_only:
@@ -1496,18 +1521,14 @@ def _matches(config, query: dict[str, Any]) -> bool:
     return True
 
 
-def get_aa_result(adata, /, *, return_config: bool = False, **filters):
-    """
-    Fuzzy-get: with no filters require exactly one result; with filters require exactly one match.
-    Filters may be any ArchetypeConfig field (e.g., delta=0.5, init="plus_plus", n_dimensions=[0,1,2]).
-    For optim_kwargs, subset matching is used (e.g., optim_kwargs={"lr": 1e-2}).
-    """
+def _find_aa_result(adata, filters: dict[str, Any]) -> tuple[ArchetypeConfig, dict[str, Any]]:
+    """Return the only stored result that matches `filters`, and its configuration."""
     results = _ensure_results_dict(adata)
 
     if not filters:
         if len(results) == 1:
             ((cfg, payload),) = results.items()
-            return (cfg, payload) if return_config else payload
+            return cfg, payload
         else:
             raise ValueError(
                 f"Multiple AA results present ({len(results)}). "
@@ -1537,7 +1558,20 @@ def get_aa_result(adata, /, *, return_config: bool = False, **filters):
             f"Please add more filters. First few matches: {examples}"
         )
 
-    cfg, payload = matches[0]
+    return matches[0]
+
+
+def get_aa_result(adata, /, *, return_config: bool = False, **filters):
+    """
+    Fuzzy-get: with no filters require exactly one result; with filters require exactly one match.
+    Filters may be any ArchetypeConfig field (e.g., delta=0.5, init="plus_plus", n_dimensions=[0,1,2]).
+    For optim_kwargs, subset matching is used (e.g., optim_kwargs={"lr": 1e-2}).
+
+    A warning is shown if the result was computed for other cells than `adata` contains now, for another order of the
+    cells, or before their coordinates changed. The rows of `A` then do not describe the cells in `adata`.
+    """
+    cfg, payload = _find_aa_result(adata, filters)
+    _warn_if_fit_is_outdated(adata, cfg, payload, allow_other_cells=False)
     return (cfg, payload) if return_config else payload
 
 
@@ -1552,7 +1586,7 @@ def delete_aa_result(adata, /, **filters):
     # but do not rely on get_aa_result's return since we need the key to pop
     if not filters and len(results) == 1:
         ((cfg, payload),) = results.items()
-        results.pop(cfg)
+        adata.uns["AA_results"] = {}  # not `results.pop(cfg)`, which would also delete it from the parent of a view
         return payload
 
     matches = [(cfg, payload) for cfg, payload in results.items() if _matches(cfg, filters)]
@@ -1577,7 +1611,7 @@ def delete_aa_result(adata, /, **filters):
         )
 
     cfg, payload = matches[0]
-    results.pop(cfg)
+    adata.uns["AA_results"] = {key: result for key, result in results.items() if key != cfg}
     return payload
 
 
@@ -1634,13 +1668,25 @@ def get_aa_cell_weights(adata, /, *, return_config: bool = False, **filters):
     Returns
     -------
     numpy.ndarray | tuple[ArchetypeConfig, numpy.ndarray]
-        The cell-weight matrix, optionally with the associated ``ArchetypeConfig``.
+        A copy of the cell-weight matrix, optionally with the associated ``ArchetypeConfig``.
+
+    Raises
+    ------
+    ValueError
+        If the weights were computed for other cells, or for the same cells in another order, because the rows would then
+        belong to the wrong cells.
+
+    Warns
+    -----
+    UserWarning
+        If the coordinates of the cells have changed since the archetypes were computed.
     """
     weights_dict = _ensure_cell_weights_dict(adata)
 
     if not filters:
         if len(weights_dict) == 1:
             ((cfg, weights),) = weights_dict.items()
+            weights = _weights_of_current_cells(adata, cfg, weights)
             return (cfg, weights) if return_config else weights
         raise ValueError(
             f"Multiple AA cell weight matrices present ({len(weights_dict)}). "
@@ -1669,6 +1715,7 @@ def get_aa_cell_weights(adata, /, *, return_config: bool = False, **filters):
         )
 
     cfg, weights = matches[0]
+    weights = _weights_of_current_cells(adata, cfg, weights)
     return (cfg, weights) if return_config else weights
 
 
@@ -1689,12 +1736,20 @@ def get_aa_metrics(adata, /, *, return_config: bool = False, **filters):
     -------
     pandas.DataFrame | tuple[ArchetypeConfig, pandas.DataFrame]
         The selection-metrics DataFrame, optionally with the associated ``ArchetypeConfig``.
+
+    Warns
+    -----
+    UserWarning
+        If the table was computed from other data or other archetypes than `adata` contains now.
     """
     metrics_dict = _ensure_metrics_dict(adata)
 
     if not filters:
         if len(metrics_dict) == 1:
             ((cfg, df),) = metrics_dict.items()
+            _warn_if_tables_are_outdated(
+                adata, {cfg: df}, content="selection metrics", function="compute_selection_metrics"
+            )
             return (cfg, df) if return_config else df
         raise ValueError(
             f"Multiple AA selection metrics present ({len(metrics_dict)}). "
@@ -1723,6 +1778,7 @@ def get_aa_metrics(adata, /, *, return_config: bool = False, **filters):
         )
 
     cfg, df = matches[0]
+    _warn_if_tables_are_outdated(adata, {cfg: df}, content="selection metrics", function="compute_selection_metrics")
     return (cfg, df) if return_config else df
 
 
@@ -1743,12 +1799,20 @@ def get_aa_bootstrap(adata, /, *, return_config: bool = False, **filters):
     -------
     pandas.DataFrame | tuple[ArchetypeConfig, pandas.DataFrame]
         The bootstrap DataFrame, optionally with the associated ``ArchetypeConfig``.
+
+    Warns
+    -----
+    UserWarning
+        If the table was computed from other data or other archetypes than `adata` contains now.
     """
     bootstrap_dict = _ensure_bootstrap_dict(adata)
 
     if not filters:
         if len(bootstrap_dict) == 1:
             ((cfg, df),) = bootstrap_dict.items()
+            _warn_if_tables_are_outdated(
+                adata, {cfg: df}, content="bootstrap results", function="compute_bootstrap_variance"
+            )
             return (cfg, df) if return_config else df
         raise ValueError(
             f"Multiple AA bootstrap entries present ({len(bootstrap_dict)}). "
@@ -1777,4 +1841,5 @@ def get_aa_bootstrap(adata, /, *, return_config: bool = False, **filters):
         )
 
     cfg, df = matches[0]
+    _warn_if_tables_are_outdated(adata, {cfg: df}, content="bootstrap results", function="compute_bootstrap_variance")
     return (cfg, df) if return_config else df
