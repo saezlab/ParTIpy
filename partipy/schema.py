@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
@@ -19,7 +19,9 @@ WEIGHT_ALGS = get_args(WEIGHT_ALGS_TYPES)
 CORESET_ALGS = get_args(CORESET_ALGS_TYPES)
 
 # `"auto"` is resolved to one of `OPTIM_ALGS` by `resolve_optim` before fitting, and is never stored in a config.
-AUTO_OPTIM = "auto"
+AUTO_OPTIM_TYPE = Literal["auto"]
+OPTIM_INPUT_TYPES = AUTO_OPTIM_TYPE | OPTIM_ALGS_TYPES
+AUTO_OPTIM: AUTO_OPTIM_TYPE = "auto"
 # With more features than this, an active-set fit can take many times longer than a PCHA fit, while the difference in RSS
 # between the two becomes small. The rule deliberately ignores the number of threads, so results do not depend on it.
 AUTO_OPTIM_MAX_ACTIVE_SET_FEATURES: int = 100
@@ -37,7 +39,7 @@ _OPTIM_ALIAS_MAP.update(
 )
 
 
-def canonicalize_optim(value: str) -> str:
+def canonicalize_optim(value: str) -> OPTIM_INPUT_TYPES:
     """Normalize optimizer identifiers (case/spacing insensitive) to `"auto"` or one of `OPTIM_ALGS`."""
     if not isinstance(value, str):
         raise TypeError("Optimization algorithm must be provided as a string.")
@@ -58,7 +60,7 @@ def resolve_optim(value: str, n_features: int) -> OPTIM_ALGS_TYPES:
     canonical = canonicalize_optim(value)
     if canonical == AUTO_OPTIM:
         return "active_set" if n_features <= AUTO_OPTIM_MAX_ACTIVE_SET_FEATURES else "projected_gradients"
-    return cast(OPTIM_ALGS_TYPES, canonical)
+    return canonical
 
 
 # -----------------------------
@@ -66,7 +68,7 @@ def resolve_optim(value: str, n_features: int) -> OPTIM_ALGS_TYPES:
 # -----------------------------
 DEFAULT_INIT: INIT_ALG_TYPES = "plus_plus"
 DEFAULT_WEIGHT: WEIGHT_ALGS_TYPES = None
-DEFAULT_OPTIM: str = AUTO_OPTIM
+DEFAULT_OPTIM: AUTO_OPTIM_TYPE = AUTO_OPTIM
 
 LAMBDA: float = 1_000.0
 MIN_ITERATIONS: int = 20
@@ -135,6 +137,28 @@ class ArchetypeConfig(BaseModel):
 
     # free-form optimizer kwargs (validated + frozen)
     optim_kwargs: Mapping[str, Any] = Field(default_factory=dict, validate_default=True)
+
+    if TYPE_CHECKING:
+
+        def __init__(
+            self,
+            *,
+            obsm_key: str = DEFAULT_OBSM_KEY,
+            n_dimensions: tuple[int, ...] | list[int],
+            n_archetypes: int,
+            init: INIT_ALG_TYPES = DEFAULT_INIT,
+            optim: OPTIM_INPUT_TYPES = DEFAULT_OPTIM,
+            weight: WEIGHT_ALGS_TYPES = DEFAULT_WEIGHT,
+            max_iter: int = DEFAULT_MAX_ITER,
+            rel_tol: float = DEFAULT_REL_TOL,
+            early_stopping: bool = True,
+            coreset_algorithm: CORESET_ALGS_TYPES = None,
+            coreset_fraction: float | None = None,
+            coreset_size: int | None = None,
+            delta: float = 0.0,
+            seed: int = DEFAULT_SEED,
+            optim_kwargs: Mapping[str, Any] = ...,
+        ) -> None: ...
 
     @field_validator("optim", mode="before")
     @classmethod

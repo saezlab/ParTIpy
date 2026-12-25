@@ -79,26 +79,34 @@ def _can_use_numba_parallel(n_work: int, min_work: int = 8192) -> bool:
     return n_threads > 1
 
 
+def _available_cores_for_threads() -> int:
+    """Return how many cores the threads of this process may use."""
+    # Numba counts the cores when it is imported. Later, OpenMP may have pinned the main thread to one of them
+    # (OMP_PROC_BIND), and _available_cpu_count() would return 1.
+    return _cap_by_slurm(int(getattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", 1)))
+
+
 def _limit_openblas_if_cores_are_scarce(n_threads: int, library: str = "") -> None:
     """Give OpenBLAS one thread until ``_capped_threadpool_limits`` ends, if there are too few cores for all threads.
 
     Numba's OpenMP layer and every copy of OpenBLAS have their own threads (the wheels of NumPy and SciPy contain one
     copy each). After a call, these threads keep their cores busy for up to 0.1 s, in case that new work arrives. A fit
     switches between the libraries much faster than that. With too few cores, waiting threads would therefore block the
-    working ones, which made fits many times slower. Two libraries with ``n_threads`` threads each need
-    ``2 * n_threads - 1`` cores, because both use the calling thread.
+    working ones, which made fits many times slower. All of them use the calling thread, so two libraries with
+    ``n_threads`` threads each need ``2 * n_threads - 1`` cores, and three need ``3 * n_threads - 2``.
 
     MKL and OpenBLAS with OpenMP do not have this problem, and one thread would slow them down. ``library`` limits only
-    copies of OpenBLAS with this text in their file path.
+    copies of OpenBLAS with this text in their file path. Use it for NumPy's copy: robust fits use this copy, SciPy's
+    copy, and Numba in every iteration, so there have to be enough cores for three libraries.
     """
-    # Numba counts the cores when it is imported. Later, OpenMP may have pinned the main thread to one of them
-    # (OMP_PROC_BIND), and _available_cpu_count() would return 1.
-    if int(getattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", 1)) < 2 * n_threads - 1:
+    n_threads = min(n_threads, getattr(_TLS, "target", None) or n_threads)
+    n_libraries = 3 if library else 2
+    if _available_cores_for_threads() < n_libraries * (n_threads - 1) + 1:
         for lib_ctl, _ in getattr(_TLS, "controlled", []):
             if (
                 lib_ctl.internal_api == "openblas"
                 and lib_ctl.threading_layer == "pthreads"
-                and library in lib_ctl.filepath
+                and library in (lib_ctl.filepath or "")
             ):
                 lib_ctl.set_num_threads(1)
 
@@ -164,6 +172,7 @@ def _capped_threadpool_limits(max_threads: int) -> Iterator[None]:
     req_cap = min(caps)
     ext_min: int | None = _TLS.ext_min
     target = min(ext_min, req_cap) if ext_min is not None else req_cap
+    _TLS.target = target
 
     controlled_libs: list[tuple[Any, int]] = _TLS.controlled
     _set_controlled_libs(controlled_libs, target)
@@ -180,6 +189,7 @@ def _capped_threadpool_limits(max_threads: int) -> Iterator[None]:
         if caps:
             next_req = min(caps)
             next_target = min(ext_min, next_req) if ext_min is not None else next_req
+            _TLS.target = next_target
             _set_controlled_libs(controlled_libs, next_target)
             if saved_nb is not None:
                 numba.set_num_threads(max(min(int(saved_nb), next_target), 1))
@@ -189,8 +199,18 @@ def _capped_threadpool_limits(max_threads: int) -> Iterator[None]:
             if saved_nb is not None:
                 numba.set_num_threads(int(saved_nb))
             _TLS.controlled = []
+            _TLS.target = None
             _TLS.ext_min = None
             _TLS.saved_nb = None
+
+
+def _cap_by_slurm(n_cpus: int) -> int:
+    """Limit a number of CPUs to ``SLURM_CPUS_PER_TASK``, because not every cluster enforces it with a CPU mask."""
+    try:
+        slurm_cpus = int(os.environ.get("SLURM_CPUS_PER_TASK", ""))
+    except ValueError:
+        slurm_cpus = 0
+    return max(min(n_cpus, slurm_cpus) if slurm_cpus >= 1 else n_cpus, 1)
 
 
 def _available_cpu_count() -> int:
@@ -202,15 +222,7 @@ def _available_cpu_count() -> int:
             avail = os.cpu_count() or 1
     else:
         avail = os.cpu_count() or 1
-    slurm_raw = os.environ.get("SLURM_CPUS_PER_TASK", "").strip()
-    if slurm_raw:
-        try:
-            slurm_cpus = int(slurm_raw)
-            if slurm_cpus >= 1:
-                avail = min(avail, slurm_cpus)
-        except ValueError:
-            pass
-    return max(int(avail), 1)
+    return _cap_by_slurm(avail)
 
 
 def _resolve_n_jobs(n_jobs: int | None, n_tasks: int, *, default_cap: int = 4) -> int:

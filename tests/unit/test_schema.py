@@ -1,10 +1,15 @@
+import ast
+from pathlib import Path
+
 import anndata as ad
 import numpy as np
 import partipy as pt
 import pytest
-from partipy import AA
+from partipy import AA, arch, schema
 from partipy.io import _decode_config_key, _encode_config_key
-from partipy.schema import ArchetypeConfig, resolve_optim
+from partipy.schema import DEFAULT_OPTIM, ArchetypeConfig, canonicalize_optim, resolve_optim
+
+pytestmark = pytest.mark.github_actions
 
 
 def _config_kwargs(**overrides):
@@ -104,3 +109,59 @@ def test_configs_saved_with_another_solver_keep_it() -> None:
     restored = _decode_config_key(_encode_config_key(cfg))
     assert restored == cfg
     assert restored.optim == "projected_gradients"
+
+
+def test_typed_archetype_config_accepts_auto_and_default_optim() -> None:
+    cfg_auto = ArchetypeConfig(n_archetypes=3, n_dimensions=(0, 1), optim="auto")
+    cfg_default = ArchetypeConfig(n_archetypes=3, n_dimensions=(0, 1), optim=DEFAULT_OPTIM)
+    cfg_implicit = ArchetypeConfig(n_archetypes=3, n_dimensions=tuple(range(120)))
+    assert cfg_auto.optim == "active_set"
+    assert cfg_default.optim == "active_set"
+    assert cfg_implicit.optim == "projected_gradients"
+    with pytest.raises(ValueError, match="not supported"):
+        canonicalize_optim("unknown_solver")
+
+
+def test_failed_refit_preserves_previous_optim_used_and_fit_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    rng = np.random.default_rng(0)
+    model = AA(n_archetypes=3, max_iter=20).fit(rng.normal(size=(80, 5)))
+    prev_z = model.Z.copy()
+    prev_trace = model.RSS_trace.copy()
+    assert model.optim_used == "active_set"
+
+    bad = rng.normal(size=(80, 120))
+    bad[0, 0] = np.nan
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        model.fit(bad)
+    assert model.optim_used == "active_set"
+    assert (model.n_samples, model.n_features) == (80, 5)
+    np.testing.assert_array_equal(model.Z, prev_z)
+    np.testing.assert_array_equal(model.RSS_trace, prev_trace)
+
+    def interrupt_mid_fit(*args: object, **kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(arch, "_compute_A_projected_gradients", interrupt_mid_fit)
+    with pytest.raises(KeyboardInterrupt):
+        model.fit(rng.normal(size=(80, 120)))
+    assert model.optim_used == "active_set"
+    assert (model.n_samples, model.n_features) == (80, 5)
+    np.testing.assert_array_equal(model.Z, prev_z)
+    np.testing.assert_array_equal(model.RSS_trace, prev_trace)
+
+
+def test_docstrings_expand_auto_optim() -> None:
+    doc = pt.compute_selection_metrics.__doc__ or ""
+    assert "%(optim)s" not in doc
+    assert '"auto"' in doc
+    assert "optim_used" in (AA.__doc__ or "")
+
+
+def test_init_for_type_checkers_lists_all_fields() -> None:
+    """Only type checkers see this `__init__`. It repeats the fields of the config, so compare the two."""
+    tree = ast.parse(Path(schema.__file__).read_text(encoding="utf-8"))
+    cls_node = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == "ArchetypeConfig"
+    )
+    init = next(node for node in ast.walk(cls_node) if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    assert [arg.arg for arg in init.args.kwonlyargs] == list(ArchetypeConfig.model_fields)

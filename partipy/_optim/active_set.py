@@ -466,17 +466,8 @@ def _compute_A_active_set(
     XZT64, Q64, _, xc_norms_sq = _center_XZ_stats_with_row_norms(X, Z)
     n_samples, k_dim = XZT64.shape
     max_steps = max(int(derivative_max_iter), 4 * k_dim + 8)
-    kernel = (
-        _compute_A_active_set_jit
-        if _can_use_numba_parallel(n_samples, min_work=2048)
-        else _compute_A_active_set_serial_jit
-    )
-    if A is None:
-        A_dummy = np.empty((1, k_dim), dtype=np.float32)
-        return kernel(
-            XZT64=XZT64, Q64=Q64, A_init=A_dummy, use_warm_start=False, max_steps=max_steps, xc_norms_sq=xc_norms_sq
-        )
-    A_c = np.ascontiguousarray(A, dtype=np.float32)
+    use_warm_start = A is not None
+    A_c = np.empty((1, k_dim), dtype=np.float32) if A is None else np.ascontiguousarray(A, dtype=np.float32)
     # With 2 archetypes, a row takes so little time that starting threads only pays off for many rows
     n_threads = _python_thread_count(n_samples, min_work=2048 if k_dim > 2 else 16_384)
     if n_threads > 1:
@@ -488,15 +479,27 @@ def _compute_A_active_set(
             return _compute_A_active_set_serial_jit(
                 XZT64=XZT64[rows],
                 Q64=Q64,
-                A_init=A_c[rows],
-                use_warm_start=True,
+                A_init=A_c[rows] if use_warm_start else A_c,
+                use_warm_start=use_warm_start,
                 max_steps=max_steps,
                 xc_norms_sq=xc_norms_sq[rows],
             )
 
         with ThreadPoolExecutor(n_threads) as pool:
             return np.concatenate(list(pool.map(solve_chunk, range(0, n_samples, size))))
-    return kernel(XZT64=XZT64, Q64=Q64, A_init=A_c, use_warm_start=True, max_steps=max_steps, xc_norms_sq=xc_norms_sq)
+    kernel = (
+        _compute_A_active_set_jit
+        if _can_use_numba_parallel(n_samples, min_work=2048)
+        else _compute_A_active_set_serial_jit
+    )
+    return kernel(
+        XZT64=XZT64,
+        Q64=Q64,
+        A_init=A_c,
+        use_warm_start=use_warm_start,
+        max_steps=max_steps,
+        xc_norms_sq=xc_norms_sq,
+    )
 
 
 @jit(nopython=True, cache=True, nogil=True)  # pragma: no cover

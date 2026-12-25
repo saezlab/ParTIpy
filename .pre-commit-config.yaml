@@ -43,6 +43,7 @@ repos:
     rev: v2.5.0
     hooks:
       - id: mypy
+        additional_dependencies: [pydantic] # without it, mypy does not check the arguments of ArchetypeConfig
 
   # pytest hook to run tests on commit
   - repo: local

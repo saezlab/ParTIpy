@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from partipy.arch import AA
+from partipy.arch import AA, _compute_robust_inlier_indices
 from partipy.schema import OPTIM_ALGS, WEIGHT_ALGS
 from partipy.simulate import simulate_archetypes
 from partipy.utils import align_archetypes, compute_relative_rowwise_l2_distance
@@ -108,3 +108,15 @@ def test_that_all_algorithms_can_identify_archetypes_in_robust_mode(
     rel_dist_between_archetypes = compute_relative_rowwise_l2_distance(Z, Z_hat)
 
     assert np.all(rel_dist_between_archetypes < MAX_REL_DIST)
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize(("n_samples", "n_features"), [(60, 1), (700, 3), (2_500, 20)])
+def test_search_for_inliers_finds_outliers(n_samples: int, n_features: int) -> None:
+    # The outliers are close to the origin, and all other points are far from it. So their norms alone do not show them.
+    X = np.random.default_rng(0).normal(loc=20, size=(n_samples, n_features)).astype(np.float32)
+    outliers = np.arange(7, n_samples, 50)
+    X[outliers] -= 20
+    inliers = _compute_robust_inlier_indices(X, n_archetypes=3, seed=0)
+    assert not np.isin(outliers, inliers).any()
+    assert len(inliers) > 0.9 * n_samples

@@ -34,7 +34,7 @@ optim : {{{", ".join(f'`"{alg}"`' for alg in (AUTO_OPTIM, *OPTIM_ALGS))}}}, defa
     - `"active_set"`: Active-set simplex quadratic programming :cite:`chenFastRobustArchetypal2014`.
     - `"regularized_nnls"`: Regularized non-negative least squares :cite:`Cutler1994`.
 
-    See `partipy.schema.OPTIM_ALGS` for all available options.
+    See `partipy.schema.AUTO_OPTIM` and `partipy.schema.OPTIM_ALGS` for all available options.
 """
 
 _init = f"""\

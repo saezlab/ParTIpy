@@ -1,6 +1,7 @@
 """Class for for fitting archetypal analysis models"""
 
 import numpy as np
+from scipy.linalg.blas import dgemm
 
 from ._docs import docs
 from ._threading import _capped_threadpool_limits, _limit_openblas_if_cores_are_scarce
@@ -60,11 +61,14 @@ def _compute_robust_inlier_indices(X: np.ndarray, n_archetypes: int, seed: int) 
     ref_size = min(n_samples, 2048)
     ref = X if ref_size == n_samples else X[rng.choice(n_samples, size=ref_size, replace=False)]
     k_nn = min(max(5, int(0.05 * ref_size)), ref_size - 1)
-    ref_sq = np.sum(ref.astype(np.float64) ** 2, axis=1)[None, :]
+    ref64 = np.ascontiguousarray(ref, dtype=np.float64)
+    ref_sq = np.sum(ref64**2, axis=1)[None, :]
     knn_dists = np.empty(n_samples, dtype=np.float64)
     for start in range(0, n_samples, 512):
-        chunk = X[start : start + 512].astype(np.float64)
-        d2 = np.maximum(np.sum(chunk * chunk, axis=1, keepdims=True) + ref_sq - 2.0 * (chunk @ ref.T), 0.0)
+        chunk = np.ascontiguousarray(X[start : start + 512], dtype=np.float64)
+        # SciPy's copy of OpenBLAS keeps its threads here, while NumPy's can be limited to one (see AA.fit)
+        chunk_ref = dgemm(1.0, ref64.T, chunk.T, trans_a=True).T
+        d2 = np.maximum(np.sum(chunk * chunk, axis=1, keepdims=True) + ref_sq - 2.0 * chunk_ref, 0.0)
         knn_dists[start : start + 512] = np.sqrt(np.partition(d2, kth=k_nn, axis=1)[:, k_nn])
     med = float(np.median(knn_dists))
     mad = float(np.median(np.abs(knn_dists - med)))
@@ -120,6 +124,12 @@ class AA:
     %(seed)s
     optim_kwargs : dict
         Additional arguments that are passed to `compute_A` and `compute_B`.
+
+    Attributes
+    ----------
+    optim_used : str
+        Solver that the last completed `fit` used (`"active_set"`, `"projected_gradients"`, `"frank_wolfe"`, or
+        `"regularized_nnls"`). It differs from `optim` only for `"auto"`.
     """
 
     def __init__(
@@ -226,12 +236,15 @@ class AA:
             raise ValueError("Input X must have at least 1 feature (n_features >= 1).")
         if X_in_arr.shape[0] < self.n_archetypes:
             raise ValueError(f"n_samples ({X_in_arr.shape[0]}) must be >= n_archetypes ({self.n_archetypes}).")
-        self.optim_used = resolve_optim(self.optim, n_features=X_in_arr.shape[1])
+        X64_raw = np.asarray(X_in_arr, dtype=np.float64)
+        if not bool(np.isfinite(X64_raw).all()):
+            raise ValueError("Input X contains NaN or Inf values.")
+        optim_used = resolve_optim(self.optim, n_features=X_in_arr.shape[1])
         max_blas_threads = 4 if (X_in_arr.shape[0] >= 8192 or (X_in_arr.shape[0] * X_in_arr.shape[1]) >= 200_000) else 2
         with _capped_threadpool_limits(max_blas_threads):
             # The solvers use SciPy's copy of OpenBLAS, and the few products in NumPy's copy don't need several threads
             _limit_openblas_if_cores_are_scarce(max_blas_threads, library="numpy.libs")
-            return self._fit_impl(X_in_arr)
+            return self._fit_impl(X_in_arr, X64_raw, optim_used)
 
     def fit_transform(self, X: np.ndarray) -> np.ndarray:
         """
@@ -251,8 +264,8 @@ class AA:
         """
         return self.fit(X).A
 
-    def _fit_impl(self, X: np.ndarray):
-        self.n_samples, self.n_features = X.shape
+    def _fit_impl(self, X: np.ndarray, X64_raw: np.ndarray, optim_used: OPTIM_ALGS_TYPES):
+        n_samples, n_features = X.shape
 
         # set the initalization function
         if self.init == "uniform":
@@ -265,16 +278,16 @@ class AA:
             raise NotImplementedError()
 
         # set the optimization functions
-        if self.optim_used == "regularized_nnls":
+        if optim_used == "regularized_nnls":
             compute_A = _compute_A_regularized_nnls
             compute_B = _compute_B_regularized_nnls
-        elif self.optim_used == "projected_gradients":
+        elif optim_used == "projected_gradients":
             compute_A = _compute_A_projected_gradients  # type: ignore[assignment]
             compute_B = _compute_B_projected_gradients  # type: ignore[assignment]
-        elif self.optim_used == "frank_wolfe":
+        elif optim_used == "frank_wolfe":
             compute_A = _compute_A_frank_wolfe  # type: ignore[assignment]
             compute_B = _compute_B_frank_wolfe  # type: ignore[assignment]
-        elif self.optim_used == "active_set":
+        elif optim_used == "active_set":
             compute_A = _compute_A_active_set  # type: ignore[assignment]
             compute_B = _compute_B_active_set  # type: ignore[assignment]
         else:
@@ -292,11 +305,8 @@ class AA:
         # Center and scale in float64 before float32 solver cast to preserve variance under large offsets
         X_in_arr = np.asarray(X)
         out_dtype = np.float32 if X_in_arr.dtype == np.float32 else np.float64
-        X64_raw = np.asarray(X_in_arr, dtype=np.float64)
-        if not bool(np.isfinite(X64_raw).all()):
-            raise ValueError("Input X contains NaN or Inf values.")
         X64_work = X64_raw.copy()
-        self.RSS_trace = np.zeros(self.max_iter, dtype=np.float32)
+        rss_trace = np.zeros(self.max_iter, dtype=np.float32)
 
         if self.centering:
             if self.weight:
@@ -305,12 +315,12 @@ class AA:
                 feature_means64 = X64_work.mean(axis=0, keepdims=True)
             X64_work -= feature_means64
         else:
-            feature_means64 = np.zeros((1, self.n_features), dtype=np.float64)
+            feature_means64 = np.zeros((1, n_features), dtype=np.float64)
 
         if self.scaling:
             if self.weight:
                 row_norms = np.linalg.norm(X64_work, axis=1)
-                robust_scale = float(np.median(row_norms)) / np.sqrt(float(self.n_features))
+                robust_scale = float(np.median(row_norms)) / np.sqrt(float(n_features))
                 if robust_scale > 1e-30:
                     global_scale64 = robust_scale
                 else:
@@ -329,7 +339,7 @@ class AA:
         # construct the coreset and initialize A
         if self.coreset_algorithm:
             coreset_size = (
-                max(int(self.n_samples * self.coreset_fraction), self.n_archetypes)
+                max(int(n_samples * self.coreset_fraction), self.n_archetypes)
                 if self.coreset_size is None
                 else int(self.coreset_size)
             )
@@ -350,7 +360,7 @@ class AA:
             A = _init_A(n_samples=coreset_size, n_archetypes=self.n_archetypes, seed=self.seed)
 
         else:
-            A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
+            A = _init_A(n_samples=n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
 
         # initialize B and the archetypes Z
         if self.weight:
@@ -383,13 +393,13 @@ class AA:
             WX = np.ascontiguousarray(W[:, None] * X, dtype=np.float32)  # same as np.diag(W) @ X
             fixed_x_var = _centered_mean_sq_f64(X)
             fixed_norm_wx_sq = _sum_sq_f64(WX)
-            if self.optim_used == "active_set":
+            if optim_used == "active_set":
                 x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
                 as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
         else:
             fixed_x_var = _centered_mean_sq_f64(X)
             fixed_norm_wx_sq = _sum_sq_f64(X)
-            if self.optim_used == "active_set":
+            if optim_used == "active_set":
                 x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
                 as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
 
@@ -500,7 +510,7 @@ class AA:
                 # compute A using the unweighted data X, because optimal A is the same if we consider the weights or not
                 A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
                 WA = np.ascontiguousarray(W[:, None] * A, dtype=np.float32)
-                if self.optim_used == "regularized_nnls":
+                if optim_used == "regularized_nnls":
                     if self.use_delta:
                         B = compute_B(X=X, WX=WX, A=WA, B=B, alpha=alpha, **self.optim_kwargs)
                         alpha = _compute_alpha(
@@ -513,13 +523,13 @@ class AA:
                     RSS = float(_compute_RSS_AZ(X=WX, A=WA, Z=Z))
                 else:
                     b_extra: dict = {}
-                    if self.optim_used == "projected_gradients":
+                    if optim_used == "projected_gradients":
                         b_extra["x_var"] = fixed_x_var
-                    elif self.optim_used == "active_set":
+                    elif optim_used == "active_set":
                         b_extra["dict_cache"] = as_dict_cache
                     b_stats_unscaled = _compute_B_sufficient_stats_f64(WA, WX, precomputed_norm_wx_sq=fixed_norm_wx_sq)
                     if self.use_delta:
-                        if self.optim_used == "active_set":
+                        if optim_used == "active_set":
                             b_stats_for_B = b_stats_unscaled
                         else:
                             a64 = np.asarray(alpha, dtype=np.float64)
@@ -550,7 +560,7 @@ class AA:
             else:
                 # NOTE: For the optimization of alpha nothing changes if we use delta, except that Z = diag(a) B X
                 A = compute_A(X=X, Z=Z, A=A, **self.optim_kwargs)
-                if self.optim_used == "regularized_nnls":
+                if optim_used == "regularized_nnls":
                     if self.use_delta:
                         B = compute_B(X=X, WX=X, A=A, B=B, alpha=alpha, **self.optim_kwargs)
                         alpha = _compute_alpha(X=X, WX=X, B=B, A=A, alpha=alpha, delta=self.delta, **self.optim_kwargs)
@@ -561,13 +571,13 @@ class AA:
                     RSS = float(_compute_RSS_AZ(X=X, A=A, Z=Z))
                 else:
                     b_extra = {}
-                    if self.optim_used == "projected_gradients":
+                    if optim_used == "projected_gradients":
                         b_extra["x_var"] = fixed_x_var
-                    elif self.optim_used == "active_set":
+                    elif optim_used == "active_set":
                         b_extra["dict_cache"] = as_dict_cache
                     b_stats_unscaled = _compute_B_sufficient_stats_f64(A, X, precomputed_norm_wx_sq=fixed_norm_wx_sq)
                     if self.use_delta:
-                        if self.optim_used == "active_set":
+                        if optim_used == "active_set":
                             b_stats_for_B = b_stats_unscaled
                         else:
                             a64 = np.asarray(alpha, dtype=np.float64)
@@ -596,14 +606,14 @@ class AA:
                     RSS = _eval_rss_from_b_stats(Z=Z, WX=X, A_target=A, b_stats=b_stats_unscaled)
 
             # Check for convergence
-            self.RSS_trace[n_iter] = float(RSS)
+            rss_trace[n_iter] = float(RSS)
             max_window = min(n_iter, 20)
             if self.weight:
                 win_start = max(0, n_iter - 19)
                 rel_delta_RSS_mean_last_n = float(np.mean(robust_step_rel_deltas[win_start : (n_iter + 1)]))
             elif n_iter > 0:
-                prev_slice = self.RSS_trace[(n_iter - max_window) : n_iter]
-                curr_slice = self.RSS_trace[(n_iter - max_window + 1) : (n_iter + 1)]
+                prev_slice = rss_trace[(n_iter - max_window) : n_iter]
+                curr_slice = rss_trace[(n_iter - max_window + 1) : (n_iter + 1)]
                 denom = np.where(prev_slice > 0.0, prev_slice, 1.0)
                 rel_delta_RSS_mean_last_n = float(np.mean((curr_slice - prev_slice) / denom))
             else:
@@ -632,19 +642,19 @@ class AA:
 
         if self.coreset_algorithm:
             Z_f32 = _matmul_BX_f32(B, X, alpha=alpha if self.use_delta else None)
-            B_full = np.zeros((self.n_archetypes, self.n_samples), dtype=np.float32)
+            B_full = np.zeros((self.n_archetypes, n_samples), dtype=np.float32)
             np.add.at(B_full.T, coreset_indices, B.T)
             B = B_full
             Z = Z_f32
-            A = _init_A(n_samples=self.n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
-            if self.optim_used == "active_set":
+            A = _init_A(n_samples=n_samples, n_archetypes=self.n_archetypes, seed=self.seed)
+            if optim_used == "active_set":
                 A = _compute_A_active_set(
                     X=X_raw,
                     Z=Z_f32,
                     A=A,
                     **self.optim_kwargs,
                 )
-            elif self.optim_used == "frank_wolfe":
+            elif optim_used == "frank_wolfe":
                 fw_kwargs = dict(self.optim_kwargs)
                 fw_kwargs["derivative_max_iter"] = max(int(fw_kwargs.get("derivative_max_iter", 200)), 200)
                 A = _compute_A_frank_wolfe(
@@ -688,6 +698,9 @@ class AA:
         TSS = float(np.sum(X_centered64 * X_centered64))
         diff_full64 = X64_raw - _matmul_fork_safe(A_out.astype(np.float64), Z_out.astype(np.float64))
         RSS = float(np.sum(diff_full64 * diff_full64))
+        self.n_samples = n_samples
+        self.n_features = n_features
+        self.optim_used = optim_used
         self.RSS = RSS
         raw_scale_sq = float(np.sum(X64_raw * X64_raw))
         tss_zero_tol = max(1e-300, 1e-25 * raw_scale_sq)
@@ -703,7 +716,7 @@ class AA:
             self.alpha = alpha
         if self.weight or self.coreset_algorithm:
             self.W = W
-        self.RSS_trace = self.RSS_trace[:n_steps_run]
+        self.RSS_trace = rss_trace[:n_steps_run]
         self.fitting_info = {
             "conv": convergence_flag if self.max_iter > 0 else None,
             "n_iter": last_iter if self.max_iter > 0 else None,

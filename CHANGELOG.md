@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
+## Unreleased
+
+### Fixed
+- Fixed robust fits (`weight="bisquare"` or `"huber"`) taking up to 5 times longer on Linux when Python can use 7 to 9 CPU cores. In these fits, Numba and the OpenBLAS libraries in the NumPy and SciPy wheels all use their own threads, and 0.3.3 left enough cores for only two of the three. Results of robust fits and of data with the type `float64` can differ slightly from before.
+- Fixed fits taking several times longer in SLURM jobs on busy nodes if the cluster does not restrict a job to its cores. ParTIpy now also uses `SLURM_CPUS_PER_TASK` to find out whether there are enough cores for all threads. In such jobs, results can differ slightly from before.
+- Fixed type checkers rejecting `optim="auto"` and `DEFAULT_OPTIM` for `ArchetypeConfig`.
+- Fixed `AA.fit` changing `optim_used`, `n_samples`, `n_features`, and `RSS_trace` of an already fitted model when a new fit fails or is interrupted.
+- Fixed placeholders such as `%(optim)s` in the documentation of `compute_selection_metrics`.
+
 ## 0.3.3
 
 ### Added
