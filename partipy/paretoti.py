@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import warnings
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
 import anndata
@@ -55,7 +55,9 @@ from .schema import (
 from .selection import compute_IC
 
 
-def set_obsm(adata: anndata.AnnData, obsm_key: str, n_dimensions: int | list[int]) -> None:
+def set_obsm(
+    adata: anndata.AnnData, obsm_key: str, n_dimensions: int | np.integer | Iterable[int | np.integer]
+) -> None:
     """
     Sets the `obsm` key and dimensionality to be used as input for archetypal analysis (AA).
 
@@ -86,21 +88,26 @@ def set_obsm(adata: anndata.AnnData, obsm_key: str, n_dimensions: int | list[int
 
     available_dim = int(np.asarray(adata.obsm[obsm_key]).shape[1])
 
-    if isinstance(n_dimensions, int):
-        if n_dimensions < 1:
-            raise ValueError(f"Requested {n_dimensions} dimensions from '{obsm_key}', but at least 1 is required.")
-        if n_dimensions > available_dim:
-            raise ValueError(
-                f"Requested {n_dimensions} dimensions from '{obsm_key}', but only {available_dim} are available."
-            )
-        n_dimensions = list(range(n_dimensions))
+    if isinstance(n_dimensions, bool):
+        raise TypeError("`n_dimensions` must be an integer or an iterable of integers, not bool.")
+    if isinstance(n_dimensions, int | np.integer):
+        n_dim = int(n_dimensions)
+        if n_dim < 1:
+            raise ValueError(f"Requested {n_dim} dimensions from '{obsm_key}', but at least 1 is required.")
+        if n_dim > available_dim:
+            raise ValueError(f"Requested {n_dim} dimensions from '{obsm_key}', but only {available_dim} are available.")
+        resolved_dimensions = list(range(n_dim))
     else:
-        n_dimensions = [int(d) for d in n_dimensions]
-        if len(n_dimensions) == 0:
+        resolved_dimensions = []
+        for d in n_dimensions:
+            if isinstance(d, bool) or not isinstance(d, int | np.integer):
+                raise TypeError("All entries in `n_dimensions` must be integers.")
+            resolved_dimensions.append(int(d))
+        if len(resolved_dimensions) == 0:
             raise ValueError("`n_dimensions` must contain at least one dimension index.")
-        if min(n_dimensions) < 0 or max(n_dimensions) >= available_dim:
+        if min(resolved_dimensions) < 0 or max(resolved_dimensions) >= available_dim:
             raise ValueError(
-                f"Requested dimension indices {n_dimensions} are out of bounds for '{obsm_key}' with {available_dim} columns."
+                f"Requested dimension indices {resolved_dimensions} are out of bounds for '{obsm_key}' with {available_dim} columns."
             )
 
     if "AA_config" in adata.uns:
@@ -108,7 +115,7 @@ def set_obsm(adata: anndata.AnnData, obsm_key: str, n_dimensions: int | list[int
 
     adata.uns["AA_config"] = {
         "obsm_key": obsm_key,
-        "n_dimensions": n_dimensions,
+        "n_dimensions": resolved_dimensions,
     }
 
 
@@ -187,9 +194,9 @@ def _validate_aa_config(adata: anndata.AnnData) -> None:
 
 def _validate_n_archetype_list(
     *,
-    min_k: int | None,
-    max_k: int | None,
-    n_archetypes_list: int | list[int] | None,
+    min_k: int | np.integer | None,
+    max_k: int | np.integer | None,
+    n_archetypes_list: int | np.integer | Iterable[int | np.integer] | None,
     default_range: range,
 ) -> list[int]:
     deprecated_bounds_used = min_k is not None or max_k is not None
@@ -201,7 +208,11 @@ def _validate_n_archetype_list(
                 DeprecationWarning,
                 stacklevel=3,
             )
-        values = [n_archetypes_list] if isinstance(n_archetypes_list, int) else list(n_archetypes_list)
+        if isinstance(n_archetypes_list, bool):
+            raise TypeError("`n_archetypes_list` must be an integer or an iterable of integers, not bool.")
+        values: list[Any] = (
+            [int(n_archetypes_list)] if isinstance(n_archetypes_list, int | np.integer) else list(n_archetypes_list)
+        )
     else:
         if deprecated_bounds_used:
             warnings.warn(
@@ -211,11 +222,12 @@ def _validate_n_archetype_list(
             )
             if min_k is None or max_k is None:
                 raise ValueError("Both `min_k` and `max_k` must be provided when using the deprecated arguments.")
-            if min_k < 2:
+            min_k_int, max_k_int = int(min_k), int(max_k)
+            if min_k_int < 2:
                 raise ValueError("`min_k` must be at least 2.")
-            if max_k < min_k:
+            if max_k_int < min_k_int:
                 raise ValueError("`max_k` must be greater than or equal to `min_k`.")
-            values = list(range(min_k, max_k + 1))
+            values = list(range(min_k_int, max_k_int + 1))
         else:
             values = list(default_range)
 
@@ -225,12 +237,15 @@ def _validate_n_archetype_list(
     seen: set[int] = set()
     unique_values: list[int] = []
     for k_val in values:
-        if k_val in seen:
+        if isinstance(k_val, bool) or not isinstance(k_val, int | np.integer):
+            raise TypeError("All entries in `n_archetypes_list` must be integers.")
+        k_int = int(k_val)
+        if k_int in seen:
             continue
-        if k_val < 2:
+        if k_int < 2:
             raise ValueError("All entries in `n_archetypes_list` must be >= 2.")
-        seen.add(int(k_val))
-        unique_values.append(int(k_val))
+        seen.add(k_int)
+        unique_values.append(k_int)
 
     return unique_values
 
@@ -274,9 +289,9 @@ def _normalize_optim_literal(optim_value: str | None, n_features: int) -> OPTIM_
 @_show_messages_once
 def compute_selection_metrics(
     adata: anndata.AnnData,
-    min_k: int | None = None,
-    max_k: int | None = None,
-    n_archetypes_list: int | list[int] | None = None,
+    min_k: int | np.integer | None = None,
+    max_k: int | np.integer | None = None,
+    n_archetypes_list: int | np.integer | Iterable[int | np.integer] | None = None,
     n_restarts: int | None = None,
     init: str | None = None,
     optim: str | None = None,
@@ -583,7 +598,7 @@ def summarize_aa_metrics(adata: anndata.AnnData, /, **filters) -> pd.DataFrame:
 def compute_bootstrap_variance(
     adata: anndata.AnnData,
     n_bootstrap: int,
-    n_archetypes_list: int | list[int] | None = None,
+    n_archetypes_list: int | np.integer | Iterable[int | np.integer] | None = None,
     init: str | None = None,
     optim: str | None = None,
     weight: None | str = None,
@@ -848,18 +863,25 @@ def _project_on_affine_subspace(X, Z) -> np.ndarray:
     X_proj : numpy.ndarray
         The coordinates of the projected points in the subspace defined by Z.
     """
+    X_arr = np.asarray(X)
+    Z_arr = np.asarray(Z)
+    if X_arr.dtype.char not in ("f", "d"):
+        X_arr = X_arr.astype(np.float64)
+    if Z_arr.dtype.char not in ("f", "d"):
+        Z_arr = Z_arr.astype(np.float64)
+
     # arbitrarily define the first archetype as translation vector for the affine subspace spanned by the archetypes
-    translation_vector = Z[0, :]  # D x 1 dimensions
+    translation_vector = Z_arr[0, :]  # D x 1 dimensions
 
     # the other archetypes, then define the linear subspace onto which we project the data
     # (after we subtract the translation vector from the coordinates of the other archetypes)
-    projection_matrix = Z[1:, :].copy()
+    projection_matrix = Z_arr[1:, :].copy()
     projection_matrix -= translation_vector
     projection_matrix = projection_matrix.T  # D x (K-1) dimensions
     # pseudoinverse = np.linalg.inv(projection_matrix.T @ projection_matrix) @ projection_matrix.T
     pseudoinverse = np.linalg.pinv(projection_matrix)
 
-    X_proj = X.copy()
+    X_proj = X_arr.copy()
     X_proj -= translation_vector
     X_proj = X_proj @ pseudoinverse.T
 
@@ -966,7 +988,14 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray, *, max_hull_dim: int | None =
     float
         The t-ratio.
     """
-    n_features, n_archetypes = X.shape[1], Z.shape[0]
+    X_arr = np.asarray(X)
+    Z_arr = np.asarray(Z)
+    if X_arr.dtype.char not in ("f", "d"):
+        X_arr = X_arr.astype(np.float64)
+    if Z_arr.dtype.char not in ("f", "d"):
+        Z_arr = Z_arr.astype(np.float64)
+
+    n_features, n_archetypes = X_arr.shape[1], Z_arr.shape[0]
 
     if n_archetypes < 2:
         raise ValueError("At least 2 archetypes are required (k >= 2).")
@@ -980,15 +1009,15 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray, *, max_hull_dim: int | None =
         )
 
     if n_archetypes < (n_features + 1):
-        proj_X = _project_on_affine_subspace(X, Z)
-        proj_Z = _project_on_affine_subspace(Z, Z)
+        proj_X = _project_on_affine_subspace(X_arr, Z_arr)
+        proj_Z = _project_on_affine_subspace(Z_arr, Z_arr)
         pruned_X = _prune_interior_points_exact(proj_X)
         convhull_volume = ConvexHull(pruned_X).volume
         polytope_volume = ConvexHull(proj_Z).volume
     else:
-        pruned_X = _prune_interior_points_exact(X)
+        pruned_X = _prune_interior_points_exact(X_arr)
         convhull_volume = ConvexHull(pruned_X).volume
-        polytope_volume = ConvexHull(Z).volume
+        polytope_volume = ConvexHull(Z_arr).volume
 
     return polytope_volume / convhull_volume
 
@@ -1083,73 +1112,82 @@ def t_ratio_significance(
     adata: anndata.AnnData,
     *,
     n_iter: int = 100,
+    n_restarts: int | None = None,
     seed: int = 42,
     n_jobs: int | None = None,
     max_hull_dim: int | None = 8,
     save_permutation_results: bool = False,
     result_filters: Mapping[str, Any] | None = None,
-):  # pragma: no cover
+) -> dict[str, float]:  # pragma: no cover
     """
-    Assesses the significance of the polytope spanned by the archetypes by comparing the t-ratio of the original data to t-ratios computed from randomized datasets.
+    Assess the statistical significance of the archetypal polytope via a column-wise permutation test.
+
+    Each randomized dataset permutes features independently across cells and fits an archetypal model with the same
+    number of random restarts and restart-selection criterion as the evaluated reference fit. Empirical Monte Carlo
+    p-values with the ``+1`` finite-sample correction ``(1 + count) / (1 + n_iter)`` are returned for both the
+    polytope ``t``-ratio (closeness to ``1``) and the raw full-data residual sum of squares (``RSS``).
 
     Parameters
     ----------
     adata : anndata.AnnData
-        An AnnData object containing `adata.obsm["X_pca"]` and `adata.uns["AA_config"]["n_dimensions"]`, optionally
-        `adata.uns["AA_t_ratio"]`. If `adata.uns["AA_t_ratio"]` doesn't exist it is computed.
+        An AnnData object containing `adata.obsm[obsm_key]` and `adata.uns["AA_config"]`, plus stored archetypes in
+        `adata.uns["AA_results"]`. Stores the observed `t`-ratio in `adata.uns["AA_t_ratio"]`.
     n_iter : int, default `100`
         Number of randomized datasets to generate.
+    n_restarts : int | None, default `None`
+        Number of random restarts used per dataset. `None` uses the restart count of the stored fit so that the exact
+        stored archetypes are tested against an identically fitted null distribution. Passing an integer evaluates both
+        each permuted dataset and (when different from the stored restart count) the observed data with `n_restarts`
+        restarts without overwriting `adata.uns["AA_results"]` or `adata.uns["AA_t_ratio"]`.
     %(seed)s
     n_jobs : int | None, default `None`
         Number of jobs for parallelization. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
+    max_hull_dim : int | None, default `8`
+        Maximum effective convex-hull dimensionality permitted before raising a `ValueError` guardrail.
+    save_permutation_results : bool, default `False`
+        If `True`, saves the permuted null arrays (`"AA_t_ratio"` and `"rss"`) to `adata.uns["AA_permutation"]`.
     result_filters : Mapping[str, Any] | None, optional
         Filters forwarded to :func:`~partipy.get_aa_result` to select which cached AA result is evaluated when multiple
         configurations are present.
 
     Returns
     -------
-    float
-        The proportion of randomized datasets with a t-ratio greater than the original t-ratio (p-value).
+    dict[str, float]
+        Dictionary with `"t_ratio_p_value"` and `"rss_p_value"`.
     """
     # input validation
     _validate_aa_config(adata=adata)
-    if n_iter < 1:
+    if isinstance(n_iter, bool) or not isinstance(n_iter, int | np.integer) or int(n_iter) < 1:
         raise ValueError("`n_iter` must be at least 1.")
+    n_iter = int(n_iter)
+    if n_restarts is not None and (
+        isinstance(n_restarts, bool) or not isinstance(n_restarts, int | np.integer) or int(n_restarts) < 1
+    ):
+        raise ValueError("`n_restarts` must be at least 1.")
     eff_jobs = _resolve_n_jobs(n_jobs, n_iter)
 
-    t_ratio = compute_t_ratio(
+    stored_t_ratio = compute_t_ratio(
         adata,
         result_filters=result_filters,
         max_hull_dim=max_hull_dim,
         save_to_anndata=True,
         return_result=True,
     )
-    assert t_ratio is not None
+    assert stored_t_ratio is not None
 
-    config, payload = _resolve_aa_result(adata, result_filters=result_filters)
+    config, payload = _resolve_aa_result(adata, result_filters=result_filters, allow_other_cells=False)
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
     if obsm_key not in adata.obsm:
         raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
     X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
 
-    rss_full_val = payload.get("RSS_full")
-    if rss_full_val is not None:
-        rss = float(rss_full_val)
-    elif payload.get("A") is not None and payload.get("Z") is not None:
-        diff_obs = np.asarray(X, dtype=np.float64) - (
-            np.asarray(payload["A"], dtype=np.float64) @ np.asarray(payload["Z"], dtype=np.float64)
-        )
-        rss = float(np.sum(diff_obs * diff_obs))
-    else:
-        rss_trace = payload.get("RSS")
-        if rss_trace is None:
-            raise ValueError("Selected AA result does not contain 'RSS_full', ('A', 'Z'), or 'RSS'.")
-        rss = float(np.asarray(rss_trace, dtype=np.float64).reshape(-1)[-1])
+    stored_restarts = _get_n_restarts(payload, adata, config)
+    eff_restarts = stored_restarts if n_restarts is None else int(n_restarts)
 
     _n_samples, n_features = X.shape
 
-    aa_kwargs = {
+    aa_kwargs: dict[str, Any] = {
         "n_archetypes": config.n_archetypes,
         "init": config.init,
         "optim": config.optim,
@@ -1161,28 +1199,65 @@ def t_ratio_significance(
         "coreset_fraction": config.coreset_fraction if config.coreset_fraction is not None else 0.1,
         "coreset_size": config.coreset_size,
         "delta": config.delta,
-        "seed": config.seed,
+        **dict(config.optim_kwargs),
     }
 
-    config_optim_kwargs = dict(config.optim_kwargs)
-    aa_kwargs.update(config_optim_kwargs)
+    def _fit_best_restarts(X_mat: np.ndarray, restart_seeds: np.ndarray) -> tuple[np.ndarray, float]:
+        best_z: np.ndarray | None = None
+        best_rss = np.inf
+        best_score = np.inf if config.weight is not None else -np.inf
+        for restart_seed in restart_seeds:
+            model = AA(seed=int(restart_seed), **aa_kwargs)
+            model.fit(X_mat)
+            if config.weight is not None:
+                score = float(model.RSS_trace[-1]) if len(model.RSS_trace) > 0 else float(model.RSS)
+                is_better = score < best_score
+            else:
+                score = float(model.varexpl)
+                is_better = score > best_score
+            if best_z is None or is_better:
+                best_score = score
+                best_z = model.Z
+                best_rss = float(model.RSS)
+        assert best_z is not None
+        return best_z, best_rss
+
+    if eff_restarts == stored_restarts:
+        t_ratio = float(stored_t_ratio)
+        rss_full_val = payload.get("RSS_full")
+        if rss_full_val is not None:
+            rss = float(rss_full_val)
+        elif payload.get("A") is not None and payload.get("Z") is not None:
+            diff_obs = np.asarray(X, dtype=np.float64) - (
+                np.asarray(payload["A"], dtype=np.float64) @ np.asarray(payload["Z"], dtype=np.float64)
+            )
+            rss = float(np.sum(diff_obs * diff_obs))
+        else:
+            rss_trace = payload.get("RSS")
+            if rss_trace is None:
+                raise ValueError("Selected AA result does not contain 'RSS_full', ('A', 'Z'), or 'RSS'.")
+            rss = float(np.asarray(rss_trace, dtype=np.float64).reshape(-1)[-1])
+    else:
+        obs_seeds = np.random.default_rng(config.seed).choice(a=int(1e9), size=eff_restarts, replace=False)
+        obs_thread_cap = 2 if X.size < 200_000 else 4
+        with _capped_threadpool_limits(obs_thread_cap):
+            Z_obs, rss = _fit_best_restarts(np.asarray(X, dtype=np.float32), obs_seeds)
+            t_ratio = _compute_t_ratio(X, Z_obs, max_hull_dim=max_hull_dim)
 
     rng_master = np.random.default_rng(seed)
     rng_list = [np.random.default_rng(rng_master.integers(int(1e9))) for _ in range(n_iter)]
 
-    def compute_randomized_metrics(rng_inner):
-        thread_cap = 1 if eff_jobs != 1 else 4
+    def compute_randomized_metrics(rng_inner: np.random.Generator) -> tuple[float, float]:
+        thread_cap = 1 if eff_jobs != 1 else (2 if X.size < 200_000 else 4)
         with _capped_threadpool_limits(thread_cap):
             X_perm = np.empty_like(X, order="F")
             for col_idx in range(n_features):
                 X_perm[:, col_idx] = X[:, col_idx]
                 rng_inner.shuffle(X_perm[:, col_idx])
-            AA_perm = AA(**aa_kwargs)
-            AA_perm.fit(X_perm)
-            Z_perm = AA_perm.Z
-            rss_perm = AA_perm.RSS
+            perm_seeds = rng_inner.choice(a=int(1e9), size=eff_restarts, replace=False)
+            Z_perm, rss_perm_val = _fit_best_restarts(np.asarray(X_perm, dtype=np.float32), perm_seeds)
             t_ratio_perm = _compute_t_ratio(X_perm, Z_perm, max_hull_dim=max_hull_dim)
-            return t_ratio_perm, rss_perm
+            return t_ratio_perm, rss_perm_val
 
     if eff_jobs == 1:
         results = [compute_randomized_metrics(rng) for rng in tqdm(rng_list, desc="Randomizing")]
@@ -1196,9 +1271,11 @@ def t_ratio_significance(
     if save_permutation_results:
         _store_result(adata, "AA_permutation", config, {"AA_t_ratio": t_ratios_perm, "rss": rss_perm})
 
-    # Calculate the p-value
-    t_ratio_p_value = 1 - np.mean(np.abs(1 - t_ratio) < np.abs(1 - t_ratios_perm))
-    rss_p_value = 1 - np.mean(rss < rss_perm)
+    # Finite-sample (+1) Monte Carlo permutation p-values
+    n_extreme_t = int(np.sum(np.abs(1.0 - t_ratios_perm) <= np.abs(1.0 - t_ratio)))
+    n_extreme_rss = int(np.sum(rss_perm <= rss))
+    t_ratio_p_value = float((1 + n_extreme_t) / (1 + n_iter))
+    rss_p_value = float((1 + n_extreme_rss) / (1 + n_iter))
 
     return {"t_ratio_p_value": t_ratio_p_value, "rss_p_value": rss_p_value}
 
@@ -1294,8 +1371,10 @@ def compute_archetypes(
     n_jobs : int | None, default `None`
         Number of jobs for parallel computation. `None` uses up to 4 workers (or `PARTIPY_N_JOBS`); `-1` uses all available cores.
     save_to_anndata : bool, default `True`
-        Whether to save the results to the AnnData object. If False, the results are returned as a tuple. If
-        `adata` is not an AnnData object, this is ignored.
+        Whether to save the results to `adata.uns["AA_results"]`. If `False`, the results are returned even when
+        `return_result` is `False`.
+    return_result : bool, default `False`
+        If `True`, return the fitted outputs even when `save_to_anndata` is `True`.
     archetypes_only : bool, default `False`
         Whether to save/return only the archetypes matrix `Z` (if set to True) or also the full outputs, including
         the matrices `A`, `B`, `RSS`, and variance explained `varexpl`.
@@ -1308,13 +1387,15 @@ def compute_archetypes(
     Returns
     -------
     np.ndarray or tuple or None
-        The output depends on the values of `save_to_anndata` and `archetypes_only`:
+        The output depends on `save_to_anndata`, `return_result`, and `archetypes_only`:
 
-        - If `archetypes_only` is True:
-            Only the archetype matrix `Z` is returned or saved.
+        - If `save_to_anndata` is `True` and `return_result` is `False`:
+            Returns `None` (both on a fresh fit and when reusing a cached fit). Results are stored in
+            `adata.uns["AA_results"]`.
 
-        - If `archetypes_only` is False:
-            A tuple is returned or saved, containing:
+        - If `return_result` is `True` or `save_to_anndata` is `False`:
+            Returns `Z` when `archetypes_only` is `True`, or `(A, B, Z, RSS, varexpl)` when `archetypes_only` is
+            `False`:
 
             - A : ndarray of shape (n_samples, n_archetypes)
                 The matrix of weights for the data points.
@@ -1322,16 +1403,10 @@ def compute_archetypes(
                 The matrix of weights for the archetypes.
             - Z : ndarray of shape (n_archetypes, n_features)
                 The archetypes matrix.
-            - RSS : float
-                The residual sum of squares from optimization.
+            - RSS : ndarray
+                The residual sum of squares trace from optimization.
             - varexpl : float
                 The variance explained by the model.
-
-        - If `save_to_anndata` is True:
-            Returns `None`. Results are saved to `adata.uns["AA_results"]`.
-
-        - If `save_to_anndata` is False:
-            The results described above are returned.
 
     """
     # Input validation
@@ -1374,6 +1449,8 @@ def compute_archetypes(
         n_dimensions=tuple(n_dimensions),
     )
 
+    should_return = return_result or not save_to_anndata
+
     # ------------------ cache short-circuit ------------------
     data_hash = _hash_coordinates(X)
     stored_fit = _get_stored(adata, "AA_results", archetype_config)
@@ -1394,6 +1471,8 @@ def compute_archetypes(
                 )
             if verbose:
                 print("Using cached AA result from `adata.uns['AA_results']`.")
+            if not should_return:
+                return None
             if archetypes_only:
                 return cached["Z"]
             return cached["A"], cached["B"], cached["Z"], cached["RSS"], cached["varexpl"]
@@ -1469,13 +1548,11 @@ def compute_archetypes(
                     f"{', '.join(_DEPENDENT_RESULTS[uns_key] for uns_key in removed)}."
                 )
 
-    if return_result:
+    if should_return:
         if archetypes_only:
             return best["Z"]
-        else:
-            return best["A"], best["B"], best["Z"], best["RSS"], best["varexpl"]
-    else:
-        return None
+        return best["A"], best["B"], best["Z"], best["RSS"], best["varexpl"]
+    return None
 
 
 def _ensure_results_dict(adata) -> dict:

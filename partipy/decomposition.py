@@ -126,11 +126,8 @@ def compute_shuffled_pca(
         raise ValueError(
             f"n_components ({n_components}) cannot be larger than the number of features ({adata.shape[1]})."
         )
-    if mask_var:
-        mask_vec: Any = adata.var[mask_var].copy()
-    else:
-        mask_vec = adata.var.index.copy()
-    X_raw: Any = adata[:, mask_vec].X if layer_key is None else adata[:, mask_vec].layers[layer_key]
+    mask_arr = adata.var[mask_var].to_numpy(dtype=bool) if mask_var else np.ones(adata.shape[1], dtype=bool)
+    X_raw: Any = adata[:, mask_arr].X if layer_key is None else adata[:, mask_arr].layers[layer_key]
     if X_raw is None:
         raise ValueError("Selected expression matrix in AnnData is None.")
     X: Any = X_raw.copy()

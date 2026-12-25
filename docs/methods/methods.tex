@@ -1233,6 +1233,20 @@ where the mean aligned archetype is defined as $\bar{\mathbf{z}}_k = \frac{1}{T}
 
 The variance $v_k$ serves as a measure of the stability of archetype $k$: a low variance indicates a robust and well-defined archetype, whereas a high variance suggests sensitivity to resampling.
 
+\subsection{Polytope $t$-Ratio and Permutation Significance}
+
+Following \autocite{Hart2015, Korem2015}, we quantify how tightly a dataset $\mathbf{X} \in \mathbb{R}^{N \times D}$ fills the convex hull of the inferred archetypes $\mathbf{Z} \in \mathbb{R}^{K \times D}$ ($K \ge 3$) via the polytope $t$-ratio
+\begin{equation}
+    t(\mathbf{X}, \mathbf{Z}) = \frac{\operatorname{vol}\!\bigl(\operatorname{conv}(\tilde{\mathbf{Z}})\bigr)}{\operatorname{vol}\!\bigl(\operatorname{conv}(\tilde{\mathbf{X}})\bigr)},
+\end{equation}
+where $\tilde{\mathbf{X}}, \tilde{\mathbf{Z}} \subset \mathbb{R}^{d_{\mathrm{eff}}}$ denote the orthogonal projections of $\mathbf{X}$ and $\mathbf{Z}$ onto the $(K-1)$-dimensional affine subspace spanned by $\{\mathbf{z}_2 - \mathbf{z}_1, \dots, \mathbf{z}_K - \mathbf{z}_1\}$ via the Moore--Penrose pseudoinverse when $K < D + 1$ ($d_{\mathrm{eff}} = K - 1$), or the unprojected coordinates in $\mathbb{R}^D$ when $K \ge D + 1$ ($d_{\mathrm{eff}} = D$). Because exact Qhull volume computation scales combinatorially with dimension, an explicit guardrail limits $d_{\mathrm{eff}} \le 8$ by default (and for $N \ge 512$, points strictly interior to up to four well-conditioned extreme-point $d_{\mathrm{eff}}$-simplices are pruned beforehand without altering $\operatorname{conv}(\tilde{\mathbf{X}})$).
+
+To test whether the observed polytope structure exceeds what would arise from independent marginal feature distributions, we generate $B$ randomized datasets $\mathbf{X}^{(1)}, \dots, \mathbf{X}^{(B)}$ (default $B = 100$) by independently permuting each column $d \in \{1, \dots, D\}$ across the $N$ cells. To ensure exact exchangeability under the null hypothesis, each permuted dataset $\mathbf{X}^{(b)}$ is fitted with the same number of random restarts $R$ and restart-selection criterion (highest full-data $R^2$ for unweighted and coreset fits, or lowest final M-estimator loss in robust mode) as the evaluated reference fit (defaulting to the stored fit's restart count $R$, or evaluating both $\mathbf{X}$ and each $\mathbf{X}^{(b)}$ with a user-specified $R$), yielding permuted statistics $t^{(b)} = t(\mathbf{X}^{(b)}, \mathbf{Z}^{(b)})$ and raw full-data residual sums of squares $\operatorname{RSS}^{(b)} = \|\mathbf{X}^{(b)} - \mathbf{A}^{(b)}\mathbf{Z}^{(b)}\|_F^2$. Finite-sample Monte Carlo permutation $p$-values with the $+1$ correction are then computed as
+\begin{equation}
+    p_t = \frac{1 + \sum_{b=1}^{B} \mathds{1}\!\left[\lvert 1 - t^{(b)} \rvert \le \lvert 1 - t_{\mathrm{obs}} \rvert\right]}{1 + B}, \qquad
+    p_{\mathrm{RSS}} = \frac{1 + \sum_{b=1}^{B} \mathds{1}\!\left[\operatorname{RSS}^{(b)} \le \operatorname{RSS}_{\mathrm{obs}}\right]}{1 + B}.
+\end{equation}
+
 \section{Archetype Characterization}
 \label{sec:archetype_character}
 
