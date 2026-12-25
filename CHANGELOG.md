@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning][].
 [keep a changelog]: https://keepachangelog.com/en/1.0.0/
 [semantic versioning]: https://semver.org/spec/v2.0.0.html
 
-## Unreleased
+## 0.3.5
 
 ### Added
 - `t_ratio_significance` now accepts `n_restarts: int | None = None` to override the number of random restarts used per dataset during permutation testing without overwriting stored archetypes.
