@@ -373,6 +373,63 @@ def test_metrics_record_the_restarts_of_the_fit() -> None:
     assert pt.get_aa_result(adata, n_archetypes=3)["n_restarts"] == 4
 
 
+def test_metrics_refresh_restarts_even_when_upgraded_fit_has_same_optimum() -> None:
+    rng = np.random.default_rng(0)
+    corners = np.array([[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [0.0, 0.0, 5.0]], dtype=np.float32)
+    X = (rng.dirichlet([0.5, 0.5, 0.5], size=N_CELLS) @ corners + rng.normal(scale=0.05, size=(N_CELLS, 3))).astype(
+        np.float32
+    )
+    adata = _make_adata()
+    adata.obsm["X_pca"] = X
+    assert _metrics(adata, [3], n_restarts=1)["n_restarts"].tolist() == [1]
+    _fit(adata, n_restarts=5)
+    with pytest.warns(UserWarning, match="`compute_selection_metrics`"):
+        pt.get_aa_metrics(adata, n_archetypes=3)
+    assert _metrics(adata, [3], n_restarts=5)["n_restarts"].tolist() == [5]
+
+    # Legacy <= 0.3.4 fits lack `n_restarts` in `AA_results`, but record it in `AA_selection_metrics`
+    legacy = _without_results(adata)
+    _metrics(legacy, [3], n_restarts=2)
+    for fit in legacy.uns["AA_results"].values():
+        fit.pop("data_hash", None)
+        fit.pop("n_restarts", None)
+    assert _metrics(legacy, [3], n_restarts=5)["n_restarts"].tolist() == [5]
+    assert pt.get_aa_result(legacy, n_archetypes=3)["n_restarts"] == 5
+
+
+def test_t_ratio_significance_works_after_archetypes_only_fit() -> None:
+    adata = _make_adata()
+    _fit(adata, n_restarts=1, archetypes_only=True)
+    res = pt.t_ratio_significance(adata, n_iter=2, n_jobs=1)
+    assert {"t_ratio_p_value", "rss_p_value"} == set(res)
+
+
+def test_renamed_cells_still_warn_when_coordinates_change_later() -> None:
+    adata = _make_adata()
+    _fit(adata, n_restarts=1)
+    adata.obs_names = [f"renamed_{i}" for i in range(N_CELLS)]
+    _fit(adata)
+    pt.compute_archetype_weights(adata)
+    adata.obsm["X_pca"] = _make_adata(seed=1).obsm["X_pca"]
+    for function in (pt.compute_archetype_weights, pt.plot_archetypes_2D):
+        with pytest.warns(UserWarning, match=r"before the coordinates in `adata\.obsm\['X_pca'\]` changed"):
+            function(adata)
+
+
+def test_archetype_contour_plots_allow_cell_subsets_without_warning() -> None:
+    adata = _make_adata()
+    _fit(adata, n_restarts=1)
+    _bootstrap(adata, [3])
+    subset = adata[adata.obs["condition"] == "ctrl"].copy()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        pt.plot_archetypes_2D(subset, show_contours=True)
+        pt.plot_archetypes_3D(subset, show_contours=True)
+    adata.obsm["X_pca"] = _make_adata(seed=1).obsm["X_pca"]
+    with pytest.warns(UserWarning, match="`compute_archetypes`"):
+        pt.plot_archetypes_2D(adata, show_contours=True)
+
+
 @pytest.mark.parametrize("force_recompute", [False, True])
 def test_bootstrap_keeps_the_stored_archetypes(force_recompute: bool) -> None:
     """The function has no option for the number of restarts, so it must not replace a fit by one with fewer."""

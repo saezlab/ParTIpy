@@ -62,6 +62,31 @@ def _config_to_filters(cfg: ArchetypeConfig) -> dict[str, Any]:
     return filters
 
 
+def _get_contour_bootstrap_df(adata: anndata.AnnData, cfg: ArchetypeConfig) -> pd.DataFrame:
+    """Return a copy of the bootstrap table for `cfg`, allowing contours of full-dataset archetypes on subsets."""
+    try:
+        bootstrap_store = _ensure_bootstrap_dict(adata)
+    except ValueError as err:
+        raise ValueError(
+            "AA bootstrap results not found for the selected configuration. "
+            "Run `compute_bootstrap_variance` with matching parameters."
+        ) from err
+    bootstrap_df = bootstrap_store.get(cfg)
+    if not isinstance(bootstrap_df, pd.DataFrame):
+        raise ValueError(
+            "AA bootstrap results not found for the selected configuration. "
+            "Run `compute_bootstrap_variance` with matching parameters."
+        )
+    _warn_if_tables_are_outdated(
+        adata,
+        {cfg: bootstrap_df},
+        content="bootstrap results",
+        function="compute_bootstrap_variance",
+        allow_other_cells=True,
+    )
+    return bootstrap_df.copy()
+
+
 def _compute_contour_df_2D(bootstrap_df: pd.DataFrame, col_1: str, col_2: str, confidence_level: float = 0.95):
     chi2_val = chi2.ppf(confidence_level, df=2)  # 2 DOF for 2D
     n_points = 100
@@ -880,14 +905,7 @@ def plot_archetypes_2D(
 
     contour_df = None
     if show_contours:
-        filters_for_getter = _config_to_filters(cfg)
-        try:
-            bootstrap_df = get_aa_bootstrap(adata, **filters_for_getter).copy()
-        except ValueError as err:
-            raise ValueError(
-                "AA bootstrap results not found for the selected configuration. "
-                "Run `compute_bootstrap_variance` with matching parameters."
-            ) from err
+        bootstrap_df = _get_contour_bootstrap_df(adata, cfg)
         contour_df = _compute_contour_df_2D(
             bootstrap_df=bootstrap_df,
             col_1=f"{obsm_key}_{plot_dims[0]}",
@@ -1090,14 +1108,7 @@ def plot_archetypes_3D(
 
     contour_df = None
     if show_contours:
-        filters_for_getter = _config_to_filters(cfg)
-        try:
-            bootstrap_df = get_aa_bootstrap(adata, **filters_for_getter).copy()
-        except ValueError as err:
-            raise ValueError(
-                "AA bootstrap results not found for the selected configuration. "
-                "Run `compute_bootstrap_variance` with matching parameters."
-            ) from err
+        bootstrap_df = _get_contour_bootstrap_df(adata, cfg)
         contour_df = _compute_contour_df_3D(
             bootstrap_df=bootstrap_df,
             col_1=f"{obsm_key}_{plot_dims[0]}",

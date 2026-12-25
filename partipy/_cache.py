@@ -194,11 +194,31 @@ def _warn_if_fit_is_outdated(
 # -----------------------------
 # Number of restarts
 # -----------------------------
-def _get_n_restarts(fit: Mapping[str, Any]) -> int:
-    return int(fit.get("n_restarts", _DEFAULT_N_RESTARTS))
+def _get_n_restarts(
+    fit: Mapping[str, Any],
+    adata: anndata.AnnData | None = None,
+    config: ArchetypeConfig | None = None,
+) -> int:
+    if "n_restarts" in fit:
+        return int(fit["n_restarts"])
+    if adata is not None and config is not None:
+        metrics = _get_stored(adata, "AA_selection_metrics", config)
+        if (
+            isinstance(metrics, pd.DataFrame)
+            and not metrics.empty
+            and "n_restarts" in metrics.columns
+            and _belongs_to_fit(metrics, config, fit)
+        ):
+            return int(metrics["n_restarts"].iloc[0])
+    return _DEFAULT_N_RESTARTS
 
 
-def _resolve_n_restarts(n_restarts: int | None, fit: Mapping[str, Any] | None) -> int:
+def _resolve_n_restarts(
+    n_restarts: int | None,
+    fit: Mapping[str, Any] | None,
+    adata: anndata.AnnData | None = None,
+    config: ArchetypeConfig | None = None,
+) -> int:
     """
     Return the number of restarts that the result must have, given the stored `fit` for the same data (or None).
 
@@ -206,8 +226,8 @@ def _resolve_n_restarts(n_restarts: int | None, fit: Mapping[str, Any] | None) -
     number, it can be used as it is.
     """
     if fit is None:
-        return _DEFAULT_N_RESTARTS if n_restarts is None else n_restarts
-    return max(n_restarts or 0, _get_n_restarts(fit))
+        return _DEFAULT_N_RESTARTS if n_restarts is None else int(n_restarts)
+    return max(int(n_restarts) if n_restarts is not None else 0, _get_n_restarts(fit, adata, config))
 
 
 # -----------------------------
@@ -216,6 +236,9 @@ def _resolve_n_restarts(n_restarts: int | None, fit: Mapping[str, Any] | None) -
 def _belongs_to_fit(table: pd.DataFrame, config: ArchetypeConfig, fit: Mapping[str, Any]) -> bool:
     """Check whether a table with selection metrics or bootstrap results was computed from the archetypes in `fit`."""
     if "varexpl" in table.columns:
+        if "n_restarts" in fit and "n_restarts" in table.columns:
+            if int(table["n_restarts"].iloc[0]) != int(fit["n_restarts"]):
+                return False
         return "varexpl" in fit and float(table["varexpl"].iloc[0]) == float(fit["varexpl"])
     columns = [f"{config.obsm_key}_{dim}" for dim in config.n_dimensions]
     if not {"reference", *columns}.issubset(table.columns):
@@ -225,7 +248,12 @@ def _belongs_to_fit(table: pd.DataFrame, config: ArchetypeConfig, fit: Mapping[s
 
 
 def _warn_if_tables_are_outdated(
-    adata: anndata.AnnData, tables: Mapping[ArchetypeConfig, Any], *, content: str, function: str
+    adata: anndata.AnnData,
+    tables: Mapping[ArchetypeConfig, Any],
+    *,
+    content: str,
+    function: str,
+    allow_other_cells: bool = False,
 ) -> None:
     """Warn if stored tables were not computed from the current data and the stored archetypes."""
     hashes: dict[tuple[str, tuple[int, ...]], str | None] = {}
@@ -234,10 +262,15 @@ def _warn_if_tables_are_outdated(
         fit = _get_stored(adata, "AA_results", config)
         if fit is None or not isinstance(table, pd.DataFrame) or table.empty:
             continue  # there is nothing to compare
+        if not _belongs_to_fit(table, config, fit):
+            outdated.append(config.n_archetypes)
+            continue
+        if allow_other_cells and not _has_same_cells(adata, fit):
+            continue
         embedding = (config.obsm_key, config.n_dimensions)
         if embedding not in hashes:
             hashes[embedding] = _hash_embedding(adata, config)
-        if _describe_data_change(adata, config, fit, hashes[embedding]) or not _belongs_to_fit(table, config, fit):
+        if _describe_data_change(adata, config, fit, hashes[embedding]) is not None:
             outdated.append(config.n_archetypes)
     if outdated:
         _warn(

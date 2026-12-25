@@ -20,6 +20,7 @@ from ._cache import (
     _get_current_fit,
     _get_n_restarts,
     _get_stored,
+    _has_same_cells,
     _hash_coordinates,
     _remove_results,
     _resolve_n_restarts,
@@ -450,7 +451,7 @@ def compute_selection_metrics(
         )
 
         fit = None if force_recompute else _get_current_fit(adata, archetype_config, data_hash)
-        fit_restarts = _resolve_n_restarts(n_restarts, fit)
+        fit_restarts = _resolve_n_restarts(n_restarts, fit, adata, archetype_config)
 
         cached_df: pd.DataFrame | None = None
         candidate = None if force_recompute else _get_stored(adata, "AA_selection_metrics", archetype_config)
@@ -462,7 +463,7 @@ def compute_selection_metrics(
             # The metrics can only be used if they describe the stored fit, and this fit can be used, too
             if (
                 fit is not None
-                and fit_restarts == _get_n_restarts(fit)
+                and fit_restarts == _get_n_restarts(fit, adata, archetype_config)
                 and not candidate.empty
                 and _belongs_to_fit(candidate, archetype_config, fit)
             ):
@@ -721,7 +722,7 @@ def compute_bootstrap_variance(
         _A, _B, ref_Z, _RSS, _varexpl = compute_archetypes(
             adata=adata,
             n_archetypes=n_archetypes,
-            n_restarts=_resolve_n_restarts(None, fit),
+            n_restarts=_resolve_n_restarts(None, fit, adata, archetype_config),
             init=init,
             optim=optim,
             weight=weight,
@@ -993,7 +994,10 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray, *, max_hull_dim: int | None =
 
 
 def _resolve_aa_result(
-    adata: anndata.AnnData, result_filters: Mapping[str, Any] | None = None
+    adata: anndata.AnnData,
+    result_filters: Mapping[str, Any] | None = None,
+    *,
+    allow_other_cells: bool = True,
 ) -> tuple[ArchetypeConfig, Mapping[str, Any]]:
     if "AA_results" not in adata.uns:
         raise ValueError("Missing archetypal analysis results in `adata.uns['AA_results']`.")
@@ -1011,7 +1015,7 @@ def _resolve_aa_result(
 
     config, payload = _find_aa_result(adata, dict(result_filters or {}))
     # Archetypes of all cells can be used on purpose for some of them
-    _warn_if_fit_is_outdated(adata, config, payload, allow_other_cells=True)
+    _warn_if_fit_is_outdated(adata, config, payload, allow_other_cells=allow_other_cells)
     if "Z" not in payload:
         raise ValueError("Selected AA result does not contain archetypes ('Z').")
     return config, payload
@@ -1050,9 +1054,8 @@ def compute_t_ratio(
     # input validation
     _validate_aa_config(adata=adata)
 
-    config, payload = _resolve_aa_result(adata, result_filters=result_filters)
     # The t-ratio compares the archetypes with the convex hull of the cells, so both must belong to the same cells
-    _warn_if_fit_is_outdated(adata, config, payload, allow_other_cells=False)
+    config, payload = _resolve_aa_result(adata, result_filters=result_filters, allow_other_cells=False)
 
     obsm_key = config.obsm_key
     n_dimensions = list(config.n_dimensions)
@@ -1377,11 +1380,18 @@ def compute_archetypes(
     data_change = None if stored_fit is None else _describe_data_change(adata, archetype_config, stored_fit, data_hash)
     cached = None if force_recompute or data_change is not None else stored_fit
 
-    n_restarts = _resolve_n_restarts(n_restarts, cached)
-    if cached is not None and n_restarts == _get_n_restarts(cached):
+    n_restarts = _resolve_n_restarts(n_restarts, cached, adata, archetype_config)
+    if cached is not None and n_restarts == _get_n_restarts(cached, adata, archetype_config):
         # If only the archetypes were stored, the same restarts give the same archetypes and all other outputs
         needed = {"Z"} if archetypes_only else {"A", "B", "Z", "RSS", "varexpl"}
         if needed.issubset(cached):
+            if save_to_anndata and not _has_same_cells(adata, cached):
+                _store_result(
+                    adata,
+                    "AA_results",
+                    archetype_config,
+                    {**cached, "cell_index": adata.obs.index.to_numpy().copy()},
+                )
             if verbose:
                 print("Using cached AA result from `adata.uns['AA_results']`.")
             if archetypes_only:
@@ -1444,7 +1454,7 @@ def compute_archetypes(
 
     # ------------------ persist or return ------------------
     if save_to_anndata:
-        outputs = ("Z", "varexpl") if archetypes_only else ("A", "B", "Z", "RSS", "RSS_full", "varexpl")
+        outputs = ("Z", "RSS_full", "varexpl") if archetypes_only else ("A", "B", "Z", "RSS", "RSS_full", "varexpl")
         new_fit = {key: best[key] for key in outputs}
         new_fit["cell_index"] = adata.obs.index.to_numpy().copy()
         new_fit["data_hash"] = data_hash
@@ -1521,7 +1531,7 @@ def _matches(config, query: dict[str, Any]) -> bool:
     return True
 
 
-def _find_aa_result(adata, filters: dict[str, Any]) -> tuple[ArchetypeConfig, dict[str, Any]]:
+def _find_aa_result(adata: anndata.AnnData, filters: dict[str, Any]) -> tuple[ArchetypeConfig, dict[str, Any]]:
     """Return the only stored result that matches `filters`, and its configuration."""
     results = _ensure_results_dict(adata)
 
@@ -1575,43 +1585,14 @@ def get_aa_result(adata, /, *, return_config: bool = False, **filters):
     return (cfg, payload) if return_config else payload
 
 
-def delete_aa_result(adata, /, **filters):
+def delete_aa_result(adata: anndata.AnnData, /, **filters) -> dict[str, Any]:
     """
     Fuzzy-delete: same matching rules as get_aa_result.
     Deletes the uniquely identified entry from adata.uns['AA_results'] and returns its payload.
     """
-    results = _ensure_results_dict(adata)
-
-    # Reuse the matching logic to locate exactly one item
-    # but do not rely on get_aa_result's return since we need the key to pop
-    if not filters and len(results) == 1:
-        ((cfg, payload),) = results.items()
-        adata.uns["AA_results"] = {}  # not `results.pop(cfg)`, which would also delete it from the parent of a view
-        return payload
-
-    matches = [(cfg, payload) for cfg, payload in results.items() if _matches(cfg, filters)]
-
-    if len(matches) == 0:
-        raise ValueError(f"No AA result matches filters: {filters!r}")
-    if len(matches) > 1:
-        examples = [
-            {
-                "n_archetypes": m[0].n_archetypes,
-                "init": m[0].init,
-                "optim": m[0].optim,
-                "weight": m[0].weight,
-                "delta": m[0].delta,
-                "seed": m[0].seed,
-            }
-            for m in matches[:5]
-        ]
-        raise ValueError(
-            f"{len(matches)} AA results match filters {filters!r}. "
-            f"Please add more filters. First few matches: {examples}"
-        )
-
-    cfg, payload = matches[0]
-    adata.uns["AA_results"] = {key: result for key, result in results.items() if key != cfg}
+    cfg, payload = _find_aa_result(adata, filters)
+    # Not `results.pop(cfg)`, which would also delete it from the parent of a view
+    adata.uns["AA_results"] = {key: result for key, result in adata.uns["AA_results"].items() if key != cfg}
     return payload
 
 
