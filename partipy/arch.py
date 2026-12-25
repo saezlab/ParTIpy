@@ -3,7 +3,7 @@
 import numpy as np
 
 from ._docs import docs
-from ._threading import _capped_threadpool_limits
+from ._threading import _capped_threadpool_limits, _limit_openblas_if_cores_are_scarce
 from .coreset import construct_lightweight_coreset, construct_standard_coreset, construct_uniform_coreset
 from .initialize import _init_A, _init_furthest_sum, _init_plus_plus, _init_uniform
 from .optim import (
@@ -229,6 +229,8 @@ class AA:
         self.optim_used = resolve_optim(self.optim, n_features=X_in_arr.shape[1])
         max_blas_threads = 4 if (X_in_arr.shape[0] >= 8192 or (X_in_arr.shape[0] * X_in_arr.shape[1]) >= 200_000) else 2
         with _capped_threadpool_limits(max_blas_threads):
+            # The solvers use SciPy's copy of OpenBLAS, and the few products in NumPy's copy don't need several threads
+            _limit_openblas_if_cores_are_scarce(max_blas_threads, library="numpy.libs")
             return self._fit_impl(X_in_arr)
 
     def fit_transform(self, X: np.ndarray) -> np.ndarray:
