@@ -118,19 +118,66 @@ def _remove_results(adata: anndata.AnnData, uns_keys: Iterable[str], config: Arc
 # -----------------------------
 # Does a stored fit belong to the current data?
 # -----------------------------
+def _extract_obsm_array(
+    adata: anndata.AnnData,
+    obsm_key: str,
+    n_dimensions: Iterable[int] | None = None,
+    *,
+    preserve_float32: bool = True,
+) -> np.ndarray:
+    """Extract ``adata.obsm[obsm_key]`` (dense, sparse, or DataFrame) as a 2D float32/float64 array."""
+    if obsm_key not in adata.obsm:
+        raise ValueError(f"'{obsm_key}' not found in `adata.obsm`. Available keys: {list(adata.obsm.keys())}")
+    raw: Any = adata.obsm[obsm_key]
+    arr = np.asarray(raw.toarray()) if sp.issparse(raw) else np.asarray(raw)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D matrix in `adata.obsm['{obsm_key}']`, got shape {arr.shape}.")
+    target_dtype = np.float32 if (preserve_float32 and arr.dtype == np.float32) else np.float64
+    out = np.asarray(arr, dtype=target_dtype)
+    if n_dimensions is not None:
+        dims = list(n_dimensions)
+        if len(dims) == 0:
+            raise ValueError(f"Configured `n_dimensions` for `adata.obsm['{obsm_key}']` must not be empty.")
+        if min(dims) < 0 or max(dims) >= out.shape[1]:
+            raise ValueError(
+                f"Configured dimension indices ({min(dims)}..{max(dims)}) are out of bounds for available dimensions "
+                f"({out.shape[1]}) in `adata.obsm['{obsm_key}']`."
+            )
+        out = out[:, dims]
+    return out
+
+
 def _hash_coordinates(X: np.ndarray) -> str:
-    """Hash the coordinates in the precision in which they are fitted. The order of the cells matters."""
-    return hashlib.sha256(np.ascontiguousarray(X, dtype=np.float32).data).hexdigest()
+    """Hash shape and coordinates in solver precision (preserving float64 variation under large global offsets)."""
+    hasher = hashlib.sha256()
+    hasher.update(f"{X.shape}:".encode())
+    X32 = np.ascontiguousarray(X, dtype=np.float32)
+    hasher.update(X32.data)
+    if X.size > 0 and X.dtype != np.float32:
+        X64 = np.asarray(X, dtype=np.float64)
+        if np.all(np.isfinite(X64)):
+            mean64 = X64.mean(axis=0, keepdims=True)
+            Xc64 = X64 - mean64
+            scale64 = float(np.sqrt(np.mean(Xc64 * Xc64)))
+            max_mean = float(np.max(np.abs(mean64))) if mean64.size > 0 else 0.0
+            if scale64 > 0.0 and max_mean > 1e3 * scale64:
+                hasher.update(np.ascontiguousarray(mean64, dtype=np.float64).data)
+                hasher.update(np.ascontiguousarray(Xc64, dtype=np.float32).data)
+    return hasher.hexdigest()
 
 
 def _hash_embedding(adata: anndata.AnnData, config: ArchetypeConfig) -> str | None:
     """Hash the coordinates that `config` refers to, or return None if `adata` does not contain them any more."""
     if config.obsm_key not in adata.obsm:
         return None
-    embedding: Any = adata.obsm[config.obsm_key]
-    X = embedding.toarray() if sp.issparse(embedding) else np.asarray(embedding)
-    # Without dimensions that a new embedding does not have, the hash differs from the stored one, as it should
-    return _hash_coordinates(X[:, [dim for dim in config.n_dimensions if dim < X.shape[1]]])
+    raw: Any = adata.obsm[config.obsm_key]
+    X = np.asarray(raw.toarray()) if sp.issparse(raw) else np.asarray(raw)
+    if X.ndim != 2 or not config.n_dimensions:
+        return None
+    if min(config.n_dimensions) < 0 or max(config.n_dimensions) >= X.shape[1]:
+        return None
+    target_dtype = np.float32 if X.dtype == np.float32 else np.float64
+    return _hash_coordinates(np.asarray(X[:, list(config.n_dimensions)], dtype=target_dtype))
 
 
 def _has_same_cells(adata: anndata.AnnData, fit: Mapping[str, Any]) -> bool:
@@ -153,12 +200,12 @@ def _describe_data_change(
     no hash, so only the names of the cells can be compared. Fits that were added by hand can lack both.
     """
     fit_hash = fit.get("data_hash")
+    cell_index = fit.get("cell_index")
+    if cell_index is not None and len(cell_index) != adata.n_obs:
+        return f"for {len(cell_index)} cells, but `adata` now has {adata.n_obs}"
     if fit_hash is not None and fit_hash == data_hash:
         return None
     if not _has_same_cells(adata, fit):
-        n_cells = len(fit["cell_index"])
-        if n_cells != adata.n_obs:
-            return f"for {n_cells} cells, but `adata` now has {adata.n_obs}"
         return "for other cells, or for the same cells in another order"
     if fit_hash is not None and data_hash is not None:
         return f"before the coordinates in `adata.obsm['{config.obsm_key}']` changed"
@@ -306,4 +353,4 @@ def _weights_of_current_cells(
         )
     if fit is not None:
         _warn_if_fit_is_outdated(adata, config, fit, allow_other_cells=True)
-    return np.array(weights, order="C")  # as computed: in another layout, products with them are rounded differently
+    return np.asarray(weights).copy(order="C")  # bypass pandas < 3.0 DataFrame.__array__(copy=True) view bug

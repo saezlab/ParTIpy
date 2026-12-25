@@ -156,6 +156,22 @@ class AA:
 
         if isinstance(n_archetypes, bool) or not isinstance(n_archetypes, int | np.integer) or int(n_archetypes) < 2:
             raise ValueError(f"n_archetypes must be an integer >= 2, got {n_archetypes!r}.")
+        if isinstance(max_iter, bool) or not isinstance(max_iter, int | np.integer) or int(max_iter) < 0:
+            raise ValueError(f"max_iter must be a non-negative integer, got {max_iter!r}.")
+        if (
+            isinstance(rel_tol, bool)
+            or not isinstance(rel_tol, int | float | np.number)
+            or not np.isfinite(rel_tol)
+            or not (0.0 < float(rel_tol) < 1.0)
+        ):
+            raise ValueError(f"rel_tol must be a finite float in (0, 1), got {rel_tol!r}.")
+        if (
+            isinstance(delta, bool)
+            or not isinstance(delta, int | float | np.number)
+            or not np.isfinite(delta)
+            or not (0.0 <= float(delta) < 1.0)
+        ):
+            raise ValueError(f"delta must be in the interval [0, 1), got {delta!r}.")
 
         self.n_archetypes = int(n_archetypes)
         self.init = init
@@ -163,14 +179,14 @@ class AA:
         # solver used by the last fit; differs from `optim` only for "auto"
         self.optim_used: OPTIM_ALGS_TYPES = None  # type: ignore[assignment]
         self.weight = weight
-        self.max_iter = max_iter
-        self.rel_tol = rel_tol
+        self.max_iter = int(max_iter)
+        self.rel_tol = float(rel_tol)
         self.early_stopping = early_stopping
         self.coreset_algorithm = coreset_algorithm
         self.coreset_fraction = coreset_fraction
         self.coreset_size = coreset_size
-        self.delta = delta
-        self.use_delta = ~np.isclose(self.delta, 0)
+        self.delta = float(delta)
+        self.use_delta = self.delta > 0.0
         self.centering = centering
         self.scaling = scaling
         self.verbose = verbose
@@ -190,7 +206,7 @@ class AA:
         self.n_samples: int = None  # type: ignore[assignment]
         self.n_features: int = None  # type: ignore[assignment]
         self.RSS: float = None  # type: ignore[assignment]
-        self.RSS_trace: np.ndarray = np.zeros(max_iter, dtype=np.float32)
+        self.RSS_trace: np.ndarray = np.zeros(self.max_iter, dtype=np.float64)
         self.varexpl: float = None  # type: ignore[assignment]
         self.fitting_info: dict
 
@@ -200,9 +216,6 @@ class AA:
 
         if self.weight not in WEIGHT_ALGS:
             raise ValueError(f"Weighting method '{self.weight}' is not supported. Must be one of {WEIGHT_ALGS}.")
-
-        if self.max_iter < 0:
-            raise ValueError(f"max_iter must be non-negative, got {self.max_iter}.")
 
         if self.coreset_algorithm not in CORESET_ALGS:
             raise ValueError(
@@ -332,7 +345,7 @@ class AA:
         X_in_arr = np.asarray(X)
         out_dtype = np.float32 if X_in_arr.dtype == np.float32 else np.float64
         X64_work = X64_raw.copy()
-        rss_trace = np.zeros(self.max_iter, dtype=np.float32)
+        rss_trace = np.zeros(self.max_iter, dtype=np.float64)
 
         if self.centering:
             if self.weight:
@@ -429,7 +442,7 @@ class AA:
                 x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq = _prepare_active_set_B_dict_jit(X)
                 as_dict_cache = (X, x_mean64, Xc_norms_sq, x_scale, max_raw_norm_sq)
 
-        RSS = float(np.sum(X * X))
+        RSS = float(_sum_sq_f64(X))
 
         def _update_A_robust(
             X_all: np.ndarray, Z_curr: np.ndarray, A_curr: np.ndarray, W_curr: np.ndarray
@@ -452,8 +465,10 @@ class AA:
                     A=np.ascontiguousarray(A_curr[inactive_mask], dtype=np.float32),
                     **self.optim_kwargs,
                 )
-            r_old_sq = np.sum(np.square(X_all - _matmul_fork_safe(A_curr, Z_curr)), axis=1)
-            r_new_sq = np.sum(np.square(X_all - _matmul_fork_safe(A_next, Z_curr)), axis=1)
+            diff_old64 = X_all.astype(np.float64) - _matmul_fork_safe(A_curr, Z_curr).astype(np.float64)
+            diff_new64 = X_all.astype(np.float64) - _matmul_fork_safe(A_next, Z_curr).astype(np.float64)
+            r_old_sq = np.einsum("ij,ij->i", diff_old64, diff_old64)
+            r_new_sq = np.einsum("ij,ij->i", diff_new64, diff_new64)
             return np.ascontiguousarray(np.where((r_new_sq <= r_old_sq)[:, None], A_next, A_curr), dtype=np.float32)
 
         convergence_flag = False
@@ -461,14 +476,14 @@ class AA:
         last_iter: int | None = None
         if self.weight and self.max_iter > 0:
             A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W)
-            R_curr = X - _matmul_fork_safe(A, Z)
+            R_curr = X.astype(np.float64) - _matmul_fork_safe(A, Z).astype(np.float64)
             robust_step_rel_deltas = np.zeros(self.max_iter, dtype=np.float64)
 
         for n_iter in range(self.max_iter):
             n_steps_run = n_iter + 1
             last_iter = n_iter
             if self.weight:
-                r_prev = np.sqrt(np.sum(np.square(R_curr), axis=1))
+                r_prev = np.sqrt(np.einsum("ij,ij->i", R_curr, R_curr))
                 s_iter = _estimate_residual_scale(r_prev)
                 W_iter_arr, loss_before = compute_weights(R_curr, return_loss=True, scale=s_iter)
                 W_iter = np.asarray(W_iter_arr, dtype=np.float32)
@@ -511,7 +526,7 @@ class AA:
                     alpha_new = None
                     Z_cand = np.ascontiguousarray(_matmul_fork_safe(B_cand_new, X_cand), dtype=np.float32)
                 A_cand = _update_A_robust(X_all=X, Z_curr=Z_cand, A_curr=A, W_curr=W_iter)
-                R_cand = X - _matmul_fork_safe(A_cand, Z_cand)
+                R_cand = X.astype(np.float64) - _matmul_fork_safe(A_cand, Z_cand).astype(np.float64)
                 _, loss_after = compute_weights(R_cand, return_loss=True, scale=s_iter)
                 if support_evicted or (loss_after <= loss_before + 1e-6 * max(loss_before, 1.0)):
                     A = A_cand
@@ -525,7 +540,7 @@ class AA:
                     robust_step_rel_deltas[n_iter] = min(rel_step, 0.0) if not support_evicted else -abs(rel_step)
                 else:
                     A = _update_A_robust(X_all=X, Z_curr=Z, A_curr=A, W_curr=W_iter)
-                    R_curr = X - _matmul_fork_safe(A, Z)
+                    R_curr = X.astype(np.float64) - _matmul_fork_safe(A, Z).astype(np.float64)
                     _, loss_a_only = compute_weights(R_curr, return_loss=True, scale=s_iter)
                     robust_step_rel_deltas[n_iter] = min((loss_a_only - loss_before) / max(loss_before, 1.0), 0.0)
                 W_post, post_loss = compute_weights(R_curr, return_loss=True)

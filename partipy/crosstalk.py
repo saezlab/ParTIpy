@@ -40,6 +40,8 @@ def get_specific_genes_per_archetype(archetype_expression, min_score=0.05, max_s
     in the current archetype and its expression in all other archetypes. Higher positive values
     indicate genes that are more specifically expressed in that archetype.
     """
+    if archetype_expression.shape[0] < 2:
+        raise ValueError("`archetype_expression` must contain at least 2 archetypes (rows >= 2).")
     expr_df = archetype_expression.T
     archetype_dict = {}
     for col in expr_df.columns:
@@ -115,8 +117,8 @@ def get_archetype_crosstalk(archetype_genes: dict, lr_resource):
     for sender_arch in archetype_genes.keys():
         interactions_dict[sender_arch] = {}
         for receiver_arch in archetype_genes.keys():
-            sender_genes = archetype_genes[sender_arch]
-            receiver_genes = archetype_genes[receiver_arch]
+            sender_genes = archetype_genes[sender_arch].drop_duplicates(subset=["gene"], keep="first")
+            receiver_genes = archetype_genes[receiver_arch].drop_duplicates(subset=["gene"], keep="first")
 
             lr_df = lr_resource.copy()
             lr_df = lr_df.loc[

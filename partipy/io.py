@@ -34,6 +34,8 @@ def _decode_config_key(key: object) -> ArchetypeConfig | None:
     payload = key[len(_CONFIG_PREFIX) :]
     try:
         data = json.loads(payload)
+        if not isinstance(data, dict):
+            raise ValueError("Decoded ArchetypeConfig payload must be a JSON object.")
         optim_kwargs = data.get("optim_kwargs")
         if isinstance(optim_kwargs, (list, tuple)):
             data["optim_kwargs"] = dict(optim_kwargs)
@@ -124,8 +126,9 @@ def write_h5ad(
     **kwargs,
 ) -> None:
     """Write an AnnData object to disk after temporarily serializing cached config keys."""
-    with _temporarily_serialized(adata, uns_keys=uns_keys):
-        adata.write_h5ad(filename, **kwargs)
+    target = adata.copy() if adata.is_view else adata
+    with _temporarily_serialized(target, uns_keys=uns_keys):
+        target.write_h5ad(filename, **kwargs)
 
 
 def read_h5ad(

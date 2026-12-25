@@ -1,14 +1,9 @@
 import numpy as np
-from scipy.linalg import LinAlgError, cho_factor, cho_solve, pinvh
+from scipy.linalg import pinvh
 
 
 def _invert_SPD_mtx(mtx: np.ndarray) -> np.ndarray:
-    try:
-        c, lower = cho_factor(mtx)
-        identity = np.eye(mtx.shape[0], dtype=mtx.dtype)
-        return cho_solve((c, lower), identity)
-    except LinAlgError:
-        return pinvh(mtx)
+    return np.asarray(pinvh(np.asarray(mtx, dtype=np.float64)), dtype=mtx.dtype)
 
 
 def _compute_covariance_efficiency(X: np.ndarray, X_tilde: np.ndarray) -> float:
@@ -17,11 +12,7 @@ def _compute_covariance_efficiency(X: np.ndarray, X_tilde: np.ndarray) -> float:
     X_tilde_cov = np.atleast_2d(np.cov(X_tilde, rowvar=False, bias=True)).astype(np.float64)
     assert X_cov.shape == (n_features, n_features)
     assert X_tilde_cov.shape == (n_features, n_features)
-    try:
-        c, lower = cho_factor(X_cov)
-        effic = float(np.trace(cho_solve((c, lower), X_tilde_cov)))
-    except LinAlgError:
-        effic = float(np.trace(X_tilde_cov @ pinvh(X_cov)))
+    effic = float(np.trace(X_tilde_cov @ pinvh(X_cov)))
     return max(effic, float(np.finfo(np.float64).eps))
 
 

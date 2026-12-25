@@ -79,7 +79,10 @@ def compute_bisquare_weights(
         Weight vector of shape (n_samples,) with values in [0, 1], and optionally
         the scalar M-estimator loss when ``return_loss=True``.
     """
-    l2_norm = np.sqrt(np.sum(np.square(R), axis=1))
+    R_arr = np.asarray(R)
+    out_dtype = np.float32 if R_arr.dtype == np.float32 else np.float64
+    R64 = np.asarray(R_arr, dtype=np.float64)
+    l2_norm = np.sqrt(np.sum(np.square(R64), axis=1))
     s = (
         _estimate_residual_scale(l2_norm, epsilon=epsilon)
         if scale is None
@@ -87,15 +90,16 @@ def compute_bisquare_weights(
     )
     c = 6.0 * s
     scaled = l2_norm / c
-    W = np.zeros_like(l2_norm)
+    W64 = np.zeros_like(l2_norm)
     inlier_mask = scaled < 1.0
     one_minus_u = 1.0 - np.square(scaled[inlier_mask])
-    W[inlier_mask] = np.square(one_minus_u)
+    W64[inlier_mask] = np.square(one_minus_u)
+    W = W64.astype(out_dtype, copy=False)
     if not return_loss:
         return W
     c_sq_third = (c * c) / 3.0
     loss_vec = np.full(l2_norm.shape, c_sq_third, dtype=np.float64)
-    loss_vec[inlier_mask] = c_sq_third * (1.0 - np.power(one_minus_u.astype(np.float64), 3))
+    loss_vec[inlier_mask] = c_sq_third * (1.0 - np.power(one_minus_u, 3))
     return W, float(np.sum(loss_vec))
 
 
@@ -162,7 +166,10 @@ def compute_huber_weights(
         Weight vector of shape (n_samples,) with values in (0, 1], and optionally
         the scalar M-estimator loss when ``return_loss=True``.
     """
-    l2_norm = np.sqrt(np.sum(np.square(R), axis=1))
+    R_arr = np.asarray(R)
+    out_dtype = np.float32 if R_arr.dtype == np.float32 else np.float64
+    R64 = np.asarray(R_arr, dtype=np.float64)
+    l2_norm = np.sqrt(np.sum(np.square(R64), axis=1))
     s = (
         _estimate_residual_scale(l2_norm, epsilon=epsilon)
         if scale is None
@@ -170,11 +177,11 @@ def compute_huber_weights(
     )
     sigma_hat = s / 0.6745
     delta = 1.345 * sigma_hat
-    W = np.ones_like(l2_norm)
+    W64 = np.ones_like(l2_norm)
     outlier_mask = l2_norm > delta
-    W[outlier_mask] = delta / l2_norm[outlier_mask]
+    W64[outlier_mask] = delta / l2_norm[outlier_mask]
+    W = W64.astype(out_dtype, copy=False)
     if not return_loss:
         return W
-    r64 = l2_norm.astype(np.float64)
-    loss_vec = np.where(outlier_mask, 2.0 * delta * r64 - delta * delta, r64 * r64)
+    loss_vec = np.where(outlier_mask, 2.0 * delta * l2_norm - delta * delta, l2_norm * l2_norm)
     return W, float(np.sum(loss_vec))

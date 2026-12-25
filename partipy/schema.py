@@ -114,7 +114,7 @@ class ArchetypeConfig(BaseModel):
     n_dimensions: tuple[int, ...]  # NOTE: n_dimensions is actually list[int] but we need to use immutable tuple instead
 
     # core optimization knobs
-    n_archetypes: int
+    n_archetypes: int = Field(ge=2)
     init: INIT_ALG_TYPES = DEFAULT_INIT
     optim: OPTIM_ALGS_TYPES = Field(default=cast(OPTIM_ALGS_TYPES, DEFAULT_OPTIM), validate_default=True)
     weight: WEIGHT_ALGS_TYPES = DEFAULT_WEIGHT
@@ -130,7 +130,7 @@ class ArchetypeConfig(BaseModel):
     coreset_size: int | None = Field(default=None, ge=1)
 
     # objective relaxation
-    delta: float = Field(default=0.0, ge=0.0)
+    delta: float = Field(default=0.0, ge=0.0, lt=1.0)
 
     # misc
     seed: int = DEFAULT_SEED
@@ -173,6 +173,16 @@ class ArchetypeConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_coreset_logic(self) -> ArchetypeConfig:
+        if len(self.n_dimensions) == 0:
+            raise ValueError("`n_dimensions` must contain at least one dimension index.")
+        if min(self.n_dimensions) < 0:
+            raise ValueError("`n_dimensions` indices must be non-negative.")
+        if len(set(self.n_dimensions)) != len(self.n_dimensions):
+            raise ValueError("`n_dimensions` must not contain duplicate dimension indices.")
+        if self.coreset_algorithm is not None and self.weight is not None:
+            raise ValueError("Using coresets and robust vertex weights simultaneously is not supported.")
+        if self.coreset_size is not None and self.coreset_size < self.n_archetypes:
+            raise ValueError(f"coreset_size ({self.coreset_size}) must be >= n_archetypes ({self.n_archetypes}).")
         # Exclusivity: at most one of fraction/size
         if self.coreset_fraction is not None and self.coreset_size is not None:
             raise ValueError("Set either `coreset_fraction` or `coreset_size` (not both).")

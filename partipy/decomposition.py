@@ -115,8 +115,9 @@ def compute_shuffled_pca(
     if mask_var:
         if mask_var not in adata.var.columns.to_list():
             raise ValueError(f"mask_var '{mask_var}' not found in adata.var columns.")
-        if not adata.var[mask_var].dtype == bool:
-            raise ValueError(f"mask_var '{mask_var}' must be a boolean array.")
+        mask_col = adata.var[mask_var]
+        if not pd.api.types.is_bool_dtype(mask_col) or bool(np.asarray(pd.isna(mask_col), dtype=bool).any()):
+            raise ValueError(f"mask_var '{mask_var}' must be a boolean array without missing values.")
     if n_components < 1:
         raise ValueError("n_components must be at least 1.")
     if n_shuffle < 2:
@@ -126,12 +127,14 @@ def compute_shuffled_pca(
         raise ValueError(
             f"n_components ({n_components}) cannot be larger than the number of features ({adata.shape[1]})."
         )
-    mask_arr = adata.var[mask_var].to_numpy(dtype=bool) if mask_var else np.ones(adata.shape[1], dtype=bool)
+    mask_arr = np.asarray(adata.var[mask_var], dtype=bool) if mask_var else np.ones(adata.shape[1], dtype=bool)
     X_raw: Any = adata[:, mask_arr].X if layer_key is None else adata[:, mask_arr].layers[layer_key]
     if X_raw is None:
         raise ValueError("Selected expression matrix in AnnData is None.")
     X: Any = X_raw.copy()
     n_samples, n_features = X.shape
+    if n_samples < 2:
+        raise ValueError(f"compute_shuffled_pca requires at least 2 samples (got n_samples={n_samples}).")
     if n_components > min(n_samples, n_features):
         raise ValueError(
             f"n_components ({n_components}) cannot exceed min(n_samples, n_features) = {min(n_samples, n_features)} "

@@ -15,7 +15,7 @@ from mizani.palettes import hue_pal
 from scipy.spatial import ConvexHull, QhullError
 from scipy.stats import chi2
 
-from ._cache import _warn_if_tables_are_outdated
+from ._cache import _extract_obsm_array, _warn_if_tables_are_outdated
 from ._docs import docs
 from .paretoti import (
     _ensure_bootstrap_dict,
@@ -93,15 +93,22 @@ def _compute_contour_df_2D(bootstrap_df: pd.DataFrame, col_1: str, col_2: str, c
     theta = np.linspace(0, 2 * np.pi, n_points)
     contour_df_list = []
     for arch_idx in bootstrap_df["archetype"].unique():
-        arch_df = bootstrap_df.loc[bootstrap_df["archetype"] == arch_idx, :].copy()
+        arch_df = bootstrap_df.loc[bootstrap_df["archetype"] == arch_idx, :]
+        if "reference" in arch_df.columns:
+            rep_df = arch_df.loc[~arch_df["reference"].astype(bool), :]
+            if len(rep_df) >= 1:
+                arch_df = rep_df
 
-        arch_mtx = arch_df[[col_1, col_2]].values
-
+        arch_mtx = np.asarray(arch_df[[col_1, col_2]].to_numpy(), dtype=np.float64)
         arch_mean = arch_mtx.mean(axis=0)
-        arch_cov = np.cov(arch_mtx, rowvar=False, bias=True)
+        if arch_mtx.shape[0] < 2:
+            arch_cov = np.zeros((2, 2), dtype=np.float64)
+        else:
+            arch_cov = np.atleast_2d(np.cov(arch_mtx, rowvar=False, bias=True)).astype(np.float64)
 
-        # Eigendecomposition of covariance matrix
+        # Eigendecomposition of covariance matrix (clamp negative numerical roundoff on rank-deficient draws)
         eigenvals, eigenvecs = np.linalg.eigh(arch_cov)
+        eigenvals = np.maximum(eigenvals, 0.0)
         angle = np.degrees(np.arctan2(eigenvecs[1, 0], eigenvecs[0, 0]))
 
         # Semi-axes lengths scaled by chi-square value
@@ -156,14 +163,22 @@ def _compute_contour_df_3D(
     contour_df_list = []
 
     for arch_idx in bootstrap_df["archetype"].unique():
-        arch_df = bootstrap_df.loc[bootstrap_df["archetype"] == arch_idx, :].copy()
-        arch_mtx = arch_df[[col_1, col_2, col_3]].values
+        arch_df = bootstrap_df.loc[bootstrap_df["archetype"] == arch_idx, :]
+        if "reference" in arch_df.columns:
+            rep_df = arch_df.loc[~arch_df["reference"].astype(bool), :]
+            if len(rep_df) >= 1:
+                arch_df = rep_df
+        arch_mtx = np.asarray(arch_df[[col_1, col_2, col_3]].to_numpy(), dtype=np.float64)
 
         arch_mean = arch_mtx.mean(axis=0)
-        arch_cov = np.cov(arch_mtx, rowvar=False, bias=True)
+        if arch_mtx.shape[0] < 2:
+            arch_cov = np.zeros((3, 3), dtype=np.float64)
+        else:
+            arch_cov = np.atleast_2d(np.cov(arch_mtx, rowvar=False, bias=True)).astype(np.float64)
 
-        # Eigendecomposition of covariance matrix
+        # Eigendecomposition of covariance matrix (clamp negative numerical roundoff on rank-deficient draws)
         eigenvals, eigenvecs = np.linalg.eigh(arch_cov)
+        eigenvals = np.maximum(eigenvals, 0.0)
 
         # Scale by chi-square value and eigenvalues
         scaling_matrix = eigenvecs @ np.diag(np.sqrt(chi2_val * eigenvals))
@@ -225,38 +240,44 @@ def plot_var_explained(
 
     filters = dict(result_filters or {})
     plot_df = summarize_aa_metrics(adata, **filters)
-    if ymin:
-        assert (ymin >= 0.0) and (ymin < 1.0)
-    if ymax:
-        assert (ymax > 0.0) and (ymax <= 1.0)
-    if ymin and ymax:
-        assert ymax > ymin
+    if ymin is not None:
+        if not (0.0 <= ymin < 1.0):
+            raise ValueError(f"`ymin` must be in [0.0, 1.0), got {ymin}.")
+    if ymax is not None:
+        if not (0.0 < ymax <= 1.0):
+            raise ValueError(f"`ymax` must be in (0.0, 1.0], got {ymax}.")
+    if ymin is not None and ymax is not None:
+        if ymax <= ymin:
+            raise ValueError(f"`ymax` ({ymax}) must be strictly greater than `ymin` ({ymin}).")
 
-    plot_df_summary = plot_df.groupby("k")["varexpl"].mean().reset_index()
+    plot_df_summary = plot_df.groupby("k")["varexpl"].mean().reset_index().sort_values("k", ignore_index=True)
 
-    # Create data for the diagonal line
+    # Create data for the diagonal reference chord between actual curve endpoints (k_min, varexpl(k_min)) and (k_max, varexpl(k_max))
     diag_data = pd.DataFrame(
         {
-            "k": [plot_df_summary["k"].min(), plot_df_summary["k"].max()],
-            "varexpl": [plot_df_summary["varexpl"].min(), plot_df_summary["varexpl"].max()],
+            "k": [plot_df_summary["k"].iloc[0], plot_df_summary["k"].iloc[-1]],
+            "varexpl": [plot_df_summary["varexpl"].iloc[0], plot_df_summary["varexpl"].iloc[-1]],
         }
     )
 
+    p = pn.ggplot()
+    if len(plot_df_summary) >= 2:
+        p += pn.geom_line(data=plot_df_summary, mapping=pn.aes(x="k", y="varexpl"), color="black", linetype="dashed")
+    p += pn.geom_point(data=plot_df, mapping=pn.aes(x="k", y="varexpl"), color="black")
+    if len(plot_df_summary) >= 2:
+        p += pn.geom_line(data=diag_data, mapping=pn.aes(x="k", y="varexpl"), color="gray")
     p = (
-        pn.ggplot()
-        + pn.geom_line(data=plot_df_summary, mapping=pn.aes(x="k", y="varexpl"), color="black", linetype="dashed")
-        + pn.geom_point(data=plot_df, mapping=pn.aes(x="k", y="varexpl"), color="black")
-        + pn.geom_line(data=diag_data, mapping=pn.aes(x="k", y="varexpl"), color="gray")
+        p
         + pn.labs(x="Number of Archetypes (k)", y="Variance Explained")
         + pn.scale_x_continuous(breaks=list(np.arange(plot_df["k"].min(), plot_df["k"].max() + 1)))
         + pn.theme_matplotlib()
         + pn.theme(panel_grid_major=pn.element_line(color="gray", size=0.5, alpha=0.5), figure_size=(6, 3))
     )
-    if ymin and ymax:
+    if ymin is not None and ymax is not None:
         p += pn.ylim((ymin, ymax))
-    elif ymin:
+    elif ymin is not None:
         p += pn.ylim((ymin, None))
-    elif ymax:
+    elif ymax is not None:
         p += pn.ylim((None, ymax))
     return p
 
@@ -289,11 +310,13 @@ def plot_IC(adata: anndata.AnnData, result_filters: Mapping[str, Any] | None = N
 
     filters = dict(result_filters or {})
     plot_df = summarize_aa_metrics(adata, **filters)
-    plot_df_summary = plot_df.groupby("k")["IC"].mean().reset_index()
+    plot_df_summary = plot_df.groupby("k")["IC"].mean().reset_index().sort_values("k", ignore_index=True)
 
+    p = pn.ggplot()
+    if len(plot_df_summary) >= 2:
+        p += pn.geom_line(data=plot_df_summary, mapping=pn.aes(x="k", y="IC"), color="black", linetype="dashed")
     p = (
-        pn.ggplot()
-        + pn.geom_line(data=plot_df_summary, mapping=pn.aes(x="k", y="IC"), color="black", linetype="dashed")
+        p
         + pn.geom_point(data=plot_df, mapping=pn.aes(x="k", y="IC"), color="black")
         + pn.labs(x="Number of Archetypes (k)", y="Information Criteria")
         + pn.scale_x_continuous(breaks=list(np.arange(plot_df["k"].min(), plot_df["k"].max() + 1)))
@@ -654,8 +677,16 @@ def plot_2D(
     pn.ggplot
         2D plot of X and polytope enclosed by Z.
     """
+    X = np.asarray(X)
+    Z = np.asarray(Z)
+    if X.ndim != 2 or Z.ndim != 2:
+        raise ValueError("Both X and Z must be 2D arrays.")
     if X.shape[1] < 2 or Z.shape[1] < 2:
         raise ValueError("Both X and Z must have at least 2 columns (PCs).")
+    if show_two_panels and X.shape[1] > 2 and Z.shape[1] < 3:
+        raise ValueError(
+            f"Z must have at least 3 columns when show_two_panels=True and X has more than 2 columns (got {Z.shape[1]})."
+        )
     if color_vec is not None:
         if len(color_vec) != len(X):
             raise ValueError("color_vec must have the same length as X.")
@@ -798,11 +829,16 @@ def plot_bootstrap_variance(
     full_df = pd.concat(df_list, axis=0, ignore_index=True)
     full_df = full_df.dropna(subset=["variance_per_archetype"])  # defensive
 
-    df_summary = full_df.groupby("n_archetypes")["variance_per_archetype"].agg(summary_method).reset_index()
+    df_summary = (
+        full_df.groupby("n_archetypes")["variance_per_archetype"]
+        .agg(summary_method)
+        .reset_index()
+        .sort_values("n_archetypes", ignore_index=True)
+    )
 
-    p = (
-        pn.ggplot()
-        + pn.geom_line(
+    p = pn.ggplot()
+    if len(df_summary) >= 2:
+        p += pn.geom_line(
             data=df_summary,
             mapping=pn.aes(x="n_archetypes", y="variance_per_archetype"),
             linetype="dotted",
@@ -810,6 +846,8 @@ def plot_bootstrap_variance(
             alpha=0.5,
             color="grey",
         )
+    p = (
+        p
         + pn.geom_point(
             data=full_df,
             mapping=pn.aes(x="n_archetypes", y="variance_per_archetype"),
@@ -913,7 +951,7 @@ def plot_archetypes_2D(
             confidence_level=contours_confidence_level,
         )
 
-    obsm_2d: np.ndarray = np.asarray(adata.obsm[obsm_key])
+    obsm_2d: np.ndarray = _extract_obsm_array(adata, obsm_key)
     data_df = pd.DataFrame(
         {
             f"{obsm_key}_{plot_dims[0]}": obsm_2d[:, plot_dims[0]],
@@ -1117,7 +1155,7 @@ def plot_archetypes_3D(
             confidence_level=contours_confidence_level,
         )
 
-    X: np.ndarray = np.asarray(adata.obsm[obsm_key])
+    X: np.ndarray = _extract_obsm_array(adata, obsm_key)
     data_df = pd.DataFrame({f"{obsm_key}_{dim}": X[:, dim] for dim in plot_dims})
     if color is not None:
         color_vec = sc.get.obs_df(adata, keys=[color])[color].values
@@ -1457,12 +1495,21 @@ def barplot_enrichment_comparison(specific_processes_arch: pd.DataFrame):
 
     # Subset the DataFrame to include only the archetype score columns (excluding act_* and pval_* metadata)
     process_order = specific_processes_arch.sort_values("specificity", ascending=False)["Process"].tolist()
-    arch_columns = [
+    col_set = set(specific_processes_arch.columns)
+    paired_archs = [
         col
         for col in specific_processes_arch.columns
-        if col not in {"Process", "specificity"}
-        and not (isinstance(col, str) and (col.startswith("act_") or col.startswith("pval_")))
+        if col not in {"Process", "specificity"} and (f"act_{col}" in col_set or f"pval_{col}" in col_set)
     ]
+    if paired_archs:
+        arch_columns = paired_archs
+    else:
+        arch_columns = [
+            col
+            for col in specific_processes_arch.columns
+            if col not in {"Process", "specificity"}
+            and not (isinstance(col, str) and (col.startswith("act_") or col.startswith("pval_")))
+        ]
     if not arch_columns:
         raise ValueError("`specific_processes_arch` must contain at least one archetype score column.")
 
@@ -1477,11 +1524,16 @@ def barplot_enrichment_comparison(specific_processes_arch: pd.DataFrame):
     plot_df["Process"] = pd.Categorical(plot_df["Process"].tolist(), categories=process_order, ordered=True)
     plot_df["Enrichment"] = pd.to_numeric(plot_df["Enrichment"], errors="raise")
 
+    fill_scale = (
+        pn.scale_fill_brewer(type="qual", palette="Dark2")
+        if len(arch_columns) <= 8
+        else pn.scale_fill_manual(values=generate_distinct_colors(len(arch_columns)))
+    )
     plot = (
         pn.ggplot(plot_df, pn.aes(x="Process", y="Enrichment", fill="Archetype"))
         + pn.geom_bar(stat="identity", position=pn.position_dodge())
         + pn.theme_matplotlib()
-        + pn.scale_fill_brewer(type="qual", palette="Dark2")
+        + fill_scale
         + pn.labs(
             x="Process",
             y="Enrichment score",
