@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import anndata
@@ -388,6 +389,14 @@ def test_active_set_python_threads_follow_the_limit_and_keep_results(monkeypatch
     for n_threads in (2, 4):
         np.testing.assert_array_equal(update_A(n_threads), A_serial)
         assert pools == [n_threads] * 3
+    pools.clear()
+    with threadpool_limits(4), _capped_threadpool_limits(1):
+        A_cold_serial = active_set._compute_A_active_set(X, X[:4], A=None)
+    assert pools == []
+    with threadpool_limits(4), _capped_threadpool_limits(4):
+        A_cold_threaded = active_set._compute_A_active_set(X, X[:4], A=None)
+    assert pools == [4]
+    np.testing.assert_array_equal(A_cold_threaded, A_cold_serial)
     update_A(4, n_archetypes=2)
     assert pools == []  # with 2 archetypes, threads only pay off for more cells
 
@@ -466,6 +475,7 @@ needs_numba_and_openblas_threads = pytest.mark.skipif(
 @pytest.mark.github_actions
 @needs_numba_and_openblas_threads
 def test_openblas_uses_one_thread_if_cores_are_scarce(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
     before = _openblas_thread_counts()
 
     def count_openblas_threads(n_cores: int = 2, n_work: int = 2_048, layer: str = "omp") -> set[int]:
@@ -499,6 +509,7 @@ def test_threads_of_a_fit_do_not_block_each_other(monkeypatch: pytest.MonkeyPatc
         seen.append((_openblas_thread_counts("numpy.libs"), _openblas_thread_counts()))
         return compute_B_stats(*args, **kwargs)
 
+    monkeypatch.delenv("SLURM_CPUS_PER_TASK", raising=False)
     monkeypatch.setattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", 2)
     monkeypatch.setattr(_threading, "_probe_numba_layer", lambda: "omp")
     monkeypatch.setattr(arch, "_compute_B_sufficient_stats_f64", spy)
@@ -519,3 +530,63 @@ def test_threads_of_a_fit_do_not_block_each_other(monkeypatch: pytest.MonkeyPatc
             serial = pt.AA(4, optim=optim, max_iter=5).fit(X)
         np.testing.assert_array_equal(model.A, serial.A)
         np.testing.assert_array_equal(model.Z, serial.Z)
+
+
+class FakeOpenBLAS:
+    user_api, internal_api, threading_layer = "blas", "openblas", "pthreads"
+
+    def __init__(self, filepath: str | None) -> None:
+        self.filepath, self.num_threads = filepath, 8
+
+    def get_num_threads(self) -> int:
+        return self.num_threads
+
+    def set_num_threads(self, num_threads: int) -> None:
+        self.num_threads = num_threads
+
+
+@pytest.mark.github_actions
+@pytest.mark.parametrize("cores_from", ["numba", "slurm"])
+@pytest.mark.parametrize(
+    ("n_threads", "n_cores", "numpy_threads", "scipy_threads"),
+    [
+        (1, 1, 1, 1),
+        (2, 2, 1, 1),
+        (2, 3, 1, 2),
+        (2, 4, 2, 2),
+        (3, 4, 1, 1),
+        (3, 5, 1, 3),
+        (3, 6, 1, 3),
+        (3, 7, 3, 3),
+        (4, 6, 1, 1),
+        (4, 7, 1, 4),
+        (4, 9, 1, 4),
+        (4, 10, 4, 4),
+    ],
+)
+def test_openblas_threads_fit_into_the_cores(
+    monkeypatch: pytest.MonkeyPatch,
+    n_threads: int,
+    n_cores: int,
+    numpy_threads: int,
+    scipy_threads: int,
+    cores_from: str,
+) -> None:
+    """Numba and SciPy's OpenBLAS need 2n - 1 cores. NumPy's OpenBLAS is the third library, so it needs 3n - 2."""
+    numpy_lib = FakeOpenBLAS("/site-packages/numpy.libs/libscipy_openblas64_.so")
+    scipy_lib = FakeOpenBLAS("/site-packages/scipy.libs/libscipy_openblas.so")
+    none_path_lib = FakeOpenBLAS(None)
+    controller = SimpleNamespace(lib_controllers=[numpy_lib, scipy_lib, none_path_lib])
+    monkeypatch.setattr(_threading, "ThreadpoolController", lambda: controller)
+    # A SLURM job without a CPU mask sees all cores of its node
+    monkeypatch.setattr(numba.config, "NUMBA_DEFAULT_NUM_THREADS", n_cores if cores_from == "numba" else 64)
+    monkeypatch.setenv("SLURM_CPUS_PER_TASK", str(n_cores) if cores_from == "slurm" else "")
+    with _capped_threadpool_limits(n_threads):
+        _threading._limit_openblas_if_cores_are_scarce(4, library="numpy.libs")  # as at the start of a fit
+        _threading._limit_openblas_if_cores_are_scarce(n_threads)  # as when a solver uses Numba's threads
+        assert (numpy_lib.num_threads, scipy_lib.num_threads, none_path_lib.num_threads) == (
+            numpy_threads,
+            scipy_threads,
+            scipy_threads,
+        )
+    assert (numpy_lib.num_threads, scipy_lib.num_threads, none_path_lib.num_threads) == (8, 8, 8)

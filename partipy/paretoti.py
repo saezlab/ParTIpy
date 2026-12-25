@@ -31,7 +31,6 @@ from .schema import (
     WEIGHT_ALGS,
     WEIGHT_ALGS_TYPES,
     ArchetypeConfig,
-    canonicalize_optim,
     query_configs_by_signature,
     resolve_optim,
 )
@@ -253,6 +252,7 @@ def _normalize_optim_literal(optim_value: str | None, n_features: int) -> OPTIM_
     return resolve_optim(optim_value if optim_value is not None else DEFAULT_OPTIM, n_features=n_features)
 
 
+@docs.dedent
 def compute_selection_metrics(
     adata: anndata.AnnData,
     min_k: int | None = None,
@@ -1457,7 +1457,7 @@ def _ensure_results_dict(adata) -> dict:
     return d
 
 
-def _normalize_query_kv(k: str, v: Any) -> Any:
+def _normalize_query_kv(k: str, v: Any, n_features: int) -> Any:
     # Normalize query values to match ArchetypeConfig’s field types
     if k == "n_dimensions":
         # Accept list[int] in query; stored key uses tuple[int,...]
@@ -1465,7 +1465,7 @@ def _normalize_query_kv(k: str, v: Any) -> Any:
             return tuple(v)
         return v
     if k == "optim":
-        return canonicalize_optim(v)
+        return resolve_optim(v, n_features=n_features)
     if k == "optim_kwargs":
         # Accept dict-like and normalize to subset-dict for matching
         if isinstance(v, Mapping):
@@ -1475,10 +1475,9 @@ def _normalize_query_kv(k: str, v: Any) -> Any:
 
 
 def _matches(config, query: dict[str, Any]) -> bool:
+    n_features = len(config.n_dimensions)
     for k, v in query.items():
-        v = _normalize_query_kv(k, v)
-        if k == "optim":
-            v = resolve_optim(v, n_features=len(config.n_dimensions))
+        v = _normalize_query_kv(k, v, n_features)
         if not hasattr(config, k):
             raise KeyError(f"Unknown field in query: {k!r}")
         cfg_val = getattr(config, k)
