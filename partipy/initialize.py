@@ -96,20 +96,39 @@ def _project_onto_segment_2(X: np.ndarray, z0: np.ndarray, z1: np.ndarray) -> tu
 def _row_sq_residuals_AZ(X: np.ndarray, A: np.ndarray, Z: np.ndarray) -> np.ndarray:
     """Compute per-row ||x_i - a_i^T Z||_2^2 in L1-cached blocks without full N x D temporaries."""
     n_samples, n_features = X.shape
+    k_dim = Z.shape[0]
     out = np.empty(n_samples, dtype=np.float64)
+    if n_features == 1:
+        for i in range(n_samples):
+            az = np.float32(0.0)
+            for k in range(k_dim):
+                az += A[i, k] * Z[k, 0]
+            diff = np.float64(X[i, 0]) - np.float64(az)
+            out[i] = diff * diff
+        return out
     block_size = 512
     for start in range(0, n_samples, block_size):
         end = start + block_size
         if end > n_samples:
             end = n_samples
-        AZ_block = np.dot(A[start:end], Z)
         rows = end - start
-        for i in range(rows):
-            acc = np.float64(0.0)
+        if rows == 1:
+            acc1 = np.float64(0.0)
             for d in range(n_features):
-                diff = np.float64(X[start + i, d]) - np.float64(AZ_block[i, d])
-                acc += diff * diff
-            out[start + i] = acc
+                az_d = np.float32(0.0)
+                for k in range(k_dim):
+                    az_d += A[start, k] * Z[k, d]
+                diff = np.float64(X[start, d]) - np.float64(az_d)
+                acc1 += diff * diff
+            out[start] = acc1
+        else:
+            AZ_block = np.dot(A[start:end], Z)
+            for i in range(rows):
+                acc = np.float64(0.0)
+                for d in range(n_features):
+                    diff = np.float64(X[start + i, d]) - np.float64(AZ_block[i, d])
+                    acc += diff * diff
+                out[start + i] = acc
     return out
 
 

@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 from joblib import Parallel, delayed
 from scipy.optimize import linear_sum_assignment
-from scipy.spatial import ConvexHull
+from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.distance import cdist
 from tqdm import tqdm
 
@@ -17,6 +17,7 @@ from ._cache import (
     _DEPENDENT_RESULTS,
     _belongs_to_fit,
     _describe_data_change,
+    _extract_obsm_array,
     _get_current_fit,
     _get_n_restarts,
     _get_stored,
@@ -86,7 +87,8 @@ def set_obsm(
     if obsm_key not in adata.obsm:
         raise ValueError(f"'{obsm_key}' not found in adata.obsm. Available keys are: {list(adata.obsm.keys())}")
 
-    available_dim = int(np.asarray(adata.obsm[obsm_key]).shape[1])
+    obsm_matrix = _extract_obsm_array(adata, obsm_key)
+    available_dim = int(obsm_matrix.shape[1])
 
     if isinstance(n_dimensions, bool):
         raise TypeError("`n_dimensions` must be an integer or an iterable of integers, not bool.")
@@ -109,6 +111,8 @@ def set_obsm(
             raise ValueError(
                 f"Requested dimension indices {resolved_dimensions} are out of bounds for '{obsm_key}' with {available_dim} columns."
             )
+        if len(set(resolved_dimensions)) != len(resolved_dimensions):
+            raise ValueError("`n_dimensions` must not contain duplicate dimension indices.")
 
     if "AA_config" in adata.uns:
         print('Warning: "AA_config" already exists in adata.uns and will be overwritten.')
@@ -183,12 +187,16 @@ def _validate_aa_config(adata: anndata.AnnData) -> None:
     if obsm_key not in adata.obsm:
         raise ValueError(f"'{obsm_key}' not found in `adata.obsm`. Available keys: {list(adata.obsm.keys())}")
 
-    available_dim = int(np.asarray(adata.obsm[obsm_key]).shape[1])
+    available_dim = int(_extract_obsm_array(adata, obsm_key).shape[1])
     if len(n_dimensions) == 0:
         raise ValueError(f"Configured `n_dimensions` for `adata.obsm['{obsm_key}']` must not be empty.")
     if min(n_dimensions) < 0 or max(n_dimensions) >= available_dim:
         raise ValueError(
             f"Configured dimension indices ({min(n_dimensions)}..{max(n_dimensions)}) are out of bounds for available dimensions ({available_dim}) in `adata.obsm['{obsm_key}']`."
+        )
+    if len(set(n_dimensions)) != len(n_dimensions):
+        raise ValueError(
+            f"Configured `n_dimensions` for `adata.obsm['{obsm_key}']` must not contain duplicate dimension indices."
         )
 
 
@@ -379,7 +387,7 @@ def compute_selection_metrics(
 
     obsm_key = adata.uns["AA_config"]["obsm_key"]
     n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
+    X = _extract_obsm_array(adata, obsm_key, n_dimensions)
 
     init = _normalize_init_literal(init)
     optim = _normalize_optim_literal(optim, n_features=len(n_dimensions))
@@ -515,7 +523,7 @@ def compute_selection_metrics(
 
     result_df = pd.concat(metrics_frames, axis=0, ignore_index=True)
 
-    if return_result:
+    if return_result or not save_to_anndata:
         return result_df
 
     return None
@@ -576,6 +584,7 @@ def summarize_aa_metrics(adata: anndata.AnnData, /, **filters) -> pd.DataFrame:
         adata, dict(matching_items), content="selection metrics", function="compute_selection_metrics"
     )
 
+    matching_items.sort(key=lambda item: item[0].n_archetypes)
     frames: list[pd.DataFrame] = []
     for cfg, df in matching_items:
         if not isinstance(df, pd.DataFrame):
@@ -677,15 +686,16 @@ def compute_bootstrap_variance(
 
     obsm_key = adata.uns["AA_config"]["obsm_key"]
     n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
+    X: np.ndarray = _extract_obsm_array(adata, obsm_key, n_dimensions)
 
     n_samples, n_features = X.shape
     data_hash = _hash_coordinates(X)
+    should_return = return_result or not save_to_anndata
 
     if save_to_anndata and not isinstance(adata.uns.get("AA_bootstrap", {}), dict):
         raise ValueError("`adata.uns['AA_bootstrap']` must be a dictionary if present.")
 
-    if return_result:
+    if should_return:
         df_dict = {}
 
     # Use the provided values or fall back to the defaults
@@ -720,16 +730,16 @@ def compute_bootstrap_variance(
         fit = _get_current_fit(adata, archetype_config, data_hash)
 
         cached_df = None
-        if save_to_anndata and not force_recompute:
+        if not force_recompute:
             candidate = _get_stored(adata, "AA_bootstrap", archetype_config)
             if isinstance(candidate, pd.DataFrame) and not candidate.empty:
-                if "iter" in candidate.columns and candidate["iter"].max() == n_bootstrap:
+                if "iter" in candidate.columns and int(candidate["iter"].max()) >= n_bootstrap:
                     # The results can only be used if their reference is the stored fit, and this fit can be used, too
                     if fit is not None and _belongs_to_fit(candidate, archetype_config, fit):
                         cached_df = candidate
 
         if cached_df is not None:
-            if return_result:
+            if should_return:
                 df_dict[str(n_archetypes)] = cached_df.copy()
             continue
 
@@ -837,10 +847,10 @@ def compute_bootstrap_variance(
         if save_to_anndata:
             _store_result(adata, "AA_bootstrap", archetype_config, bootstrap_df)
 
-        if return_result:
+        if should_return:
             df_dict[str(n_archetypes)] = bootstrap_df.copy()
 
-    if return_result:
+    if should_return:
         return df_dict
 
     return None
@@ -999,6 +1009,8 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray, *, max_hull_dim: int | None =
 
     if n_archetypes < 2:
         raise ValueError("At least 2 archetypes are required (k >= 2).")
+    if n_features < 2:
+        raise ValueError("t-ratio requires at least 2 embedding dimensions (n_dimensions >= 2).")
 
     eff_dim = (n_archetypes - 1) if n_archetypes < (n_features + 1) else n_features
     if max_hull_dim is not None and eff_dim > max_hull_dim:
@@ -1008,18 +1020,26 @@ def _compute_t_ratio(X: np.ndarray, Z: np.ndarray, *, max_hull_dim: int | None =
             "Reduce n_archetypes/n_dimensions or pass max_hull_dim=None to override."
         )
 
-    if n_archetypes < (n_features + 1):
-        proj_X = _project_on_affine_subspace(X_arr, Z_arr)
-        proj_Z = _project_on_affine_subspace(Z_arr, Z_arr)
-        pruned_X = _prune_interior_points_exact(proj_X)
-        convhull_volume = ConvexHull(pruned_X).volume
-        polytope_volume = ConvexHull(proj_Z).volume
-    else:
-        pruned_X = _prune_interior_points_exact(X_arr)
-        convhull_volume = ConvexHull(pruned_X).volume
-        polytope_volume = ConvexHull(Z_arr).volume
+    try:
+        if n_archetypes < (n_features + 1):
+            proj_X = _project_on_affine_subspace(X_arr, Z_arr)
+            proj_Z = _project_on_affine_subspace(Z_arr, Z_arr)
+            pruned_X = _prune_interior_points_exact(proj_X)
+            convhull_volume = ConvexHull(pruned_X).volume
+            polytope_volume = ConvexHull(proj_Z).volume
+        else:
+            pruned_X = _prune_interior_points_exact(X_arr)
+            convhull_volume = ConvexHull(pruned_X).volume
+            polytope_volume = ConvexHull(Z_arr).volume
+    except QhullError as err:
+        raise ValueError(
+            "Unable to compute convex-hull volume for t-ratio because the coordinates or archetypes are "
+            "rank-deficient, collinear, or degenerate."
+        ) from err
 
-    return polytope_volume / convhull_volume
+    if convhull_volume <= 0.0:
+        raise ValueError("Data convex-hull volume is zero; cannot compute t-ratio.")
+    return float(polytope_volume / convhull_volume)
 
 
 def _resolve_aa_result(
@@ -1038,8 +1058,7 @@ def _resolve_aa_result(
     if not isinstance(results, Mapping) or not results:
         raise ValueError("`adata.uns['AA_results']` must be a non-empty mapping keyed by `ArchetypeConfig`.")
 
-    first_key = next(iter(results))
-    if not isinstance(first_key, ArchetypeConfig):
+    if not all(isinstance(key, ArchetypeConfig) for key in results):
         raise TypeError("`adata.uns['AA_results']` must be keyed by `ArchetypeConfig` instances.")
 
     config, payload = _find_aa_result(adata, dict(result_filters or {}))
@@ -1081,7 +1100,8 @@ def compute_t_ratio(
         The computed t-ratio when `return_result` is True or `save_to_anndata` is False. Otherwise, None.
     """
     # input validation
-    _validate_aa_config(adata=adata)
+    if "AA_config" in adata.uns:
+        _validate_aa_config(adata=adata)
 
     # The t-ratio compares the archetypes with the convex hull of the cells, so both must belong to the same cells
     config, payload = _resolve_aa_result(adata, result_filters=result_filters, allow_other_cells=False)
@@ -1090,7 +1110,7 @@ def compute_t_ratio(
     n_dimensions = list(config.n_dimensions)
     if obsm_key not in adata.obsm:
         raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
-    X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
+    X: np.ndarray = _extract_obsm_array(adata, obsm_key, n_dimensions)
 
     Z = payload["Z"]
     if Z.shape[0] <= 2:
@@ -1156,7 +1176,8 @@ def t_ratio_significance(
         Dictionary with `"t_ratio_p_value"` and `"rss_p_value"`.
     """
     # input validation
-    _validate_aa_config(adata=adata)
+    if "AA_config" in adata.uns:
+        _validate_aa_config(adata=adata)
     if isinstance(n_iter, bool) or not isinstance(n_iter, int | np.integer) or int(n_iter) < 1:
         raise ValueError("`n_iter` must be at least 1.")
     n_iter = int(n_iter)
@@ -1180,7 +1201,7 @@ def t_ratio_significance(
     n_dimensions = list(config.n_dimensions)
     if obsm_key not in adata.obsm:
         raise ValueError(f"Resolved AA embedding '{obsm_key}' is not present in `adata.obsm`.")
-    X: np.ndarray = np.asarray(adata.obsm[obsm_key])[:, n_dimensions]
+    X: np.ndarray = _extract_obsm_array(adata, obsm_key, n_dimensions)
 
     stored_restarts = _get_n_restarts(payload, adata, config)
     eff_restarts = stored_restarts if n_restarts is None else int(n_restarts)
@@ -1241,7 +1262,7 @@ def t_ratio_significance(
         obs_seeds = np.random.default_rng(config.seed).choice(a=int(1e9), size=eff_restarts, replace=False)
         obs_thread_cap = 2 if X.size < 200_000 else 4
         with _capped_threadpool_limits(obs_thread_cap):
-            Z_obs, rss = _fit_best_restarts(np.asarray(X, dtype=np.float32), obs_seeds)
+            Z_obs, rss = _fit_best_restarts(X, obs_seeds)
             t_ratio = _compute_t_ratio(X, Z_obs, max_hull_dim=max_hull_dim)
 
     rng_master = np.random.default_rng(seed)
@@ -1255,7 +1276,7 @@ def t_ratio_significance(
                 X_perm[:, col_idx] = X[:, col_idx]
                 rng_inner.shuffle(X_perm[:, col_idx])
             perm_seeds = rng_inner.choice(a=int(1e9), size=eff_restarts, replace=False)
-            Z_perm, rss_perm_val = _fit_best_restarts(np.asarray(X_perm, dtype=np.float32), perm_seeds)
+            Z_perm, rss_perm_val = _fit_best_restarts(X_perm, perm_seeds)
             t_ratio_perm = _compute_t_ratio(X_perm, Z_perm, max_hull_dim=max_hull_dim)
             return t_ratio_perm, rss_perm_val
 
@@ -1418,7 +1439,7 @@ def compute_archetypes(
     # Extract the data matrix used to fit the archetypes
     obsm_key = adata.uns["AA_config"]["obsm_key"]
     n_dimensions = adata.uns["AA_config"]["n_dimensions"]
-    X = np.asarray(adata.obsm[obsm_key], dtype=np.float32)[:, n_dimensions]
+    X = _extract_obsm_array(adata, obsm_key, n_dimensions)
 
     # Use the provided values or fall back to the defaults
     init = _normalize_init_literal(init)
@@ -1563,8 +1584,7 @@ def _ensure_results_dict(adata) -> dict:
         raise KeyError("No AA_results found in `adata.uns`.") from kerr
     if not isinstance(d, dict) or len(d) == 0:
         raise ValueError("`adata.uns['AA_results']` is empty or not a dict.")
-    first_key = next(iter(d))
-    if not isinstance(first_key, ArchetypeConfig):
+    if not all(isinstance(key, ArchetypeConfig) for key in d):
         raise TypeError("`adata.uns['AA_results']` must be keyed by `ArchetypeConfig` instances.")
     return d
 
@@ -1665,11 +1685,12 @@ def get_aa_result(adata, /, *, return_config: bool = False, **filters):
 def delete_aa_result(adata: anndata.AnnData, /, **filters) -> dict[str, Any]:
     """
     Fuzzy-delete: same matching rules as get_aa_result.
-    Deletes the uniquely identified entry from adata.uns['AA_results'] and returns its payload.
+    Deletes the uniquely identified entry from adata.uns['AA_results'] (along with dependent stores) and returns its payload.
     """
     cfg, payload = _find_aa_result(adata, filters)
     # Not `results.pop(cfg)`, which would also delete it from the parent of a view
     adata.uns["AA_results"] = {key: result for key, result in adata.uns["AA_results"].items() if key != cfg}
+    _remove_results(adata, _DEPENDENT_RESULTS, cfg)
     return payload
 
 

@@ -24,10 +24,8 @@ def _make_simplex_adata(n_cells: int = 120, n_dims: int = 3, seed: int = 0) -> a
         corners = np.hstack([corners, pad])
     weights = rng.dirichlet([0.6, 0.6, 0.6], size=n_cells).astype(np.float32)
     X = (weights @ corners + rng.normal(scale=0.15, size=(n_cells, n_dims))).astype(np.float32)
-    adata = ad.AnnData(
-        X=np.abs(rng.normal(size=(n_cells, 6))).astype(np.float32),
-        obsm={"X_pca": X},
-    )
+    adata = ad.AnnData(X=np.abs(rng.normal(size=(n_cells, 6))).astype(np.float32))
+    adata.obsm["X_pca"] = X
     pt.set_obsm(adata, "X_pca", n_dims)
     return adata
 
@@ -207,13 +205,16 @@ def test_compute_shuffled_pca_allows_duplicate_var_names(is_sparse: bool) -> Non
 @pytest.mark.parametrize(("n_dims", "n_arch"), [(4, 3), (2, 3)])
 def test_compute_t_ratio_accepts_integer_coordinates(n_dims: int, n_arch: int) -> None:
     adata_float = _make_simplex_adata(n_cells=100, n_dims=n_dims, seed=9)
-    X_int = np.round(adata_float.obsm["X_pca"] * 100.0).astype(np.int64)
+    X_int = np.round(np.asarray(adata_float.obsm["X_pca"]) * 100.0).astype(np.int64)
+    expr_copy = np.asarray(adata_float.X).copy()
 
-    adata_int = ad.AnnData(X=adata_float.X.copy(), obsm={"X_pca": X_int})
+    adata_int = ad.AnnData(X=expr_copy.copy())
+    adata_int.obsm["X_pca"] = X_int
     pt.set_obsm(adata_int, "X_pca", n_dims)
     pt.compute_archetypes(adata_int, n_archetypes=n_arch, n_restarts=1, n_jobs=1, seed=3)
 
-    adata_f64 = ad.AnnData(X=adata_float.X.copy(), obsm={"X_pca": X_int.astype(np.float64)})
+    adata_f64 = ad.AnnData(X=expr_copy.copy())
+    adata_f64.obsm["X_pca"] = X_int.astype(np.float64)
     pt.set_obsm(adata_f64, "X_pca", n_dims)
     pt.compute_archetypes(adata_f64, n_archetypes=n_arch, n_restarts=1, n_jobs=1, seed=3)
 

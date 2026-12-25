@@ -4,7 +4,7 @@ import copy
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anndata
 import numpy as np
@@ -144,10 +144,10 @@ def test_each_condition_gets_its_own_results_after_a_fit_on_all_cells() -> None:
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_unchanged_data_reuse_stored_results_without_a_warning(
-    dtype: str, no_new_fits: Callable[[], None], tmp_path: Path
+    dtype: Literal["float32", "float64"], no_new_fits: Callable[[], None], tmp_path: Path
 ) -> None:
     adata = _make_adata()
-    X = adata.obsm["X_pca"].astype(np.float64) / 3  # not exactly representable as float32
+    X = np.asarray(adata.obsm["X_pca"], dtype=np.float64) / 3  # not exactly representable as float32
     adata.obsm["X_pca"] = X.astype(dtype)
     metrics = _metrics(adata, [2, 3])
     bootstrap = _bootstrap(adata, [3])

@@ -110,7 +110,7 @@ def _matmul_BX_f32(B: np.ndarray, X: np.ndarray, alpha: np.ndarray | None = None
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _compute_RSS_AZ(X: np.ndarray, A: np.ndarray, Z: np.ndarray) -> np.float32:
+def _compute_RSS_AZ(X: np.ndarray, A: np.ndarray, Z: np.ndarray) -> np.float64:
     """Compute ||X - A @ Z||_F^2 in L1-cached row blocks without allocating N x D temporaries."""
     n_samples = X.shape[0]
     n_features = X.shape[1]
@@ -123,33 +123,43 @@ def _compute_RSS_AZ(X: np.ndarray, A: np.ndarray, Z: np.ndarray) -> np.float32:
                 az += A[i, k] * Z[k, 0]
             diff1 = np.float64(X[i, 0]) - np.float64(az)
             acc1 += diff1 * diff1
-        return np.float32(acc1)
+        return acc1
     block_size = 512
     acc = np.float64(0.0)
     for start in range(0, n_samples, block_size):
         end = start + block_size
         if end > n_samples:
             end = n_samples
-        AZ_block = np.dot(A[start:end], Z)
         rows = end - start
-        for i in range(rows):
+        if rows == 1:
             row_acc = np.float64(0.0)
             for d in range(n_features):
-                diff = np.float64(X[start + i, d]) - np.float64(AZ_block[i, d])
+                az_d = np.float32(0.0)
+                for k in range(k_dim):
+                    az_d += A[start, k] * Z[k, d]
+                diff = np.float64(X[start, d]) - np.float64(az_d)
                 row_acc += diff * diff
             acc += row_acc
-    return np.float32(acc)
+        else:
+            AZ_block = np.dot(A[start:end], Z)
+            for i in range(rows):
+                row_acc = np.float64(0.0)
+                for d in range(n_features):
+                    diff = np.float64(X[start + i, d]) - np.float64(AZ_block[i, d])
+                    row_acc += diff * diff
+                acc += row_acc
+    return acc
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _compute_RSS_ABX(X: np.ndarray, A: np.ndarray, B: np.ndarray, WX: np.ndarray) -> np.float32:
+def _compute_RSS_ABX(X: np.ndarray, A: np.ndarray, B: np.ndarray, WX: np.ndarray) -> np.float64:
     dummy_a = np.empty(1, dtype=np.float32)
     Z = _matmul_BX_f32_jit(B, X, dummy_a, False)
     return _compute_RSS_AZ(WX, A, Z)
 
 
 @jit(nopython=True, cache=True, fastmath=True, nogil=True)  # pragma: no cover
-def _compute_RSS_ABXalpha(X: np.ndarray, A: np.ndarray, B: np.ndarray, WX: np.ndarray, alpha: np.ndarray) -> np.float32:
+def _compute_RSS_ABXalpha(X: np.ndarray, A: np.ndarray, B: np.ndarray, WX: np.ndarray, alpha: np.ndarray) -> np.float64:
     Z = _matmul_BX_f32_jit(B, X, alpha, True)
     return _compute_RSS_AZ(WX, A, Z)
 
@@ -212,17 +222,35 @@ def _center_XZ_stats_with_row_norms_jit(
     for d in range(d_dim):
         z_mean[d] /= k_denom
 
-    ZcT = np.empty((d_dim, k_dim), dtype=np.float64)
+    Zc = np.empty((k_dim, d_dim), dtype=np.float64)
     for k in range(k_dim):
         for d in range(d_dim):
-            ZcT[d, k] = np.float64(Z[k, d]) - z_mean[d]
-    ZZT64 = np.ascontiguousarray(np.dot(ZcT.T, ZcT))
+            Zc[k, d] = np.float64(Z[k, d]) - z_mean[d]
+    ZZT64 = np.ascontiguousarray(np.dot(Zc, Zc.T))
     XZT64 = np.empty((n_rows, k_dim), dtype=np.float64)
     xc_norms_sq = np.empty(n_rows, dtype=np.float64)
 
-    blk = 4096
-    Xc_buf = np.empty((min(blk, max(n_rows, 1)), d_dim), dtype=np.float64)
     norm_sq = np.float64(0.0)
+    if d_dim <= 128:
+        x_row = np.empty(d_dim, dtype=np.float64)
+        for row in range(n_rows):
+            acc = np.float64(0.0)
+            for d in range(d_dim):
+                v = np.float64(X[row, d]) - z_mean[d]
+                x_row[d] = v
+                acc += v * v
+            xc_norms_sq[row] = acc
+            norm_sq += acc
+            for k in range(k_dim):
+                dot_k = np.float64(0.0)
+                for d in range(d_dim):
+                    dot_k += x_row[d] * Zc[k, d]
+                XZT64[row, k] = dot_k
+        return XZT64, ZZT64, norm_sq, xc_norms_sq
+
+    ZcT = np.ascontiguousarray(Zc.T)
+    blk = 4096
+    Xc_buf = np.empty((max(min(blk, max(n_rows, 1)), 2), d_dim), dtype=np.float64)
     for s in range(0, n_rows, blk):
         e = s + blk
         if e > n_rows:
@@ -238,7 +266,12 @@ def _center_XZ_stats_with_row_norms_jit(
                 acc += v * v
             xc_norms_sq[row] = acc
             norm_sq += acc
-        XZT64[s:e] = np.dot(buf, ZcT)
+        if m == 1:
+            for d in range(d_dim):
+                Xc_buf[1, d] = np.float64(0.0)
+            XZT64[s:e] = np.dot(Xc_buf[:2], ZcT)[:1]
+        else:
+            XZT64[s:e] = np.dot(buf, ZcT)
     return XZT64, ZZT64, norm_sq, xc_norms_sq
 
 
@@ -358,7 +391,7 @@ def _eval_rss_from_b_stats(
     raw_rss64 = norm_wx_sq + float(_eval_quad_Z(Z32, b_stats[0], b_stats[1]))
     if raw_rss64 <= 1e-10 * max(norm_wx_sq, 1e-30):
         return float(_compute_RSS_AZ(X=WX, A=A_target, Z=Z32))
-    return float(np.float32(raw_rss64))
+    return float(max(raw_rss64, 0.0))
 
 
 def _bulk_spread_sq(X: np.ndarray, max_rows: int = 2048) -> float:

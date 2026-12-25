@@ -64,7 +64,8 @@ def compute_archetype_weights(
         - If `save_to_anndata` is False, the computed weights are returned as a NumPy array.
     """
     # input validation
-    _validate_aa_config(adata=adata)
+    if "AA_config" in adata.uns:
+        _validate_aa_config(adata=adata)
     _validate_aa_results(adata=adata)
 
     config, payload = _resolve_aa_result(adata, result_filters=result_filters)
@@ -505,16 +506,31 @@ def compute_meta_enrichment(
 
     elif mode == "continuous":
         meta_vals = metadata.to_numpy(dtype=float).reshape(-1, 1)
-        row_sums = weights.sum(axis=1, keepdims=True)
-        row_sums = np.where(row_sums > 0.0, row_sums, 1.0)
-        weights = weights / row_sums  # ensure weights sum to 1 for the archetypes
-
-        # Compute weighted enrichment
-        weighted_meta = np.einsum("ij,jk->ik", weights, meta_vals)
+        valid_mask = ~np.isnan(meta_vals[:, 0])
+        if not bool(np.any(valid_mask)):
+            weighted_meta = np.full((weights.shape[0], 1), np.nan, dtype=float)
+        else:
+            valid_weights = weights[:, valid_mask]
+            valid_meta = meta_vals[valid_mask]
+            row_sums = valid_weights.sum(axis=1, keepdims=True)
+            row_sums = np.where(row_sums > 0.0, row_sums, 1.0)
+            valid_weights = valid_weights / row_sums  # ensure weights sum to 1 for the archetypes
+            weighted_meta = np.einsum("ij,jk->ik", valid_weights, valid_meta)
 
         weighted_meta_df = pd.DataFrame(weighted_meta, columns=[meta_col])
 
     return weighted_meta_df
+
+
+def _validate_enrichment_alpha(alpha: float) -> float:
+    if (
+        isinstance(alpha, bool)
+        or not isinstance(alpha, int | float | np.number)
+        or not np.isfinite(alpha)
+        or not (0.0 < float(alpha) <= 1.0)
+    ):
+        raise ValueError(f"`alpha` must be a finite float in (0, 1], got {alpha!r}.")
+    return float(alpha)
 
 
 def _bh_adjust_nan_safe(pvals: np.ndarray, *, alpha: float) -> np.ndarray:
@@ -588,8 +604,12 @@ def _eval_single_gene_fallback(
 ) -> tuple[float, float, float, float, float, float, float, float, bool]:
     mask0 = bin_id == 0
     x0, x1 = gene_vec[mask0], gene_vec[~mask0]
-    mean0, mean1 = float(np.mean(x0)), float(np.mean(x1))
-    median0, median1 = float(np.median(x0)), float(np.median(x1))
+    x0_valid = x0[~np.isnan(x0)]
+    x1_valid = x1[~np.isnan(x1)]
+    mean0 = float(np.mean(x0_valid)) if x0_valid.size > 0 else np.nan
+    mean1 = float(np.mean(x1_valid)) if x1_valid.size > 0 else np.nan
+    median0 = float(np.median(x0_valid)) if x0_valid.size > 0 else np.nan
+    median1 = float(np.median(x1_valid)) if x1_valid.size > 0 else np.nan
     mean_diff = mean0 - mean1
     median_diff = median0 - median1
 
@@ -598,13 +618,17 @@ def _eval_single_gene_fallback(
         binned_stats = np.empty(n_bins, dtype=float)
         for b in range(n_bins):
             xb = gene_vec[bin_id == b]
-            if xb.size:
-                binned_stats[b] = float(np.mean(xb)) if max_in_bin0_stat == "mean" else float(np.median(xb))
+            xb_valid = xb[~np.isnan(xb)]
+            if xb_valid.size > 0:
+                binned_stats[b] = float(np.mean(xb_valid)) if max_in_bin0_stat == "mean" else float(np.median(xb_valid))
             else:
                 binned_stats[b] = -np.inf
-        max_val = np.nanmax(binned_stats)
-        is_max = binned_stats == max_val
-        max_in_bin0 = bool(is_max[0] and np.sum(is_max) == 1)
+        if bool(np.all(np.isneginf(binned_stats))):
+            max_in_bin0 = False
+        else:
+            max_val = float(np.max(binned_stats))
+            is_max = binned_stats == max_val
+            max_in_bin0 = bool(is_max[0] and np.sum(is_max) == 1)
 
     if test == "ttest":
         with warnings.catch_warnings():
@@ -695,6 +719,8 @@ def compute_quantile_based_gene_enrichment(
 
     if test not in ("ttest", "wilcox"):
         raise ValueError(f"{test} not supported")
+
+    alpha = _validate_enrichment_alpha(alpha)
 
     if p_adjust_scope not in ("global", "per_archetype", "none"):
         raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
@@ -1005,7 +1031,8 @@ def compute_quantile_based_continuous_enrichment(
         ``max_in_bin0``, ``pos_effect``, ``signif``, ``enriched``.
     """
     # input validation
-    _validate_aa_config(adata=adata)
+    if "AA_config" in adata.uns:
+        _validate_aa_config(adata=adata)
     _validate_aa_results(adata=adata)
 
     if n_bins < 2:
@@ -1016,6 +1043,8 @@ def compute_quantile_based_continuous_enrichment(
 
     if max_in_bin0_stat not in ("mean", "median"):
         raise ValueError(f"Unsupported max_in_bin0_stat: {max_in_bin0_stat}")
+
+    alpha = _validate_enrichment_alpha(alpha)
 
     if p_adjust_scope not in ("global", "per_archetype", "none"):
         raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")
@@ -1263,7 +1292,8 @@ def compute_quantile_based_categorical_enrichment(
         ``enriched``, ``max_in_bin0``, ``n_bin0``, ``n_rest``, ``k_bin0``, ``k_rest``.
     """
     # input validation
-    _validate_aa_config(adata=adata)
+    if "AA_config" in adata.uns:
+        _validate_aa_config(adata=adata)
     _validate_aa_results(adata=adata)
 
     if n_bins < 2:
@@ -1277,6 +1307,8 @@ def compute_quantile_based_categorical_enrichment(
 
     if min_category_count < 1:
         raise ValueError("min_category_count must be >= 1.")
+
+    alpha = _validate_enrichment_alpha(alpha)
 
     if p_adjust_scope not in ("global", "per_archetype", "none"):
         raise ValueError(f"Unsupported p_adjust_scope: {p_adjust_scope}")

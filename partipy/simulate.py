@@ -1,8 +1,38 @@
 import numpy as np
+from scipy.optimize import linprog
 from scipy.spatial import ConvexHull, QhullError
 from scipy.spatial.distance import cdist
 
 from ._docs import docs
+
+_EXACT_LP_HULL_MIN_DIM = 9
+
+
+def _find_extreme_vertices_lp(candidates: np.ndarray) -> np.ndarray:
+    """Identify exact extreme vertices of conv(candidates) in polynomial time via supporting directions + HiGHS LP."""
+    unique_cands, unique_idx = np.unique(candidates, axis=0, return_index=True)
+    unique_cands = candidates[np.sort(unique_idx)]
+    m_pts = unique_cands.shape[0]
+    if m_pts <= 1:
+        return unique_cands
+
+    centered = unique_cands - unique_cands.mean(axis=0, keepdims=True)
+    scores = centered @ unique_cands.T
+    diag = np.diag(scores).copy()
+    np.fill_diagonal(scores, -np.inf)
+    is_vertex = diag > (np.max(scores, axis=1) + 1e-12)
+
+    c_zero = np.zeros(m_pts - 1, dtype=np.float64)
+    ones_row = np.ones((1, m_pts - 1), dtype=np.float64)
+    for idx in np.where(~is_vertex)[0]:
+        other = np.delete(unique_cands, idx, axis=0)
+        A_eq = np.vstack([other.T, ones_row])
+        b_eq = np.append(unique_cands[idx], 1.0)
+        res = linprog(c_zero, A_eq=A_eq, b_eq=b_eq, bounds=(0.0, None), method="highs")
+        if not res.success:
+            is_vertex[idx] = True
+
+    return unique_cands[is_vertex]
 
 
 def _generate_extreme_archetypes(n_archetypes, n_dimensions, rng, distribution="normal", max_attempts=100):
@@ -29,6 +59,13 @@ def _generate_extreme_archetypes(n_archetypes, n_dimensions, rng, distribution="
     np.ndarray
         Array of shape (n_archetypes, n_dimensions) containing the archetypes.
     """
+    if n_archetypes < 2:
+        raise ValueError(f"`n_archetypes` must be at least 2, got {n_archetypes}.")
+    if n_dimensions < 1:
+        raise ValueError(f"`n_dimensions` must be at least 1, got {n_dimensions}.")
+    if n_dimensions == 1 and n_archetypes > 2:
+        raise ValueError("Cannot generate more than 2 extreme archetypes when `n_dimensions == 1`.")
+
     # Determine minimum number of points needed based on dimensions
     min_points_needed = n_dimensions + 1
 
@@ -43,6 +80,22 @@ def _generate_extreme_archetypes(n_archetypes, n_dimensions, rng, distribution="
             candidates = rng.uniform(low=-1, high=1, size=(n_candidates, n_dimensions))
         else:
             raise NotImplementedError(f"{distribution} not implemented")
+
+        if n_dimensions == 1:
+            col = candidates[:, 0]
+            min_idx = int(np.argmin(col))
+            max_idx = int(np.argmax(col))
+            if col[max_idx] > col[min_idx]:
+                return candidates[[min_idx, max_idx]]
+            continue
+
+        if n_dimensions >= _EXACT_LP_HULL_MIN_DIM:
+            vertices = _find_extreme_vertices_lp(candidates)
+            if len(vertices) > n_archetypes:
+                return _select_distant_vertices(vertices, n_archetypes, rng)
+            if len(vertices) == n_archetypes:
+                return vertices
+            continue
 
         try:
             # Compute convex hull
@@ -61,14 +114,7 @@ def _generate_extreme_archetypes(n_archetypes, n_dimensions, rng, distribution="
                 return vertices
             # Otherwise, try again with more candidates
 
-        except QhullError as e:
-            error_msg = str(e)
-            print("QhullError")
-            # Check if the error is about not having enough points
-            if "not enough points" in error_msg:
-                continue
-            # For other QhullError types, just try again
-            print(error_msg)
+        except QhullError:
             continue
     raise ValueError("Increase the max number of attempts")
 
@@ -156,7 +202,10 @@ def simulate_archetypes(
     Z : np.ndarray
         Archetype matrix of shape (n_archetypes, n_dimensions), representing the archetypes.
     """
-    assert noise_std >= 0
+    if n_samples < 1:
+        raise ValueError(f"`n_samples` must be at least 1, got {n_samples}.")
+    if noise_std < 0:
+        raise ValueError(f"`noise_std` must be non-negative, got {noise_std}.")
 
     rng = np.random.default_rng(seed=seed)
     Z = _generate_extreme_archetypes(n_archetypes, n_dimensions, rng, max_attempts=max_attempts)
