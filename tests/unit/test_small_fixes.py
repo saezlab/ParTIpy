@@ -8,6 +8,7 @@ import pandas as pd
 import partipy as pt
 import pytest
 from partipy.arch import AA
+from partipy.paretoti import _project_on_affine_subspace
 from scipy import sparse as sp
 
 pytestmark = pytest.mark.github_actions
@@ -92,7 +93,9 @@ def test_compute_archetypes_return_contract(archetypes_only: bool) -> None:
 
     # Default save_to_anndata=True, return_result=False returns None on BOTH first and second (cached) call
     first = pt.compute_archetypes(adata, n_archetypes=3, n_restarts=1, n_jobs=1, archetypes_only=archetypes_only)
-    second = pt.compute_archetypes(adata, n_archetypes=3, n_restarts=1, n_jobs=1, archetypes_only=archetypes_only)
+    second = pt.compute_archetypes(
+        adata, n_archetypes=3, n_restarts=1, n_jobs=1, verbose=True, archetypes_only=archetypes_only
+    )
     assert first is None
     assert second is None
 
@@ -129,8 +132,29 @@ def test_numpy_scalar_integers_accepted(np_int_type: type[np.integer]) -> None:
 
     with pytest.raises(TypeError, match="not bool"):
         pt.set_obsm(adata, "X_pca", True)
+    with pytest.raises(TypeError, match="integers"):
+        pt.set_obsm(adata, "X_pca", [0, True])
     with pytest.raises(TypeError, match="not bool"):
         pt.compute_selection_metrics(adata, n_archetypes_list=True)
+    with pytest.raises(TypeError, match="integers"):
+        pt.compute_selection_metrics(adata, n_archetypes_list=[3, True])
+
+    dep_df = pt.compute_selection_metrics(
+        adata, n_archetypes_list=[np_int_type(3), np_int_type(3)], n_restarts=1, n_jobs=1, return_result=True
+    )
+    assert dep_df is not None and dep_df["k"].tolist() == [3]
+    with pytest.raises(ValueError, match="at least one"):
+        pt.compute_selection_metrics(adata, n_archetypes_list=[], n_restarts=1, n_jobs=1)
+    with pytest.warns(DeprecationWarning):
+        dep_df = pt.compute_selection_metrics(
+            adata, min_k=np_int_type(2), max_k=np_int_type(3), n_restarts=1, n_jobs=1, return_result=True
+        )
+    assert dep_df is not None and dep_df["k"].tolist() == [2, 3]
+    with pytest.warns(DeprecationWarning), pytest.raises(ValueError, match="Both"):
+        pt.compute_selection_metrics(adata, min_k=2, n_restarts=1, n_jobs=1)
+    for bad_min, bad_max in ((1, 3), (4, 3)):
+        with pytest.warns(DeprecationWarning), pytest.raises(ValueError):
+            pt.compute_selection_metrics(adata, min_k=bad_min, max_k=bad_max, n_restarts=1, n_jobs=1)
 
 
 # 4. compute_shuffled_pca works with duplicate gene names with and without mask_var
@@ -198,6 +222,10 @@ def test_compute_t_ratio_accepts_integer_coordinates(n_dims: int, n_arch: int) -
     assert t_int is not None and np.isfinite(t_int) and t_int > 0.0
     assert t_int == pytest.approx(t_f64, rel=1e-12)
 
+    proj_int = _project_on_affine_subspace(X_int, X_int[:n_arch])
+    proj_f64 = _project_on_affine_subspace(X_int.astype(np.float64), X_int[:n_arch].astype(np.float64))
+    np.testing.assert_allclose(proj_int, proj_f64, rtol=1e-12, atol=1e-12)
+
 
 # 6. AA rejects coreset_size < n_archetypes and out-of-range coreset_fraction, while flooring small valid fractions
 def test_coreset_size_and_small_coreset_fraction_validation() -> None:
@@ -206,6 +234,10 @@ def test_coreset_size_and_small_coreset_fraction_validation() -> None:
 
     with pytest.raises(ValueError, match=r"coreset_size \(2\) must be >= n_archetypes \(5\)"):
         AA(n_archetypes=5, coreset_algorithm="standard", coreset_size=2)
+    with pytest.raises(ValueError, match="coreset_size must be an integer"):
+        AA(n_archetypes=5, coreset_algorithm="standard", coreset_size=True)
+    with pytest.raises(ValueError, match="Coreset algorithm"):
+        AA(n_archetypes=5, coreset_algorithm="invalid")
 
     adata = _make_simplex_adata(n_cells=150, n_dims=3)
     with pytest.raises(ValueError, match=r"coreset_size \(2\) must be >= n_archetypes \(5\)"):
@@ -215,7 +247,8 @@ def test_coreset_size_and_small_coreset_fraction_validation() -> None:
         with pytest.raises(ValueError, match="coreset_fraction"):
             AA(n_archetypes=4, coreset_algorithm="standard", coreset_fraction=bad_frac)
 
-    # Small valid coreset_fraction (150 * 0.01 == 1 < 5) is floored to n_archetypes (5) without crashing
+    valid_cs = AA(n_archetypes=5, coreset_algorithm="standard", coreset_size=10)
+    assert valid_cs.coreset_size == 10 and type(valid_cs.coreset_size) is int
     model_small_frac = AA(n_archetypes=5, coreset_algorithm="standard", coreset_fraction=0.01, max_iter=25, seed=0)
     model_small_frac.fit(X)
     assert model_small_frac.Z.shape == (5, 4)
